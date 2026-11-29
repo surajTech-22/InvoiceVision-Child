@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Lightweight single-GPU-slot LAN server for InvoiceVision-Child.
+
+Designed for 6 GB VRAM / 8 GB RAM laptops (e.g. RTX 3050 Laptop GPU):
+- Keeps AT MOST ONE llama-server.exe GPU model active at a time
+  ("ocr" = LightOnOCR-2-1B OR "qwen" = Qwen3-VL-4B).
+- Terminates and frees VRAM before swapping roles.
+- Auto-unloads idle GPU processes so the laptop reclaims full VRAM/RAM.
+- Proxies /v1/chat/completions (streaming SSE and standard JSON).
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+
+def free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def attach_kill_on_close(pid: int) -> Optional[int]:
+    if os.name != "nt" or not pid:
+        return None
+    try:
+        k32 = ctypes.windll.kernel32
+        h_job = k32.CreateJobObjectW(None, None)
+        if not h_job:
+            return None
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [("ReadOperationCount", ctypes.c_uint64), ("WriteOperationCount", ctypes.c_uint64), ("OtherOperationCount", ctypes.c_uint64), ("ReadTransferCount", ctypes.c_uint64), ("WriteTransferCount", ctypes.c_uint64), ("OtherTransferCount", ctypes.c_uint64)]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000
+        k32.SetInformationJobObject(h_job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        h_proc = k32.OpenProcess(0x1F0FFF, False, int(pid))
+        if h_proc:
+            k32.AssignProcessToJobObject(h_job, h_proc)
+            k32.CloseHandle(h_proc)
+        return int(h_job)
+    except Exception:
+        return None
+
+
+class SingleSlotGpuSupervisor:
+    """Guarantees strictly one llama-server.exe GPU model is loaded at any moment."""
+
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.lock = threading.Lock()
+        self.active_role: str = ""
+        self.active_port: int = 0
+        self.active_proc: Optional[subprocess.Popen] = None
+        self.active_job: Optional[int] = None
+        self.active_log_file = None
+        self.last_used: float = time.monotonic()
+        self.busy_requests: int = 0
+        self.log_dir = Path(args.log_dir).resolve()
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+
+    def _stop_current_locked(self) -> None:
+        if self.active_proc is not None and self.active_proc.poll() is None:
+            print(f"[GPU Worker] Unloading '{self.active_role}' (pid={self.active_proc.pid})...", flush=True)
+            self.active_proc.terminate()
+            try:
+                self.active_proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.active_proc.kill()
+                try:
+                    self.active_proc.wait(timeout=4)
+                except Exception:
+                    pass
+        if self.active_log_file is not None:
+            try:
+                self.active_log_file.close()
+            except Exception:
+                pass
+            self.active_log_file = None
+        if self.active_job is not None and os.name == "nt":
+            try:
+                ctypes.windll.kernel32.CloseHandle(self.active_job)
+            except Exception:
+                pass
+            self.active_job = None
+        self.active_proc = None
+        self.active_role = ""
+        self.active_port = 0
+
+    def _role_cmd(self, role: str, port: int) -> tuple[list[str], Path]:
+        if role == "qwen":
+            model = Path(self.args.qwen_model)
+            mmproj = Path(self.args.qwen_mmproj)
+            ctx = str(self.args.qwen_ctx)
+            rp = "1.05"
+            ngl = str(self.args.qwen_ngl)
+        else:
+            model = Path(self.args.lighton_model)
+            mmproj = Path(self.args.lighton_mmproj)
+            ctx = str(self.args.ocr_ctx)
+            rp = "1.12"
+            ngl = str(self.args.ocr_ngl)
+        if not model.is_file():
+            raise FileNotFoundError(f"Model file missing for role={role}: {model}")
+        cmd = [
+            str(Path(self.args.llama_server)),
+            "-m", str(model),
+            "--host", "127.0.0.1",
+            "--port", str(port),
+            "-ngl", ngl,
+            "-t", str(self.args.threads),
+            "-np", "1",
+            "-c", ctx,
+            "--temp", "0",
+            "--repeat-penalty", rp,
+            "-fa", "on",
+            "-ctk", "q8_0",
+            "-ctv", "q8_0",
+            "--no-warmup",
+        ]
+        if role == "qwen":
+            cmd.extend(["--cache-reuse", "256"])
+        if mmproj.is_file():
+            cmd.extend(["--mmproj", str(mmproj)])
+        return cmd, model
+
+    def ensure_role(self, role: str) -> int:
+        norm_role = "qwen" if str(role or "").strip().lower() in ("qwen", "vision", "text") else "ocr"
+        with self.lock:
+            self.last_used = time.monotonic()
+            if (
+                self.active_role == norm_role
+                and self.active_proc is not None
+                and self.active_proc.poll() is None
+                and self.active_port > 0
+            ):
+                return self.active_port
+            self._stop_current_locked()
+            port = free_local_port()
+            cmd, model = self._role_cmd(norm_role, port)
+            log_path = self.log_dir / f"gpu_{norm_role}_{model.stem}.log"
+            self.active_log_file = open(log_path, "w", encoding="utf-8", errors="replace")
+            print(f"[GPU Worker] Loading '{norm_role}' ({model.name}) on 127.0.0.1:{port}...", flush=True)
+            cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self.active_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=self.active_log_file,
+                stderr=subprocess.STDOUT,
+                creationflags=cflags,
+            )
+            self.active_job = attach_kill_on_close(self.active_proc.pid)
+            self.active_role = norm_role
+            self.active_port = port
+
+            deadline = time.time() + 120
+            while time.time() < deadline:
+                if self.active_proc.poll() is not None:
+                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                    rc = self.active_proc.returncode
+                    self._stop_current_locked()
+                    raise RuntimeError(f"GPU llama-server exited early ({rc}):\n{tail}")
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+                        if resp.status == 200:
+                            self.last_used = time.monotonic()
+                            print(f"[GPU Worker] '{norm_role}' ready on port {port}.", flush=True)
+                            return port
+                except Exception:
+                    pass
+                time.sleep(0.35)
+            self._stop_current_locked()
+            raise TimeoutError(f"GPU llama-server health timeout for role={norm_role}")
+
+    def maybe_unload_idle(self, idle_sec: float) -> None:
+        if idle_sec <= 0:
+            return
+        with self.lock:
+            if (
+                self.active_proc is not None
+                and self.busy_requests == 0
+                and (time.monotonic() - self.last_used) >= idle_sec
+            ):
+                self._stop_current_locked()
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            alive = bool(self.active_proc is not None and self.active_proc.poll() is None)
+            return {
+                "ok": True,
+                "activeRole": self.active_role if alive else "",
+                "activePid": self.active_proc.pid if (alive and self.active_proc) else None,
+                "busyRequests": self.busy_requests,
+                "ocrModelReady": Path(self.args.lighton_model).is_file(),
+                "qwenModelReady": Path(self.args.qwen_model).is_file() and Path(self.args.qwen_mmproj).is_file(),
+                "llamaServerFound": Path(self.args.llama_server).is_file(),
+            }
+
+    def shutdown(self) -> None:
+        with self.lock:
+            self._stop_current_locked()
+
+
+def resolve_defaults() -> Dict[str, Path]:
+    script_dir = Path(__file__).resolve().parent
+    roots = [
+        Path(r"C:\AccountingAutomationHub\InvoiceVisionChild\Runtime"),
+        script_dir.parent.parent / "Runtime",
+        Path(r"C:\Users\welcome\.gemini\antigravity\scratch\InvoiceOcrLab"),
+    ]
+    llama_srv: Optional[Path] = None
+    models_dir: Optional[Path] = None
+    for rt in roots:
+        if not rt.exists():
+            continue
+        ls = rt / "llama_bin" / "llama-server.exe"
+        if llama_srv is None and ls.is_file():
+            llama_srv = ls
+        md = rt / "models"
+        if models_dir is None and md.is_dir():
+            models_dir = md
+    base_rt = Path(r"C:\AccountingAutomationHub\InvoiceVisionChild\Runtime")
+    md_eff = models_dir or (base_rt / "models")
+    return {
+        "llama_server": llama_srv or (base_rt / "llama_bin" / "llama-server.exe"),
+        "lighton_model": md_eff / "lightonocr-2-1b" / "LightOnOCR-2-1B-Q8_0.gguf",
+        "lighton_mmproj": md_eff / "lightonocr-2-1b" / "mmproj-LightOnOCR-2-1B-f16.gguf",
+        "qwen_model": md_eff / "qwen3-vl-4b" / "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+        "qwen_mmproj": md_eff / "qwen3-vl-4b" / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+        "log_dir": Path(os.environ.get("LOCALAPPDATA") or script_dir) / "InvoiceVisionChild" / "GpuWorkerLogs",
+    }
+
+
+def main() -> int:
+    d = resolve_defaults()
+    p = argparse.ArgumentParser(description="InvoiceVision-Child LAN Single-Slot GPU Worker")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=8081)
+    p.add_argument("--api-key", default=os.environ.get("AAH_GPU_WORKER_KEY", ""))
+    p.add_argument("--llama-server", default=str(d["llama_server"]))
+    p.add_argument("--lighton-model", default=str(d["lighton_model"]))
+    p.add_argument("--lighton-mmproj", default=str(d["lighton_mmproj"]))
+    p.add_argument("--qwen-model", default=str(d["qwen_model"]))
+    p.add_argument("--qwen-mmproj", default=str(d["qwen_mmproj"]))
+    p.add_argument("--ocr-ctx", type=int, default=12288)
+    p.add_argument("--qwen-ctx", type=int, default=8192)
+    p.add_argument("--ocr-ngl", type=int, default=99)
+    p.add_argument("--qwen-ngl", type=int, default=99)
+    p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--idle-unload-sec", type=float, default=180.0)
+    p.add_argument("--log-dir", default=str(d["log_dir"]))
+    args = p.parse_args()
+
+    sup = SingleSlotGpuSupervisor(args)
+    api_key = str(args.api_key or "").strip()
+    stop_ev = threading.Event()
+    infer_serialize = threading.Lock()
+
+    def _idle_reaper() -> None:
+        while not stop_ev.wait(10.0):
+            sup.maybe_unload_idle(args.idle_unload_sec)
+
+    threading.Thread(target=_idle_reaper, daemon=True).start()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *msg_args: Any) -> None:
+            return
+
+        def _check_auth(self) -> bool:
+            if not api_key:
+                return True
+            got = str(self.headers.get("X-API-Key") or "").strip()
+            if got == api_key:
+                return True
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b'{"ok":false,"error":"unauthorized"}')
+            return False
+
+        def do_GET(self) -> None:
+            if self.path.split("?")[0] == "/health":
+                if not self._check_auth():
+                    return
+                body = json.dumps(sup.status_snapshot()).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            if self.path != "/v1/chat/completions":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if not self._check_auth():
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                req_json = json.loads(raw.decode("utf-8"))
+                role = str(req_json.pop("model_role", "ocr") or "ocr")
+                with infer_serialize:
+                    with sup.lock:
+                        sup.busy_requests += 1
+                    try:
+                        port = sup.ensure_role(role)
+                        is_stream = bool(req_json.get("stream"))
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+                        try:
+                            conn.request(
+                                "POST",
+                                "/v1/chat/completions",
+                                body=json.dumps(req_json).encode("utf-8"),
+                                headers={"Content-Type": "application/json"},
+                            )
+                            resp = conn.getresponse()
+                            self.send_response(resp.status)
+                            ctype = resp.getheader("Content-Type") or ("text/event-stream" if is_stream else "application/json")
+                            self.send_header("Content-Type", ctype)
+                            if is_stream:
+                                self.send_header("Cache-Control", "no-cache")
+                                self.end_headers()
+                                while True:
+                                    chunk = resp.read(4096)
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                                    self.wfile.flush()
+                            else:
+                                data = resp.read()
+                                self.send_header("Content-Length", str(len(data)))
+                                self.end_headers()
+                                self.wfile.write(data)
+                        finally:
+                            conn.close()
+                    finally:
+                        with sup.lock:
+                            sup.busy_requests = max(0, sup.busy_requests - 1)
+                            sup.last_used = time.monotonic()
+            except Exception as ex:
+                err_b = json.dumps({"ok": False, "error": str(ex)}).encode("utf-8")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_b)))
+                self.end_headers()
+                self.wfile.write(err_b)
+
+    srv = ThreadingHTTPServer((args.host, int(args.port)), Handler)
+    print(f"[GPU Worker] Listening on http://{args.host}:{args.port} (single-GPU-slot mode, idle unload={args.idle_unload_sec}s)", flush=True)
+    print(f"[GPU Worker] OCR model : {args.lighton_model}", flush=True)
+    print(f"[GPU Worker] Qwen model: {args.qwen_model}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_ev.set()
+        srv.server_close()
+        sup.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

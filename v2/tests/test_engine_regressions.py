@@ -991,6 +991,260 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertAlmostEqual(canon["invoiceTotal"], 10121.64, places=2)
         self.assertTrue(canon["_audit"]["fully_balanced"], canon["_audit"]["blocking_issues"])
 
+    def test_ground_rules_gstin_phone_reject_tax_cap_and_client_guards(self) -> None:
+        raw_text = f"""
+        NANDI MARKETING
+        GSTIN: 29AAQFM2308H1Z3
+        Retailer Name: BALAJI TRADING CO. 9731329698 D
+        GSTIN: {CLIENT_GSTIN}
+        Bill NO : E72032 Bill Date : 19-10-2026
+        Net Payable 1000.00
+        """
+        broken_obj = {
+            "seller": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+            "buyer": {"name": "Retailer Name: ROUTE NAME: 5.5", "gstin": "9731329698D"},
+            "invoiceNumber": "E72032",
+            "invoiceDate": "2026-10-19",
+            "taxableTotal": 100.0,
+            "cgstTotal": 60.0,
+            "sgstTotal": 60.0,
+            "igstTotal": 0.0,
+            "creditNoteTotal": -1303.0,
+            "invoiceTotal": 220.0,
+            "rows": [
+                {
+                    "description": "TEST ITEM",
+                    "hsnSac": "34025000",
+                    "quantity": 1,
+                    "unit": "PCS",
+                    "rate": 100.0,
+                    "discount": 0.0,
+                    "taxable": 100.0,
+                    "gstRate": 18.0,
+                    "cgst": 60.0,
+                    "sgst": 60.0,
+                    "igst": 0.0,
+                    "lineTotal": 220.0,
+                }
+            ],
+        }
+        canon = gst_parser.normalize_canonical_dict(
+            broken_obj,
+            raw_text=raw_text,
+            known_client_gstin=CLIENT_GSTIN,
+            direction_hint="Purchase",
+        )
+        self.assertGreaterEqual(canon["creditNoteTotal"], 0.0)
+        self.assertAlmostEqual(canon["creditNoteTotal"], 1303.0, places=2)
+        self.assertNotEqual(canon["seller"]["gstin"], CLIENT_GSTIN)
+        self.assertEqual(canon["buyer"]["gstin"], CLIENT_GSTIN)
+        self.assertFalse(canon["_audit"]["fully_balanced"])
+        issues_joined = " | ".join(canon["_audit"]["blocking_issues"]).lower()
+        self.assertIn("42%", issues_joined)
+
+    def test_ground_rules_memory_repair_and_corrections_live_schema(self) -> None:
+        import sqlite3
+        import tempfile
+        import ai_self_learning
+        import supplier_memory
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            db_path = Path(td) / "supplier_memory.db"
+            supplier_memory.record_supplier_learning(
+                str(db_path),
+                gstin="29AAQFM2308H1Z3",
+                canonical_name="NANDI MARKETING",
+                preferred_direction="Purchase",
+                preferred_recognition_mode="Accounting Invoice",
+                client_gstin=CLIENT_GSTIN,
+            )
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute(
+                    "INSERT INTO supplier_corrections (gstin, invoice_number, field_diffs_json, learned_utc) VALUES (?, ?, ?, ?)",
+                    (
+                        "29AAQFM2308H1Z3",
+                        "E72031",
+                        '{"sellerName": {"from": "NANQI MARKETING", "to": "NANDI MARKETING"}}',
+                        "2026-11-28T10:00:00Z",
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            hints = ai_self_learning.lookup_layout_rules(
+                str(db_path),
+                "NANQI MARKETING GSTN NO: 29AAQFM2308H1Z3 Bill NO: E72032",
+                supplier_gstin="29AAQFM2308H1Z3",
+                client_gstin=CLIENT_GSTIN,
+            )
+            self.assertGreaterEqual(len(hints.get("recentCorrections") or []), 1)
+            self.assertEqual(hints["recentCorrections"][0]["field"], "sellerName")
+            self.assertEqual(hints["recentCorrections"][0]["to"], "NANDI MARKETING")
+
+            raw_nandi = f"""
+            NANQI MARKETING
+            GSTN NO : 29AAQFM2308H123
+            Retailer Name: BALAJI TRADING CO. 9731329698 D
+            GSTN NO : {CLIENT_GSTIN}
+            Bill NO : E72032 Bill Date : 19/10/2026
+            <table>
+              <thead><tr><th>Sl</th><th>Product</th><th>HSN</th><th>Qty</th><th>Rate</th><th>Taxable Amt</th><th>GST %</th><th>CGST Amt</th><th>SGST Amt</th><th>Net Amt</th></tr></thead>
+              <tbody><tr><td>1</td><td>SURF EXCEL</td><td>34025000</td><td>10</td><td>100.00</td><td>1000.00</td><td>18</td><td>90.00</td><td>90.00</td><td>1180.00</td></tr></tbody>
+            </table>
+            Net Payable: 1180.00
+            """
+            canon = gst_parser.parse_document_text_to_canonical(
+                raw_nandi,
+                known_client_gstin=CLIENT_GSTIN,
+                direction_hint="Purchase",
+                memory_db=str(db_path),
+            )
+            mem = supplier_memory.apply_supplier_memory(canon, str(db_path), client_gstin=CLIENT_GSTIN)
+            self.assertEqual(canon["seller"]["gstin"], "29AAQFM2308H1Z3")
+            self.assertEqual(canon["seller"]["name"], "NANDI MARKETING")
+            self.assertEqual(canon["buyer"]["gstin"], CLIENT_GSTIN)
+            self.assertTrue(mem["profileFound"])
+            self.assertTrue(canon["_audit"]["fully_balanced"], canon["_audit"]["blocking_issues"])
+
+    def test_ground_rules_supplier_formats_and_compulsory_inv_no(self) -> None:
+        # 1. S K Agencies SalVal / CGSTVal / SGSTVal / spaced decimals '35 .93' / Total Save exclusion
+        raw_sk = f"""
+        S K AGENCIES
+        GSTIN : 29ACVPA2511P1Z7
+        BALAJI TRADING CO GSTIN : {CLIENT_GSTIN}
+        Bill No : W108613G26006472 Date: 15-10-2026
+        <table>
+          <thead><tr><th>S.No</th><th>Item</th><th>HSN</th><th>MRP</th><th>Qty</th><th>UOM</th><th>Rate</th><th>Free</th><th>Psch</th><th>Ssch</th><th>CD</th><th>SalVal</th><th>CGST</th><th>CGSTVal</th><th>SGST</th><th>SGSTVal</th><th>Total</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>STR 100</td><td>34011190</td><td>40</td><td>168</td><td>EA</td><td>35 .93</td><td></td><td>459</td><td>0</td><td>0</td><td>5579</td><td>2.5</td><td>139.5</td><td>2.5</td><td>139.5</td><td>5858.00</td></tr>
+            <tr><td>TOTAL</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td>459</td><td>0</td><td>0</td><td>5579</td><td></td><td>139.5</td><td></td><td>139.5</td><td>5858.00</td></tr>
+          </tbody>
+        </table>
+        Total Save Bill Amount : 0.00
+        """
+        c_sk = gst_parser.parse_document_text_to_canonical(raw_sk, known_client_gstin=CLIENT_GSTIN)
+        self.assertEqual(c_sk["invoiceNumber"], "W108613G26006472")
+        self.assertAlmostEqual(c_sk["taxableTotal"], 5579.0, places=2)
+        self.assertAlmostEqual(c_sk["cgstTotal"], 139.5, places=2)
+        self.assertAlmostEqual(c_sk["invoiceTotal"], 5858.0, places=2)
+        self.assertTrue(c_sk["_audit"]["fully_balanced"], c_sk["_audit"]["blocking_issues"])
+
+        # 2. Sree Vinayaka Inv No/Invoice Date: JR.../17-10-2026 & single-decimal total 1,251.0
+        raw_sv = f"""
+        SREE VINAYAKA ENTERPRISES
+        GSTIN: 29AAAPL1234C1Z5
+        Buyer: BALAJI TRADING CO GSTIN: {CLIENT_GSTIN}
+        Inv No/Invoice Date: JR262714124341/17-10-2026
+        <table>
+          <thead><tr><th>Sl</th><th>Product Name</th><th>HSN Code</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>Tax%</th><th>Tax Amt</th><th>Net Amt</th></tr></thead>
+          <tbody><tr><td>1</td><td>ITEM A</td><td>34054000</td><td>10</td><td>106.02</td><td>1060.17</td><td>18.00</td><td>190.83</td><td>1,251.0</td></tr></tbody>
+        </table>
+        Net Payable: 1,251.0
+        """
+        c_sv = gst_parser.parse_document_text_to_canonical(raw_sv, known_client_gstin=CLIENT_GSTIN)
+        self.assertEqual(c_sv["invoiceNumber"], "JR262714124341")
+        self.assertEqual(c_sv["invoiceDate"], "2026-10-17")
+        self.assertAlmostEqual(c_sv["invoiceTotal"], 1251.0, places=2)
+        self.assertTrue(c_sv["_audit"]["fully_balanced"], c_sv["_audit"]["blocking_issues"])
+
+        # 3. Rajalakshmi multi-column Invoice No. e-Way Bill No. Dated -> next line SRAF/2734/26-27
+        raw_raj = f"""
+        SRI RAJALAKSHMI AGRO FOODS
+        GSTIN/UIN: 29ADTFS1657H1ZE
+        Buyer (Bill to): Balaji Trading Co GSTIN/UIN : {CLIENT_GSTIN}
+        Invoice No. e-Way Bill No. Dated
+        SRAF/2734/26-27 162575446352 9-Oct-26
+        <table>
+          <thead><tr><th>SI No</th><th>Description of Goods</th><th>HSN/SAC</th><th>Quantity</th><th>Rate</th><th>Amount</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>RICE 26 KGS</td><td>10063010</td><td>2 QTLS</td><td>7,000.00</td><td>14,000.00</td></tr>
+          </tbody>
+        </table>
+        Grand Total: 14,000.00
+        """
+        c_raj = gst_parser.parse_document_text_to_canonical(raw_raj, known_client_gstin=CLIENT_GSTIN)
+        self.assertEqual(c_raj["invoiceNumber"], "SRAF/2734/26-27")
+        self.assertAlmostEqual(c_raj["invoiceTotal"], 14000.0, places=2)
+        self.assertTrue(c_raj["_audit"]["fully_balanced"], c_raj["_audit"]["blocking_issues"])
+
+        # 4. Nakul shifted BRATE in GST% (809.52) with 5.0% in DIS%
+        raw_nakul = f"""
+        NAKUL COMMERCIAL GSTIN: 29DKOPS2601N1ZI
+        TO. BALAJI TRADING CO GSTIN: {CLIENT_GSTIN}
+        Invoice No.: NC04643 Date: 12-10-2026
+        <table>
+          <thead><tr><th>Sl. No.</th><th>MRP</th><th>PCSRATE</th><th>HSN CD</th><th>Product</th><th>QUANTITY</th><th>Free</th><th>RATE</th><th>BRATE</th><th>GST%</th><th>DIS%</th><th>AMOUNT</th></tr></thead>
+          <tbody>
+            <tr><td>1.</td><td>1050.00</td><td>850.00</td><td>15121910</td><td>GOLDWINNER RSF-5LTR</td><td>3</td><td>0</td><td>0</td><td>2550.00</td><td>809.52</td><td>5.0%</td><td>2550.00</td></tr>
+          </tbody>
+        </table>
+        <table>
+          <thead><tr><th>CLASS</th><th>SUB TOTAL</th><th>SGST</th><th>CGST</th><th>TOTAL GST</th></tr></thead>
+          <tbody><tr><td>GST 5%</td><td>2428.57</td><td>60.71</td><td>60.71</td><td>121.42</td></tr></tbody>
+        </table>
+        GRAND TOTAL: 2550.00
+        """
+        c_nak = gst_parser.parse_document_text_to_canonical(raw_nakul, known_client_gstin=CLIENT_GSTIN)
+        self.assertEqual(c_nak["invoiceNumber"], "NC04643")
+        self.assertEqual(c_nak["rows"][0]["gstRate"], 5.0)
+        self.assertTrue(c_nak["_audit"]["fully_balanced"], c_nak["_audit"]["blocking_issues"])
+
+    def test_qwen_vl_4b_unified_default_and_cross_verify_strict_agreement(self) -> None:
+        import json
+        import extract_worker
+        import hybrid_merger
+
+        defs = extract_worker.resolve_default_paths()
+        if (defs["qwen_model"]).is_file():
+            self.assertEqual(defs["qwen_text_model"], defs["qwen_model"])
+
+        class _BrokenTotalSession:
+            proc = None
+            def is_alive(self) -> bool:
+                return True
+            def chat_text(self, *args, **kwargs) -> str:
+                return json.dumps({
+                    "sellerName": "ALPHA FOODS",
+                    "sellerGstin": "29ABACA5056C1ZY",
+                    "buyerName": "BALAJI TRADING CO",
+                    "buyerGstin": CLIENT_GSTIN,
+                    "invoiceNumber": "INV-900",
+                    "invoiceDate": "2026-11-20",
+                    "invoiceTotal": 5000.0,
+                    "stage3Accurate": True,
+                    "issueNotes": "",
+                })
+
+        bad_canon = {
+            "seller": {"name": "ALPHA FOODS", "gstin": "29ABACA5056C1ZY"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+            "invoiceNumber": "INV-900",
+            "invoiceDate": "2026-11-20",
+            "taxableTotal": 100.0,
+            "cgstTotal": 100.0,
+            "sgstTotal": 100.0,
+            "igstTotal": 0.0,
+            "creditNoteTotal": 0.0,
+            "roundOff": 0.0,
+            "invoiceTotal": 5000.0,
+            "rows": [],
+        }
+        xv = hybrid_merger.cross_verify_with_text_ai(
+            llama_server=Path("llama-server.exe"),
+            text_model=Path("Qwen3VL-4B-Instruct-Q4_K_M.gguf"),
+            raw_html=f"ALPHA FOODS GSTIN: 29ABACA5056C1ZY BALAJI TRADING CO GSTIN: {CLIENT_GSTIN} Inv: INV-900 Grand Total 5000.00",
+            canonical=bad_canon,
+            audit={},
+            work_dir=Path("."),
+            client_gstin=CLIENT_GSTIN,
+            direction="Purchase",
+            server_session=_BrokenTotalSession(),
+        )
+        self.assertFalse(xv["verified"])
+        self.assertFalse(xv["agreed"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

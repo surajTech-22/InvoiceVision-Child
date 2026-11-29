@@ -7,7 +7,9 @@ namespace InvoiceVisionChild.Core;
 /// </summary>
 public static class InvoiceMathVerifier
 {
-    public static void Verify(InvoiceExtractionResult result)
+    public static void Verify(InvoiceExtractionResult result) => Verify(result, null, null);
+
+    public static void Verify(InvoiceExtractionResult result, string? clientGstin, string? directionHint)
     {
         ArgumentNullException.ThrowIfNull(result);
 
@@ -20,8 +22,39 @@ public static class InvoiceMathVerifier
                 errors.Add(wb);
         }
 
+        result.CreditNoteTotal = Math.Abs(result.CreditNoteTotal);
+
         UpdatePartyStateAndValidity(result.Seller, "Seller", passed, warnings, errors);
         UpdatePartyStateAndValidity(result.Buyer, "Buyer", passed, warnings, errors);
+
+        if (result.Seller.Gstin.Length == 15 && result.Buyer.Gstin.Length == 15 &&
+            result.Seller.Gstin.Equals(result.Buyer.Gstin, StringComparison.OrdinalIgnoreCase))
+        {
+            errors.Add($"Seller GSTIN and Buyer GSTIN cannot be identical ({result.Seller.Gstin}).");
+        }
+
+        var normClientGstin = GstChecksumValidator.NormalizeGstin(clientGstin);
+        var normDir = (directionHint ?? "Auto").Trim();
+        if (normClientGstin.Length == 15 && GstChecksumValidator.IsValidGstin(normClientGstin))
+        {
+            if (!normDir.Equals("Sales", StringComparison.OrdinalIgnoreCase) &&
+                result.Seller.Gstin.Equals(normClientGstin, StringComparison.OrdinalIgnoreCase))
+            {
+                errors.Add($"Purchase invoice Seller GSTIN ({result.Seller.Gstin}) cannot be client's own GSTIN.");
+            }
+            if (normDir.Equals("Sales", StringComparison.OrdinalIgnoreCase) &&
+                result.Buyer.Gstin.Equals(normClientGstin, StringComparison.OrdinalIgnoreCase))
+            {
+                errors.Add($"Sales invoice Buyer GSTIN ({result.Buyer.Gstin}) cannot be client's own GSTIN.");
+            }
+        }
+
+        var sellerCanonName = NormalizePartyNameForComparison(result.Seller.Name);
+        var buyerCanonName = NormalizePartyNameForComparison(result.Buyer.Name);
+        if (sellerCanonName.Length >= 4 && sellerCanonName.Equals(buyerCanonName, StringComparison.Ordinal))
+        {
+            errors.Add($"Counterparty name '{result.Seller.Name}' cannot match client/buyer name '{result.Buyer.Name}'.");
+        }
 
         if (string.IsNullOrWhiteSpace(result.InvoiceNumber))
             errors.Add("Invoice number is missing.");
@@ -60,6 +93,13 @@ public static class InvoiceMathVerifier
                     if (taxDiff > taxTol)
                         rowIssues.Add($"Tax {taxSum:N2} != {row.GstRate:0.##}% of {row.Taxable:N2} ({expectedTax:N2})");
                 }
+            }
+
+            if (row.Taxable > 0m && taxSum > (row.Taxable * 0.42m + 1.00m))
+            {
+                var capMsg = $"Row {rowIndex}: Tax ({taxSum:N2}) exceeds 42% cap of taxable value ({row.Taxable:N2}).";
+                rowIssues.Add(capMsg);
+                errors.Add(capMsg);
             }
 
             if (row.Quantity > 0m && row.Rate > 0m)
@@ -149,6 +189,33 @@ public static class InvoiceMathVerifier
             }
 
             RebuildGstSlabs(result);
+        }
+
+        var hdrTaxTotalAll = result.CgstTotal + result.SgstTotal + result.IgstTotal;
+        if (result.TaxableTotal > 0m && hdrTaxTotalAll > (result.TaxableTotal * 0.42m + 2.00m))
+        {
+            errors.Add($"Header GST tax ({hdrTaxTotalAll:N2}) exceeds 42% cap of taxable value ({result.TaxableTotal:N2}).");
+        }
+        if (hdrTaxTotalAll > 0.05m && result.TaxableTotal > 0m && result.InvoiceTotal > 0m &&
+            Math.Abs(result.TaxableTotal - result.InvoiceTotal) <= 1.00m && result.CreditNoteTotal == 0m)
+        {
+            errors.Add($"Taxable total ({result.TaxableTotal:N2}) equals invoice total ({result.InvoiceTotal:N2}) despite non-zero GST ({hdrTaxTotalAll:N2}).");
+        }
+
+        foreach (var slab in result.GstSlabs)
+        {
+            var slabTax = slab.Cgst + slab.Sgst + slab.Igst;
+            if (slab.GstRate > 0m && slab.Taxable > 0m)
+            {
+                var expSlabTax = Math.Round(slab.Taxable * slab.GstRate / 100m, 2, MidpointRounding.AwayFromZero);
+                var slabTol = Math.Max(1.00m, slab.Taxable * 0.005m);
+                if (Math.Abs(expSlabTax - slabTax) > slabTol)
+                    errors.Add($"GST slab {slab.GstRate:0.##}% tax ({slabTax:N2}) does not match expected {expSlabTax:N2} on taxable {slab.Taxable:N2}.");
+            }
+            else if (slab.GstRate <= 0m && slabTax > 0.05m)
+            {
+                errors.Add($"GST slab 0% carries non-zero tax ({slabTax:N2}).");
+            }
         }
 
         if (result.IgstTotal == 0m && (result.CgstTotal > 0m || result.SgstTotal > 0m) && Math.Abs(result.CgstTotal - result.SgstTotal) > 0.005m)
@@ -263,5 +330,16 @@ public static class InvoiceMathVerifier
 
         if (grouped.Count > 0)
             result.GstSlabs = grouped;
+    }
+
+    private static string NormalizePartyNameForComparison(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return string.Empty;
+        var tokens = System.Text.RegularExpressions.Regex
+            .Matches(name.ToLowerInvariant(), "[a-z0-9]+")
+            .Select(m => m.Value)
+            .Where(t => t is not ("m" or "s" or "ms" or "co" or "pvt" or "private" or "ltd" or "limited" or "llp" or "inc" or "and" or "the"));
+        return string.Concat(tokens);
     }
 }

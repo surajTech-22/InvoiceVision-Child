@@ -80,13 +80,16 @@ def resolve_default_paths() -> Dict[str, Path]:
         elif paddlex_dir is None and p1.is_dir():
             paddlex_dir = p1
 
+    m_root = models_dir or (app_root / "Runtime" / "models")
+    qwen_vl_4b = m_root / "qwen3-vl-4b" / "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+    qwen_17b = m_root / "qwen3-1.7b" / "Qwen3-1.7B-Q4_K_M.gguf"
     return {
         "llama_server": llama_server or (app_root / "Runtime" / "llama_bin" / "llama-server.exe"),
-        "lighton_model": (models_dir or app_root / "Runtime" / "models") / "lightonocr-2-1b" / "LightOnOCR-2-1B-Q8_0.gguf",
-        "lighton_mmproj": (models_dir or app_root / "Runtime" / "models") / "lightonocr-2-1b" / "mmproj-LightOnOCR-2-1B-f16.gguf",
-        "qwen_text_model": (models_dir or app_root / "Runtime" / "models") / "qwen3-1.7b" / "Qwen3-1.7B-Q4_K_M.gguf",
-        "qwen_model": (models_dir or app_root / "Runtime" / "models") / "qwen3-vl-4b" / "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
-        "qwen_mmproj": (models_dir or app_root / "Runtime" / "models") / "qwen3-vl-4b" / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+        "lighton_model": m_root / "lightonocr-2-1b" / "LightOnOCR-2-1B-Q8_0.gguf",
+        "lighton_mmproj": m_root / "lightonocr-2-1b" / "mmproj-LightOnOCR-2-1B-f16.gguf",
+        "qwen_text_model": qwen_vl_4b if qwen_vl_4b.is_file() else qwen_17b,
+        "qwen_model": qwen_vl_4b,
+        "qwen_mmproj": m_root / "qwen3-vl-4b" / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
         "paddlex_cache": paddlex_dir or (app_root / "Runtime"),
     }
 
@@ -140,8 +143,9 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
                         known_client_gstin=args.client_gstin,
                         direction_hint=args.direction,
                         qr_upi_meta=qr_fast.get("upi_meta"),
+                        memory_db=getattr(args, "memory_db", "") or "",
                     )
-                    fast_mem = apply_supplier_memory(fast_canon, getattr(args, "memory_db", "") or "")
+                    fast_mem = apply_supplier_memory(fast_canon, getattr(args, "memory_db", "") or "", client_gstin=args.client_gstin)
                     fast_audit = fast_canon.get("_audit") or audit_invoice_math(fast_canon)
                     if fast_canon and (fast_canon.get("rows") or fast_canon.get("invoiceNumber") or fast_canon.get("invoiceTotal")):
                         emit_progress(args.progress, 96, "Cached multi-page stitch complete (no re-OCR).")
@@ -221,8 +225,9 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
             known_client_gstin=args.client_gstin,
             direction_hint=args.direction,
             qr_upi_meta=qr_upi_meta,
+            memory_db=memory_db,
         )
-        memory_meta = apply_supplier_memory(canon_lighton, memory_db)
+        memory_meta = apply_supplier_memory(canon_lighton, memory_db, client_gstin=args.client_gstin)
         final_canon = canon_lighton
         final_raw = combined_lighton
     else:
@@ -408,7 +413,9 @@ def main() -> int:
     lo_model = Path(args.lighton_model or defaults["lighton_model"])
     lo_mmproj = Path(args.lighton_mmproj or defaults["lighton_mmproj"])
     pdx_cache = Path(args.paddlex_cache or defaults["paddlex_cache"])
-    q_txt_default = Path(getattr(args, "qwen_text_model", "") or defaults["qwen_text_model"])
+    q_m_default = Path(getattr(args, "qwen_model", "") or defaults["qwen_model"])
+    q_mm_default = Path(getattr(args, "qwen_mmproj", "") or defaults["qwen_mmproj"])
+    q_txt_default = Path(getattr(args, "qwen_text_model", "") or (str(q_m_default) if q_m_default.is_file() else "") or defaults["qwen_text_model"])
 
     from batch_manager import BatchJob, ManagerAgent, run_batch_jobs, serve_warm_daemon
 
@@ -422,6 +429,7 @@ def main() -> int:
             threads=args.threads,
             daemon_log_dir=cache_dir / "logs",
             text_model=q_txt_default if q_txt_default.is_file() else None,
+            qwen_mmproj=q_mm_default if q_mm_default.is_file() else None,
         )
         return serve_warm_daemon(mgr, cache_dir / "warm_daemon.json", idle_timeout_s=args.idle_timeout)
 
@@ -456,6 +464,7 @@ def main() -> int:
                 else None
             ),
             text_model=q_txt_default if q_txt_default.is_file() else None,
+            qwen_mmproj=q_mm_default if q_mm_default.is_file() else None,
         )
         if args.output:
             out_p = Path(args.output).resolve()
@@ -506,10 +515,11 @@ def main() -> int:
         raw_pl = str(payload_dict.get("rawOcrText") or "").strip()
         if not should_attempt_stage25_text_ai(audit_pl, raw_pl, payload_dict.get("canonical")):
             return False
-        q_txt = Path(getattr(args, "qwen_text_model", "") or defaults["qwen_text_model"])
+        q_txt = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
         text_model = q_txt if q_txt.is_file() else Path(args.qwen_model or defaults["qwen_model"])
         if not text_model.is_file():
             return False
+        mmproj_p = Path(getattr(args, "qwen_mmproj", "") or defaults["qwen_mmproj"])
         work_p = Path(args.work_dir).resolve() if args.work_dir else out_path.parent
         emit_progress(args.progress, 68, "Stage 2.5 Text AI analyzing HTML structure & layout memory...")
         if daemon_port > 0:
@@ -520,6 +530,7 @@ def main() -> int:
                     {
                         "workerOutput": str(out_path),
                         "textModel": str(text_model),
+                        "mmprojPath": str(mmproj_p) if mmproj_p.is_file() else "",
                         "workDir": str(work_p),
                         "clientGstin": args.client_gstin,
                         "direction": args.direction,
@@ -532,7 +543,7 @@ def main() -> int:
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=180) as resp:
+                with urllib.request.urlopen(req, timeout=260) as resp:
                     if resp.status == 200 and out_path.is_file():
                         d_tx = json.loads(resp.read().decode("utf-8"))
                         updated = json.loads(out_path.read_text(encoding="utf-8"))
@@ -552,6 +563,7 @@ def main() -> int:
                     direction=args.direction,
                     memory_db=args.memory_db,
                     threads=args.threads,
+                    mmproj_path=mmproj_p if mmproj_p.is_file() else None,
                 )
             if res.get("fullyBalanced") or res.get("improved"):
                 payload_dict["elapsedSec"] = round(float(payload_dict.get("elapsedSec") or 0.0) + (time.perf_counter() - t_tx0), 2)
@@ -599,10 +611,11 @@ def main() -> int:
         raw_pl = str(payload_dict.get("rawOcrText") or "").strip()
         if not raw_pl:
             return False
-        q_txt = Path(getattr(args, "qwen_text_model", "") or defaults["qwen_text_model"])
+        q_txt = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
         text_model = q_txt if q_txt.is_file() else Path(args.qwen_model or defaults["qwen_model"])
         if not text_model.is_file():
             return False
+        mmproj_p = Path(getattr(args, "qwen_mmproj", "") or defaults["qwen_mmproj"])
         work_p = Path(args.work_dir).resolve() if args.work_dir else out_path.parent
         emit_progress(args.progress, 88, "Stage 2 AI Cross-Check verifying Seller/Buyer/Invoice header...")
         if daemon_port > 0:
@@ -613,6 +626,7 @@ def main() -> int:
                     {
                         "workerOutput": str(out_path),
                         "textModel": str(text_model),
+                        "mmprojPath": str(mmproj_p) if mmproj_p.is_file() else "",
                         "workDir": str(work_p),
                         "clientGstin": args.client_gstin,
                         "direction": args.direction,
@@ -625,7 +639,7 @@ def main() -> int:
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=180) as resp:
+                with urllib.request.urlopen(req, timeout=220) as resp:
                     if resp.status == 200 and out_path.is_file():
                         updated = json.loads(out_path.read_text(encoding="utf-8"))
                         payload_dict.update(updated)
@@ -646,6 +660,7 @@ def main() -> int:
                     direction=args.direction,
                     memory_db=args.memory_db,
                     threads=args.threads,
+                    mmproj_path=mmproj_p if mmproj_p.is_file() else None,
                 )
             payload_dict["elapsedSec"] = round(float(payload_dict.get("elapsedSec") or 0.0) + (time.perf_counter() - t_xv0), 2)
             tmp_path = out_path.with_suffix(".json.tmp")
@@ -663,24 +678,26 @@ def main() -> int:
             return False
         if is_partial_continuation_payload(payload_dict):
             return False
-        qwen_txt_m = Path(getattr(args, "qwen_text_model", "") or defaults["qwen_text_model"])
+        qwen_txt_m = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
         qwen_m = Path(args.qwen_model or defaults["qwen_model"])
         qwen_mm = Path(args.qwen_mmproj or defaults["qwen_mmproj"])
         return qwen_txt_m.is_file() or qwen_m.is_file() or (qwen_m.is_file() and qwen_mm.is_file())
 
-    # Reuse warm local daemon (or spawn one safely under lock so parallel bursts share 1 LightOnOCR-2-1B instance)
+    # Reuse warm local daemon (or spawn one safely under lock so parallel bursts share 1 LightOnOCR-2-1B + 1 Qwen3-VL-4B instance)
     daemon_info_file = cache_dir / "warm_daemon.json"
     use_pipeline = mode in ("auto", "fast", "hybrid") and not args.cached_ocr_json
 
     if use_pipeline and not args.no_daemon and os.environ.get("AAH_IVC_NO_DAEMON") != "1":
         import subprocess
         import threading
+        import urllib.error
         import urllib.request
 
         job_id_unique = f"{out_path.parent.name}_{out_path.stem}"
 
         def _try_submit_daemon(port_num: int) -> bool:
-            q_txt_req = Path(getattr(args, "qwen_text_model", "") or defaults["qwen_text_model"])
+            q_txt_req = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
+            q_mm_req = Path(getattr(args, "qwen_mmproj", "") or defaults["qwen_mmproj"])
             req_body = json.dumps(
                 {
                     "invoiceId": job_id_unique,
@@ -693,6 +710,7 @@ def main() -> int:
                     "memoryDb": args.memory_db,
                     "cachedOcrJson": args.cached_ocr_json,
                     "textModel": str(q_txt_req) if q_txt_req.is_file() else "",
+                    "mmprojPath": str(q_mm_req) if q_mm_req.is_file() else "",
                 }
             ).encode("utf-8")
 
@@ -769,6 +787,10 @@ def main() -> int:
                         ]
                         if q_txt_default.is_file():
                             dcmd.extend(["--qwen-text-model", str(q_txt_default)])
+                        if q_m_default.is_file():
+                            dcmd.extend(["--qwen-model", str(q_m_default)])
+                        if q_mm_default.is_file():
+                            dcmd.extend(["--qwen-mmproj", str(q_mm_default)])
                         # pythonw.exe (SUBSYSTEM:WINDOWS) + CREATE_NO_WINDOW + SW_HIDE guarantees
                         # Windows never allocates or flashes a cmd/WindowsTerminal console window.
                         cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -804,8 +826,10 @@ def main() -> int:
                 port = _read_live_port()
 
         if port > 0:
+            submitted_ok = False
             try:
                 if _try_submit_daemon(port):
+                    submitted_ok = True
                     if out_path.is_file():
                         d_out = json.loads(out_path.read_text(encoding="utf-8"))
                         if _needs_qwen_escalation(d_out):
@@ -840,16 +864,23 @@ def main() -> int:
                                         emit_progress(args.progress, 100, f"Done in {round(time.perf_counter()-t_q0,1)}s ({d_out.get('engineUsed', qres.get('engineUsed', 'Hybrid'))})")
                                         return 0
                             except Exception:
-                                _escalate_payload_locally(d_out)
-                                _try_two_stage_ai_crosscheck(d_out, daemon_port=port)
-                                emit_progress(args.progress, 100, f"Done in {d_out.get('elapsedSec', 0)}s ({d_out.get('engineUsed', 'Hybrid')})")
+                                try:
+                                    _escalate_payload_locally(d_out)
+                                    _try_two_stage_ai_crosscheck(d_out, daemon_port=port)
+                                    emit_progress(args.progress, 100, f"Done in {d_out.get('elapsedSec', 0)}s ({d_out.get('engineUsed', 'Hybrid')})")
+                                except Exception:
+                                    pass
                                 return 0
                         if _try_two_stage_ai_crosscheck(d_out, daemon_port=port):
                             emit_progress(args.progress, 100, f"Done in {d_out.get('elapsedSec', 0)}s ({d_out.get('engineUsed', '2Stage-Verified')})")
                             return 0
                     return 0
-            except Exception:
-                pass
+            except Exception as daemon_ex:
+                if submitted_ok or out_path.is_file():
+                    emit_progress(args.progress, 99, f"Warm daemon post-OCR note ({type(daemon_ex).__name__}); using saved output.")
+                    return 0
+                if isinstance(daemon_ex, urllib.error.HTTPError):
+                    raise RuntimeError(f"Warm daemon extraction failed (HTTP {daemon_ex.code}): {daemon_ex}") from daemon_ex
 
     if mode in ("auto", "fast", "hybrid"):
         job = BatchJob(
@@ -862,6 +893,8 @@ def main() -> int:
             direction=args.direction,
             memory_db=Path(args.memory_db) if args.memory_db else None,
             cached_ocr_json=Path(args.cached_ocr_json) if args.cached_ocr_json else None,
+            text_model=q_txt_default if q_txt_default.is_file() else None,
+            qwen_mmproj=q_mm_default if q_mm_default.is_file() else None,
         )
         run_batch_jobs(
             [job],
@@ -873,6 +906,7 @@ def main() -> int:
             threads=args.threads,
             progress_cb=((lambda iid, st, snap: emit_progress(True, 60, f"[{iid}] {st}")) if args.progress else None),
             text_model=q_txt_default if q_txt_default.is_file() else None,
+            qwen_mmproj=q_mm_default if q_mm_default.is_file() else None,
         )
         if job.error:
             raise RuntimeError(job.error)

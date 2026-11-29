@@ -482,27 +482,64 @@ def lookup_layout_rules(
             except Exception:
                 pass
 
-        # Attach recent supplier_corrections (now actively read during extraction!)
+        # Attach recent supplier_corrections (support live `(gstin, invoice_number, field_diffs_json, learned_utc)` and legacy schema)
         corrections: List[Dict[str, Any]] = []
         if sg:
             try:
-                c_rows = conn.execute(
-                    """
-                    SELECT field_name, original_value, corrected_value, created_at
-                    FROM supplier_corrections
-                    WHERE supplier_gstin = ?
-                    ORDER BY id DESC LIMIT 10
-                    """,
-                    (sg,),
-                ).fetchall()
-                corrections = [
-                    {
-                        "field": str(r["field_name"]),
-                        "from": str(r["original_value"]),
-                        "to": str(r["corrected_value"]),
-                    }
-                    for r in c_rows
-                ]
+                cols = {
+                    str(col[1]).lower()
+                    for col in conn.execute("PRAGMA table_info(supplier_corrections)").fetchall()
+                }
+                if "gstin" in cols and "field_diffs_json" in cols:
+                    c_rows = conn.execute(
+                        """
+                        SELECT invoice_number, field_diffs_json, learned_utc
+                        FROM supplier_corrections
+                        WHERE gstin = ?
+                        ORDER BY id DESC LIMIT 10
+                        """,
+                        (sg,),
+                    ).fetchall()
+                    for r in c_rows:
+                        try:
+                            diffs = json.loads(str(r["field_diffs_json"] or "{}"))
+                        except Exception:
+                            diffs = {}
+                        if isinstance(diffs, dict):
+                            if "originalOcrName" in diffs and "verifiedName" in diffs:
+                                o_n = str(diffs.get("originalOcrName") or "").strip()
+                                v_n = str(diffs.get("verifiedName") or "").strip()
+                                if v_n:
+                                    corrections.append({"field": "seller.name", "from": o_n, "to": v_n})
+                            for fk, fv in diffs.items():
+                                if fk in ("originalOcrName", "verifiedName"):
+                                    continue
+                                if isinstance(fv, dict) and ("from" in fv or "to" in fv or "verified" in fv):
+                                    corrections.append({
+                                        "field": str(fk),
+                                        "from": str(fv.get("from", fv.get("original", ""))),
+                                        "to": str(fv.get("to", fv.get("verified", ""))),
+                                    })
+                                elif isinstance(fv, str) and fv.strip():
+                                    corrections.append({"field": str(fk), "from": "", "to": fv.strip()})
+                elif "supplier_gstin" in cols and "field_name" in cols:
+                    c_rows = conn.execute(
+                        """
+                        SELECT field_name, original_value, corrected_value, created_at
+                        FROM supplier_corrections
+                        WHERE supplier_gstin = ?
+                        ORDER BY id DESC LIMIT 10
+                        """,
+                        (sg,),
+                    ).fetchall()
+                    corrections = [
+                        {
+                            "field": str(r["field_name"]),
+                            "from": str(r["original_value"]),
+                            "to": str(r["corrected_value"]),
+                        }
+                        for r in c_rows
+                    ]
             except Exception:
                 corrections = []
 

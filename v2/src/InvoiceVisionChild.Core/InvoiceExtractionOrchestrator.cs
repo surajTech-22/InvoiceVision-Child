@@ -154,7 +154,7 @@ public static class InvoiceExtractionOrchestrator
             throw new IOException("Failed to launch InvoiceVision Python OCR worker.");
 
         var idleTimeout = TimeSpan.FromMinutes(8);
-        var maxWallMinutes = Math.Clamp(resolvedFiles.Length * 10, 45, 90);
+        var maxWallMinutes = Math.Clamp(resolvedFiles.Length * 12, 45, 240);
         using var hardCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         hardCts.CancelAfter(TimeSpan.FromMinutes(maxWallMinutes));
         using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(hardCts.Token);
@@ -209,7 +209,7 @@ public static class InvoiceExtractionOrchestrator
 
         var workerJson = await File.ReadAllTextAsync(workerOutput, cancellationToken).ConfigureAwait(false);
         var result = ConvertWorkerPayloadToResult(workerJson, request, initialDigests);
-        InvoiceMathVerifier.Verify(result);
+        InvoiceMathVerifier.Verify(result, request.ClientGstin, request.DirectionHint);
 
         if (!string.IsNullOrWhiteSpace(request.OutputPath))
             WriteJsonAtomically(request.OutputPath, result);

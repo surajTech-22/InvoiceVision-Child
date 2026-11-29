@@ -240,6 +240,130 @@ def _row_to_profile(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any
     }
 
 
+def _collect_memory_suppliers(conn: sqlite3.Connection, client_norm: str = "") -> Dict[str, Dict[str, Any]]:
+    """Aggregate saved suppliers across supplier_profiles, supplier_layout_rules, and agent_memory."""
+    out: Dict[str, Dict[str, Any]] = {}
+    try:
+        for row in conn.execute("SELECT gstin, canonical_name, aliases_json, confirmed_count FROM supplier_profiles").fetchall():
+            g = normalize_gstin(row["gstin"])
+            if not is_valid_gstin(g) or (client_norm and g == client_norm):
+                continue
+            cname = re.sub(r"\s+", " ", str(row["canonical_name"] or "").strip())
+            aliases: List[str] = []
+            try:
+                aliases = [str(a).strip() for a in json.loads(row["aliases_json"] or "[]") if str(a).strip()]
+            except Exception:
+                pass
+            if cname and cname not in aliases:
+                aliases.insert(0, cname)
+            out[g] = {
+                "gstin": g,
+                "canonicalName": cname,
+                "aliases": aliases,
+                "score": int(row["confirmed_count"] or 1) * 10 + (5 if cname else 0),
+            }
+    except Exception:
+        pass
+    try:
+        for row in conn.execute("SELECT gstin, rules_json, hit_count FROM agent_memory WHERE agent_name = 'supplier_identity'").fetchall():
+            g = normalize_gstin(row["gstin"])
+            if not is_valid_gstin(g) or (client_norm and g == client_norm):
+                continue
+            try:
+                rj = json.loads(row["rules_json"] or "{}")
+            except Exception:
+                rj = {}
+            sname = re.sub(r"\s+", " ", str(rj.get("sellerName") or "").strip())
+            if g not in out:
+                out[g] = {"gstin": g, "canonicalName": sname, "aliases": ([sname] if sname else []), "score": int(row["hit_count"] or 1)}
+            else:
+                if not out[g]["canonicalName"] and sname:
+                    out[g]["canonicalName"] = sname
+                if sname and sname not in out[g]["aliases"]:
+                    out[g]["aliases"].append(sname)
+    except Exception:
+        pass
+    return out
+
+
+def resolve_gstin_from_memory(
+    db_path: str,
+    raw_gstin: str = "",
+    candidate_name: str = "",
+    client_gstin: str = "",
+) -> Tuple[str, str, str]:
+    """Resolve valid (gstin, canonical_name, reason) via exact GSTIN, <=2-char OCR typo match, or saved supplier name."""
+    if not db_path or not Path(db_path).is_file():
+        return "", "", ""
+    ensure_memory_db(db_path)
+    g_raw = normalize_gstin(raw_gstin)
+    client_norm = normalize_gstin(client_gstin)
+    if client_norm and g_raw == client_norm:
+        return "", "", "client_gstin_excluded"
+
+    with _connect(db_path) as conn:
+        suppliers = _collect_memory_suppliers(conn, client_norm=client_norm)
+        if not suppliers:
+            return "", "", ""
+
+        # 1. Exact valid GSTIN match
+        if is_valid_gstin(g_raw) and g_raw in suppliers:
+            info = suppliers[g_raw]
+            return g_raw, str(info.get("canonicalName") or ""), "exact_gstin"
+
+        cand_tok = _norm_name_tokens(candidate_name)
+        cand_dist = _distinctive_name_tokens(candidate_name)
+
+        # 2. Fuzzy 15-char OCR typo match (<= 2 differing characters against saved valid GSTINs)
+        if len(g_raw) == 15 and sum(1 for ch in g_raw[2:7] if ch.isalpha()) >= 2:
+            best_fuzzy: Optional[Tuple[int, float, Dict[str, Any]]] = None
+            for sg, info in suppliers.items():
+                diff_cnt = sum(1 for a, b in zip(g_raw, sg) if a != b)
+                if diff_cnt > 2:
+                    continue
+                name_sim = 1.0
+                if len(cand_tok) >= 4:
+                    name_sim = max(
+                        (difflib.SequenceMatcher(None, cand_tok, _norm_name_tokens(a)).ratio() for a in (info["aliases"] or [info["canonicalName"]])),
+                        default=0.0,
+                    )
+                    if name_sim < 0.55:
+                        continue
+                key_t = (-diff_cnt, name_sim, info["score"])
+                if best_fuzzy is None or key_t > (best_fuzzy[0], best_fuzzy[1], best_fuzzy[2]["score"]):
+                    best_fuzzy = (-diff_cnt, name_sim, info)
+            if best_fuzzy is not None:
+                info = best_fuzzy[2]
+                return info["gstin"], str(info.get("canonicalName") or ""), "fuzzy_gstin_memory"
+
+        # 3. Strong supplier name -> saved GSTIN lookup when GSTIN was blank/corrupted
+        if len(cand_tok) >= 4 and not is_valid_gstin(g_raw):
+            hits: List[Tuple[float, Dict[str, Any]]] = []
+            for sg, info in suppliers.items():
+                best_n = 0.0
+                for n in (info["aliases"] or [info["canonicalName"]]):
+                    nn = _norm_name_tokens(n)
+                    if len(nn) < 4:
+                        continue
+                    sc = difflib.SequenceMatcher(None, cand_tok, nn).ratio()
+                    nn_d = _distinctive_name_tokens(n)
+                    if len(cand_dist) >= 3 and len(nn_d) >= 3:
+                        d_sc = difflib.SequenceMatcher(None, cand_dist, nn_d).ratio()
+                        if d_sc < 0.85:
+                            continue
+                    if sc > best_n:
+                        best_n = sc
+                if best_n >= 0.85:
+                    hits.append((best_n, info))
+            if hits:
+                hits.sort(key=lambda x: (x[0], x[1]["score"]), reverse=True)
+                # Only resolve unambiguously if top score dominates or single supplier matches
+                if len(hits) == 1 or hits[0][0] >= 0.94 or (hits[0][0] - hits[1][0] >= 0.05):
+                    info = hits[0][1]
+                    return info["gstin"], str(info.get("canonicalName") or ""), "name_to_gstin_memory"
+    return "", "", ""
+
+
 def lookup_supplier_profile(db_path: str, seller_gstin: str, seller_name: str = "", client_gstin: str = "") -> Optional[Dict[str, Any]]:
     if not db_path or not Path(db_path).is_file():
         return None
@@ -501,25 +625,72 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
     seller = canon.get("seller") or {}
     buyer = canon.get("buyer") or {}
     seller_gstin = normalize_gstin(str(seller.get("gstin") or ""))
+    buyer_gstin = normalize_gstin(str(buyer.get("gstin") or ""))
     client_norm = normalize_gstin(client_gstin)
     seller_name = str(seller.get("name") or "").strip()
+    buyer_name = str(buyer.get("name") or "").strip()
+
+    is_sales_side = bool(client_norm and seller_gstin == client_norm and (not buyer_gstin or buyer_gstin != client_norm))
+    cp_role = "buyer" if is_sales_side else "seller"
+    cp_obj = buyer if is_sales_side else seller
+    cp_gstin = buyer_gstin if is_sales_side else seller_gstin
+    cp_name = buyer_name if is_sales_side else seller_name
 
     meta: Dict[str, Any] = {
         "profileFound": False,
-        "gstin": seller_gstin,
+        "gstin": cp_gstin,
         "canonicalName": "",
         "confirmedCount": 0,
         "preferredDirection": "",
         "preferredRecognitionMode": "",
         "appliedRules": [],
     }
-    if not db_path or (client_norm and seller_gstin == client_norm):
+    if not db_path or not Path(db_path).is_file():
+        return meta
+    if client_norm and cp_gstin == client_norm:
         return meta
 
-    profile = lookup_supplier_profile(db_path, seller_gstin, seller_name, client_gstin=client_norm)
+    changed = False
+    if not is_valid_gstin(cp_gstin):
+        mem_g, mem_name, mem_why = resolve_gstin_from_memory(db_path, cp_gstin, cp_name, client_gstin=client_norm)
+        if is_valid_gstin(mem_g) and (not client_norm or mem_g != client_norm):
+            cp_obj["gstin"] = mem_g
+            canon[cp_role] = cp_obj
+            cp_gstin = mem_g
+            if is_sales_side:
+                buyer_gstin = mem_g
+            else:
+                seller_gstin = mem_g
+            meta["gstin"] = mem_g
+            meta["appliedRules"].append(f"Restored verified {cp_role} GSTIN {mem_g} ({mem_why})")
+            changed = True
+            if mem_name and _norm_name_tokens(cp_name) != _norm_name_tokens(mem_name):
+                cp_obj["name"] = mem_name
+                cp_name = mem_name
+                meta["appliedRules"].append(f"Applied learned {cp_role} name '{mem_name}'")
+
+    profile = lookup_supplier_profile(db_path, cp_gstin, cp_name, client_gstin=client_norm)
     if profile is None:
+        # Check agent_memory ('supplier_identity') / layout rules via resolve_gstin_from_memory
+        mem_g, mem_name, mem_why = resolve_gstin_from_memory(db_path, cp_gstin, cp_name, client_gstin=client_norm)
+        if mem_name and _norm_name_tokens(cp_name) != _norm_name_tokens(mem_name):
+            cp_obj["name"] = mem_name
+            canon[cp_role] = cp_obj
+            meta["profileFound"] = True
+            meta["canonicalName"] = mem_name
+            meta["appliedRules"].append(f"Applied agent_memory {cp_role} name '{mem_name}'")
+            changed = True
+        if changed:
+            from gst_parser import normalize_canonical_dict
+
+            raw_text = str(canon.pop("_rawText", "") or "")
+            canon.pop("_audit", None)
+            refreshed = normalize_canonical_dict(canon, raw_text=raw_text)
+            canon.clear()
+            canon.update(refreshed)
+            canon["_audit"] = audit_invoice_math(canon, known_client_gstin=client_norm)
         return meta
-    if is_valid_gstin(seller_gstin) and normalize_gstin(profile.get("gstin")) != seller_gstin:
+    if is_valid_gstin(cp_gstin) and normalize_gstin(profile.get("gstin")) != cp_gstin:
         return meta
 
     meta["profileFound"] = True
@@ -529,19 +700,22 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
     meta["preferredDirection"] = profile["preferredDirection"]
     meta["preferredRecognitionMode"] = profile["preferredRecognitionMode"]
 
-    changed = False
-    if not is_valid_gstin(seller_gstin) and is_valid_gstin(profile["gstin"]):
-        seller["gstin"] = profile["gstin"]
-        canon["seller"] = seller
-        seller_gstin = profile["gstin"]
-        meta["appliedRules"].append(f"Restored verified seller GSTIN {seller_gstin} from alias memory")
+    if not is_valid_gstin(cp_gstin) and is_valid_gstin(profile["gstin"]):
+        cp_obj["gstin"] = profile["gstin"]
+        canon[cp_role] = cp_obj
+        cp_gstin = profile["gstin"]
+        if is_sales_side:
+            buyer_gstin = cp_gstin
+        else:
+            seller_gstin = cp_gstin
+        meta["appliedRules"].append(f"Restored verified {cp_role} GSTIN {cp_gstin} from alias memory")
         changed = True
 
     canon_name = profile["canonicalName"]
-    if canon_name and _norm_name_tokens(seller_name) != _norm_name_tokens(canon_name):
-        seller["name"] = canon_name
-        canon["seller"] = seller
-        meta["appliedRules"].append(f"Applied learned seller name '{canon_name}'")
+    if canon_name and _norm_name_tokens(cp_name) != _norm_name_tokens(canon_name):
+        cp_obj["name"] = canon_name
+        canon[cp_role] = cp_obj
+        meta["appliedRules"].append(f"Applied learned {cp_role} name '{canon_name}'")
         changed = True
 
     buyer_gstin = normalize_gstin(str(buyer.get("gstin") or ""))

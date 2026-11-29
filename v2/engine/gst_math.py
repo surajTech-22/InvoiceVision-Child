@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import difflib
 import re
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 GSTIN_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -138,28 +140,36 @@ def is_supported_gst_rate(rate: float) -> bool:
 
 
 PARTY_NOISE_PREFIX_RE = re.compile(
-    r"^(?:page\s*(?:no\.?)?\s*\d*|print\s+copy|pan(?:\s+no)?|fssai(?:\s+(?:no|lic))?|essai(?:\s+lic)?|gst(?:\s*(?:no|num|number))?|gstin(?:/uin)?|gstn(?:\s+no)?|state(?:\s+name|\s+code)?|"
-    r"phone|ph(?:\s+no)?|mob(?:ile)?|contact|email|e-?mail|tel\.?\s*/\s*email|cin|van|beat|order\s*(?:no|number)|customer\s+order|dse\s+name|"
-    r"salesperson|vehicle(?:\s*(?:no|num|number))?|ud(?:ay|y)?am(?:\s*(?:no|num|number|reg))?|msme(?:\s*(?:no|num|number))?|khatha\s+(?:no|number)|pid|mkt|eway|e-?way|irn|tkn|ack\.?\s*(?:no|date)|e-?inv|from|to|buyer(?:\s*\(bill\s*to\))?|"
+    r"^(?:page\s*(?:no\.?)?\s*\d*|print\s+copy|pan(?:\s+no)?|fssai(?:\s+(?:no|lic|exp))?|food\s+license|essai(?:\s+lic)?|"
+    r"gst(?:\s*(?:no|num|number))?|gstin(?:/uin)?|gstn(?:\s+no)?|state(?:\s+name|\s+code)?|"
+    r"(?:seller|buyer)'?s?\s*state|'s\s+state|"
+    r"(?:ka|mh|tn|ap|kl|ts|dl|gj|rj|up)-\d{2}\b|"
+    r"phone(?:\s+no)?|ph(?:\s+no)?|mob(?:ile)?(?:\s+no)?|dist\s*ph|contact|email|e-?mail|tel\.?\s*/\s*email|cin|van|"
+    r"beat(?:\s+name)?|route(?:\s*(?:no|name))?|salesman|salesrep|dse\s+(?:name|sector)|"
+    r"order\s*(?:no|number)|customer\s+order|vehicle(?:\s*(?:no|num|number))?|"
+    r"ud(?:ay|y)?am(?:\s*(?:no|num|number|reg))?|msme(?:\s*(?:no|num|number))?|khatha\s+(?:no|number)|pid|mkt|"
+    r"eway|e-?way|irn|tkn|ack\.?\s*(?:no|date)|e-?inv|from|to|buyer(?:\s*\(bill\s*to\))?|"
     r"sn\.?|sl\.?\s*no|sr\.?\s*no|product(?:\s+name)?|particulars|description\s+of\s+goods|item\s+name|hsn(?:/sac)?|qty|quantity|mrp|amount|"
-    r"bill\s*to(?:\s+gstin)?|billed\s*to|ship\s*to(?:\s+gstin)?|shipping\s+(?:address|date)|supplier\s+address|registered\s+address|customer\s+(?:address|details)|"
-    r"cust\.?\s*code|party\s+(?:mobile|gstin)|branch\s+name|channel|tax\s+type|place\s+of\s+(?:sale|supply)|mode\s+of\s+payment|"
+    r"bill\s*to(?:\s+gstin)?|billed\s*to|ship\s*to(?:\s+gstin)?|shipped\s*to|shipping\s+(?:address|date)|"
+    r"supplier\s+address|registered\s+address|billing\s+address|customer\s+(?:address|details)|"
+    r"(?:cust|ret|rtr|urc)\.?\s*code|party\s+(?:mobile|gstin)|branch\s+name|channel|tax\s+type|place\s+of\s+(?:sale|supply)|mode\s+of\s+payment|"
     r"cn\s+(?:number|date)|sdp\s+id|number\s+of\s+totes|ids?\s+of\s+totes|scan\s+this\s+qr|"
-    r"date|dated|inv(?:oice)?\s*(?:no|number|date|dt)|bill\s*(?:no|number|date|dt)|doc(?:ument)?\s*(?:no|number|date)|voucher\s*(?:no|number)|sm\s+name|rt\s+name|all\s+taxes\s+are|"
+    r"date|dated|inv(?:oice)?\s*(?:no|number|date|dt|details)|bill\s*(?:no|number|date|dt)|doc(?:ument)?\s*(?:no|number|date)|voucher\s*(?:no|number)|"
+    r"sm\s+name|rt\s+name|retailer\s*name|all\s+taxes\s+are|claim|tal\s*%?|credit\s+customer|"
     r"gst\s+invoice(?:/cash)?|tax\s+invoice(?:\s*\(credit\))?|bill\s+of\s+supply|original(?:\s+for\s+recipient)?|"
-    r"duplicate|triplicate|reverse\s+charge|for)(?:$|\b|[:.\s])",
+    r"duplicate|triplicate|reverse\s+charge|for)(?:$|\b|[:.\s\-])",
     re.IGNORECASE,
 )
 
 ADDRESS_HINT_RE = re.compile(
     r"\b(?:main\b|cross|road|rd\b|street|st\b|yard|apmc|a\s*p\s*m\s*c|ayard|nagar|puram|phase|plot|industrial|layout|extension|ddpi|d\.?d\.?p\.?i|circle|enclave|survey|"
-    r"ward\s+no|pin\s*code|near|beside|opp\.?|bengaluru|bangalore|tumkur|thumkur|tumakur|tumakuru|mysuru|mysore|karnataka|india|"
+    r"ward\s+no|pin\s*code|near|beside|opp\.?|bengaluru|bangalore|tumkur|thumkur|tumakur|tumakuru|mysuru|mysore|karnataka|kamataka|india|"
     r"k(?:ha|at|ath)a\s+no|bata?wadi|balawadi|mandipet|belagumba)\b",
     re.IGNORECASE,
 )
 
 BUSINESS_KEYWORD_RE = re.compile(
-    r"\b(?:enterprises?|traders|trading|marketing|distributors|agencies|agro|foods|pvt\s+ltd|private\s+limited|llp|limited|ltd\.?|inc\.?|corp\.?|company|wholesale|retail|cash\s+and\s+carry|stores|industries)\b",
+    r"\b(?:enterprises?|traders|treding|trading|marketing|distributors|agencies|agro|foods|pvt\s+ltd|private\s+limited|llp|limited|ltd\.?|inc\.?|corp\.?|company|wholesale|retail|cash\s+and\s+carry|stores|industries)\b",
     re.IGNORECASE,
 )
 
@@ -170,7 +180,8 @@ _SIGNATORY_NOISE_RE = re.compile(
 
 
 def _strip_party_md(s: str) -> str:
-    s = re.sub(r"[*#`\\]+", "", s or "")
+    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", s or "")
+    s = re.sub(r"[*#`\\]+", "", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -179,7 +190,8 @@ def clean_party_name_candidate(s: str) -> str:
     s = _strip_party_md(s)
     s = re.sub(r"^\(\s*(?:registered\s+as\s+)?(.+?)\s*\)$", r"\1", s, flags=re.IGNORECASE)
     s = re.sub(
-        r"^(?:party\s*name|customer\s*name|buyer\s*name|supplier\s*name|seller\s*name|company\s+known\s+as|formerly\s+known\s+as|registered\s+as|m/s\.?)\s*[:\-]?\s+",
+        r"^(?:retailer\s*name|party\s*name|customer\s*name|buyer\s*name|supplier\s*name|seller\s*name|"
+        r"company\s+known\s+as|formerly\s+known\s+as|registered\s+as|bill(?:ed)?\s*to|ship(?:ped)?\s*to|m/s\.?)\s*[:\-]?\s+",
         "",
         s,
         flags=re.IGNORECASE,
@@ -187,12 +199,17 @@ def clean_party_name_candidate(s: str) -> str:
     m_to = re.match(r"^(?:to|from)\.?\s*[:\-]?\s+(.{3,})$", s, re.IGNORECASE)
     if m_to:
         s = m_to.group(1)
+    s = re.sub(r"^[A-Za-z]-\d{1,3}-(?=[A-Za-z])", "", s)
     s = re.sub(r"\s+\d{10}(?:\s+[A-Z])?\s*$", "", s)
     s = re.sub(r"\s+20\d{2}-20\d{2}\s*(?:\([^)]*\))?\s*$", "", s)
-    s = s.strip(" :-|,")
-    if len(s) < 3 or s.startswith("&") or s.lower() in ("address", "name & address"):
+    s = s.strip(" :-|,'\"")
+    if len(s) < 3 or s.startswith("&") or s.lower() in ("address", "name & address", "invoice details", "billing address", "shipping address"):
         return ""
     if PARTY_NOISE_PREFIX_RE.match(s):
+        return ""
+    if re.match(r"^(?:ka|mh|tn|ap|kl|ts|dl)-\d{2}(?:\b|[\-\s])", s, re.IGNORECASE):
+        return ""
+    if re.search(r"(?:karnataka|kamataka)\s*$", s, re.IGNORECASE) and len(s.split()) <= 3 and not BUSINESS_KEYWORD_RE.search(s):
         return ""
     if ADDRESS_HINT_RE.search(s) and not BUSINESS_KEYWORD_RE.search(s):
         return ""
@@ -205,13 +222,17 @@ def clean_party_name_candidate(s: str) -> str:
 
 def is_suspicious_party_name(s: str) -> Tuple[bool, str]:
     """Return (is_suspicious, reason) for an extracted Seller/Buyer firm name."""
-    raw = _strip_party_md(s).strip(" :-|,")
+    raw = _strip_party_md(s).strip(" :-|,'\"")
     if not raw:
         return True, "empty"
     if len(raw) < 3:
         return True, "too_short"
     if PARTY_NOISE_PREFIX_RE.match(raw):
         return True, "noise_label_prefix"
+    if re.match(r"^(?:ka|mh|tn|ap|kl|ts|dl)-\d{2}(?:\b|[\-\s])", raw, re.IGNORECASE):
+        return True, "state_code_noise"
+    if re.search(r"\broute\s*(?:name|no)\b|\burc\s*code\b|\bretailer\s*name\b", raw, re.IGNORECASE):
+        return True, "noise_metadata"
     if ADDRESS_HINT_RE.search(raw) and not BUSINESS_KEYWORD_RE.search(raw):
         return True, "address_or_city_only"
     if re.fullmatch(r"[\d\W]+", raw) or re.match(r"^[0-9]{6,}", raw):
@@ -221,6 +242,327 @@ def is_suspicious_party_name(s: str) -> Tuple[bool, str]:
     if re.fullmatch(r"(?:unknown|n/?a|nil|none|cash|self)", raw, re.IGNORECASE):
         return True, "placeholder"
     return False, ""
+
+
+def _canon_client_compare(s: str) -> str:
+    """Normalize a firm name for Client vs Counterparty collision checks."""
+    txt = _strip_party_md(s).upper()
+    txt = re.sub(r"\([^)]*\)", " ", txt)
+    txt = re.sub(r"\b[A-Z]-\d{1,3}-", " ", txt)
+    txt = re.sub(r"\b\d{6,}\b", " ", txt)
+    txt = re.sub(
+        r"^(?:M/S\.?|MESSRS\.?|RETAILER\s*NAME|PARTY\s*NAME|BUYER\s*NAME|CUSTOMER\s*NAME|TO\.?|FROM\.?)\s*[:\-]?\s*",
+        "",
+        txt,
+    )
+    txt = re.sub(r"[^A-Z0-9]+", " ", txt).strip()
+    tokens = []
+    drop = {"M", "S", "N", "TUMKUR", "TUMAKURU", "THUMKUR", "APMC", "YARD", "BATAWADI", "M", "P", "C", "MPC"}
+    for t in txt.split():
+        if t in drop:
+            continue
+        if t in ("TREDING", "TRADNG", "TR"):
+            t = "TRADING"
+        elif t == "BALAGI":
+            t = "BALAJI"
+        tokens.append(t)
+    # Remove trailing CO/LTD/PVT modifiers only when comparing core tokens separately
+    return " ".join(tokens)
+
+
+def names_match_client(name: str, client_names: List[str]) -> bool:
+    """Return True if candidate party name refers to the client's own firm (prevents Client Name in Counterparty)."""
+    if not name or not client_names:
+        return False
+    na = _canon_client_compare(name)
+    if len(na) < 4:
+        return False
+    core_drop = {"CO", "COMPANY", "TRADERS", "TRADING", "ENTERPRISES", "PVT", "PRIVATE", "LTD", "LIMITED", "AND"}
+    ta_all = set(na.split())
+    ta_core = {t for t in ta_all if t not in core_drop}
+    na_compact = na.replace(" ", "")
+    for cn in client_names:
+        nb = _canon_client_compare(cn)
+        if len(nb) < 4:
+            continue
+        if na == nb or na_compact == nb.replace(" ", ""):
+            return True
+        if difflib.SequenceMatcher(None, na_compact, nb.replace(" ", "")).ratio() >= 0.80:
+            return True
+        tb_all = set(nb.split())
+        tb_core = {t for t in tb_all if t not in core_drop}
+        if ta_core and tb_core and (ta_core == tb_core or (len(ta_core & tb_core) >= len(tb_core) and "TRADING" in ta_all and "TRADING" in tb_all)):
+            return True
+        inter = len(ta_all & tb_all)
+        if inter >= 2 and inter / max(1, min(len(ta_all), len(tb_all))) >= 0.80:
+            return True
+    return False
+
+
+def _infer_client_names_from_raw(raw_text: str, client_gstin: str, known_client_name: str = "", buyer_name: str = "") -> List[str]:
+    names: List[str] = []
+    if known_client_name and known_client_name.strip():
+        names.append(known_client_name.strip())
+    lines = _html_to_logical_lines(raw_text) if raw_text else []
+    cg = re.sub(r"[^A-Z0-9]", "", (client_gstin or "").upper())
+    if cg and lines:
+        cg_pan = cg[2:12] if len(cg) == 15 else cg
+        for idx, ln in enumerate(lines[:80]):
+            norm_ln = re.sub(r"[^A-Z0-9]", "", ln.upper())
+            if cg in norm_ln or (len(cg_pan) == 10 and cg_pan in norm_ln):
+                for off in range(1, 8):
+                    if idx - off < 0:
+                        break
+                    prev = lines[idx - off]
+                    if re.search(r"\b(?:seller|from|supplier)\b", prev, re.IGNORECASE):
+                        break
+                    c = clean_party_name_candidate(prev)
+                    if c and ("BALAJI" in c.upper() or re.search(r"\b(?:bill\s*to|billed\s*to|buyer|ship\s*to|retailer)\b", " ".join(lines[max(0, idx - off - 2):idx - off + 1]), re.IGNORECASE)):
+                        names.append(c)
+                        break
+    for b_cand in (buyer_name,):
+        if b_cand and not is_suspicious_party_name(b_cand)[0]:
+            if any("BALAJI" in n.upper() for n in names) or "BALAJI" in b_cand.upper():
+                names.append(b_cand)
+    # Deduplicate preserving order
+    out: List[str] = []
+    seen = set()
+    for n in names:
+        k = _canon_client_compare(n)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(n)
+    return out
+
+
+def enforce_post_extraction_ground_rules(
+    inv: Dict[str, Any],
+    raw_text: str = "",
+    known_client_gstin: str = "",
+    known_client_name: str = "",
+    direction_hint: str = "Auto",
+    memory_db: str = "",
+) -> List[str]:
+    """
+    Apply deterministic post-extraction Ground Rules on canonical invoice dict:
+      Rule 1: Strict GSTIN regex + Mod-36 validation (clear garbage like phone numbers).
+      Rule 2: Client GSTIN lock + Counterparty Name != Client Name + Junk Name cleanup.
+      Rule 3: Saved Supplier GSTIN -> Canonical Name lookup from supplier_memory.db.
+      Rule 4: Credit note always non-negative + header taxable != grand-total copy guard + small round-off snap.
+    """
+    repairs: List[str] = []
+    meta = inv.get("_meta") if isinstance(inv.get("_meta"), dict) else {}
+    if known_client_gstin and not meta.get("known_client_gstin"):
+        meta["known_client_gstin"] = known_client_gstin
+    if known_client_name and not meta.get("known_client_name"):
+        meta["known_client_name"] = known_client_name
+    if direction_hint and direction_hint != "Auto" and not meta.get("direction_hint"):
+        meta["direction_hint"] = direction_hint
+    if meta:
+        inv["_meta"] = meta
+
+    raw = raw_text or str(meta.get("raw_text") or "")
+    eff_cg_raw = known_client_gstin or str(meta.get("known_client_gstin") or "")
+    eff_cn_raw = known_client_name or str(meta.get("known_client_name") or "")
+    eff_dir_hint = direction_hint if direction_hint != "Auto" else str(meta.get("direction_hint") or "Auto")
+
+    seller = dict(inv.get("seller") or {"name": "", "gstin": ""})
+    buyer = dict(inv.get("buyer") or {"name": "", "gstin": ""})
+
+    cg, cg_ok, _ = repair_gstin(eff_cg_raw) if eff_cg_raw else ("", False, "")
+    pan_hints = re.findall(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b", raw.upper()) if raw else []
+
+    # Rule 1: Normalize & validate both GSTINs strictly; discard phone/invalid numbers
+    for role, party in (("seller", seller), ("buyer", buyer)):
+        raw_g = str(party.get("gstin") or "").strip()
+        if not raw_g:
+            party["gstin"] = ""
+            continue
+        rep_g, ok_g, _ = repair_gstin(raw_g, pan_hints=pan_hints)
+        if ok_g:
+            party["gstin"] = rep_g
+        else:
+            # Reject invalid GSTIN strings (e.g. phone number 9731329698D)
+            repairs.append(f"Rule1: cleared invalid {role}.gstin '{raw_g}'")
+            party["gstin"] = ""
+
+    # Collect valid GSTINs from raw text (preserving document order) for swap/rescue
+    raw_valid_gstins: List[str] = []
+    if raw:
+        for m_g in re.finditer(r"\b([0-9A-Za-z]{14,16})\b", re.sub(r"[^A-Za-z0-9\s]", " ", raw)):
+            tok = m_g.group(1)
+            if tok.isdigit():
+                continue
+            rg, rok, _ = repair_gstin(tok, pan_hints=pan_hints)
+            if rok and rg not in raw_valid_gstins:
+                raw_valid_gstins.append(rg)
+
+    # Rule 2A: Determine effective Purchase vs Sales direction and lock Client GSTIN
+    s_g = seller["gstin"]
+    b_g = buyer["gstin"]
+    s_name = str(seller.get("name") or "").strip()
+    b_name = str(buyer.get("name") or "").strip()
+    client_names = _infer_client_names_from_raw(raw, cg if cg_ok else "", eff_cn_raw, b_name)
+
+    def _is_sales_doc() -> bool:
+        h = (eff_dir_hint or "Auto").strip().lower()
+        if h == "sales":
+            return True
+        if h == "purchase":
+            return False
+        if cg_ok and s_g == cg:
+            # Explicit Sales evidence only if "For <ClientName>" signature exists and no other supplier firm holds another GSTIN
+            other_raw = [g for g in raw_valid_gstins if g != cg]
+            if not other_raw:
+                sig_lines = _html_to_logical_lines(raw)[-20:] if raw else []
+                for ln in reversed(sig_lines):
+                    m_f = re.search(r"\bfor\s+(.+)$", ln, re.IGNORECASE)
+                    if m_f and names_match_client(m_f.group(1), client_names):
+                        return True
+        return False
+
+    is_sales = _is_sales_doc()
+    if cg_ok:
+        if not is_sales:
+            # Purchase: Client GSTIN MUST NEVER stay in Seller!
+            if s_g == cg:
+                other_cand = b_g if (b_g and b_g != cg) else next((g for g in raw_valid_gstins if g != cg), "")
+                if other_cand:
+                    repairs.append(f"Rule2: swapped Client GSTIN out of seller.gstin ({cg} -> buyer, supplier {other_cand} -> seller)")
+                    seller["gstin"] = other_cand
+                    buyer["gstin"] = cg
+                else:
+                    repairs.append(f"Rule2: moved Client GSTIN {cg} from seller.gstin to buyer.gstin")
+                    seller["gstin"] = ""
+                    buyer["gstin"] = cg
+            elif not buyer["gstin"] and (cg in raw_valid_gstins or (cg[2:12] in re.sub(r"[^A-Z0-9]", "", raw.upper()) if raw else False)):
+                buyer["gstin"] = cg
+                repairs.append(f"Rule2: restored buyer.gstin = Client GSTIN {cg}")
+        else:
+            if b_g == cg:
+                other_cand = s_g if (s_g and s_g != cg) else next((g for g in raw_valid_gstins if g != cg), "")
+                buyer["gstin"] = other_cand
+                seller["gstin"] = cg
+                repairs.append(f"Rule2: swapped Client GSTIN to seller.gstin ({cg}) on Sales bill")
+
+    # Deduplicate identical Seller & Buyer GSTIN
+    if seller["gstin"] and seller["gstin"] == buyer["gstin"]:
+        if cg_ok and seller["gstin"] == cg and not is_sales:
+            seller["gstin"] = ""
+        else:
+            buyer["gstin"] = ""
+        repairs.append("Rule1: cleared duplicate identical GSTIN across seller/buyer")
+
+    # Rule 2B: Junk name filter on both sides
+    for role, party in (("seller", seller), ("buyer", buyer)):
+        cur_n = str(party.get("name") or "").strip()
+        if cur_n:
+            bad_n, why_n = is_suspicious_party_name(cur_n)
+            if bad_n:
+                repairs.append(f"Rule2: cleared junk {role}.name '{cur_n}' ({why_n})")
+                party["name"] = ""
+            else:
+                cleaned_c = clean_party_name_candidate(cur_n)
+                if cleaned_c and cleaned_c != cur_n:
+                    party["name"] = cleaned_c
+
+    # Rule 2C: Counterparty Name cannot match Client Name!
+    cp_role = "buyer" if is_sales else "seller"
+    own_role = "seller" if is_sales else "buyer"
+    cp_party = buyer if is_sales else seller
+    own_party = seller if is_sales else buyer
+    if cp_party.get("name") and client_names and names_match_client(cp_party["name"], client_names):
+        misplaced = cp_party["name"]
+        if not own_party.get("name"):
+            own_party["name"] = misplaced
+        cp_party["name"] = ""
+        repairs.append(f"Rule2: stripped Client name '{misplaced}' from counterparty ({cp_role}.name)")
+
+    # Rule 3: Saved Supplier Memory resolution (fuzzy GSTIN repair + name->GSTIN + GSTIN->Canonical Name)
+    if memory_db and Path(memory_db).is_file():
+        try:
+            from supplier_memory import apply_supplier_memory, resolve_gstin_from_memory
+
+            temp_canon = {
+                **inv,
+                "seller": seller,
+                "buyer": buyer,
+            }
+            if not cp_party.get("gstin"):
+                mg, mname, mwhy = resolve_gstin_from_memory(
+                    memory_db,
+                    raw_gstin="",
+                    candidate_name=str(cp_party.get("name") or ""),
+                    client_gstin=cg if cg_ok else "",
+                )
+                if mg and (not cg_ok or mg != cg):
+                    cp_party["gstin"] = mg
+                    repairs.append(f"Rule3: filled {cp_role}.gstin={mg} ({mwhy})")
+                    if mname and not cp_party.get("name"):
+                        cp_party["name"] = mname
+
+            # Save memory_db snapshot cleanly without recursing into normalize_canonical_dict endlessly
+            mem_meta = apply_supplier_memory(temp_canon, memory_db, client_gstin=cg if cg_ok else "")
+            if mem_meta.get("appliedRules"):
+                repairs.extend(f"Rule3: {ar}" for ar in mem_meta["appliedRules"])
+                seller = dict(temp_canon.get("seller") or seller)
+                buyer = dict(temp_canon.get("buyer") or buyer)
+                for k_upd in ("rows", "invoiceNumber", "taxableTotal", "cgstTotal", "sgstTotal", "igstTotal", "invoiceTotal"):
+                    if k_upd in temp_canon:
+                        inv[k_upd] = temp_canon[k_upd]
+        except Exception:
+            pass
+
+    # If counterparty name is still empty on Purchase while we have raw text & valid supplier GSTIN, try independent cross-verify extraction
+    if raw and not str(seller.get("name") or "").strip():
+        ind_tmp = independent_cross_verify_invoice({"seller": seller, "buyer": buyer, "rows": inv.get("rows") or []}, raw_text=raw)
+        ind_s = clean_party_name_candidate(ind_tmp.get("independentSellerName") or "")
+        if ind_s and not (client_names and names_match_client(ind_s, client_names)):
+            seller["name"] = ind_s
+            repairs.append(f"Rule2: recovered seller.name '{ind_s}' from independent masthead/signature")
+
+    # Recover buyer.name from client_names when buyer.gstin == Client GSTIN and buyer.name is blank/junk
+    if cg_ok and not is_sales and buyer.get("gstin") == cg and not str(buyer.get("name") or "").strip():
+        if client_names:
+            buyer["name"] = client_names[0]
+            repairs.append(f"Rule2: filled client buyer.name '{buyer['name']}'")
+
+    inv["seller"] = seller
+    inv["buyer"] = buyer
+
+    # Rule 4: Credit note must always be non-negative; header taxable cannot copy invoiceTotal when tax > 0; snap <=0.99 round-off
+    cn_val = float(inv.get("creditNoteTotal") or 0.0)
+    if cn_val < 0.0:
+        inv["creditNoteTotal"] = round2(abs(cn_val))
+        repairs.append(f"Rule4: normalized negative creditNoteTotal ({cn_val} -> {inv['creditNoteTotal']})")
+
+    hdr_tx = float(inv.get("taxableTotal") or 0.0)
+    hdr_tax = float(inv.get("cgstTotal") or 0.0) + float(inv.get("sgstTotal") or 0.0) + float(inv.get("igstTotal") or 0.0)
+    hdr_cess = float(inv.get("cessTotal") or 0.0)
+    hdr_tot = float(inv.get("invoiceTotal") or 0.0)
+    hdr_cn = float(inv.get("creditNoteTotal") or 0.0)
+    rows_list = inv.get("rows") or []
+    row_tx_sum = round2(sum(float(r.get("taxable") or 0.0) for r in rows_list))
+    if hdr_tot > 0 and hdr_tax > 0.05 and hdr_cn <= 0.05 and abs(hdr_tx - hdr_tot) <= 0.50:
+        if row_tx_sum > 0 and abs((row_tx_sum + hdr_tax + hdr_cess) - hdr_tot) <= 1.05:
+            inv["taxableTotal"] = row_tx_sum
+            repairs.append(f"Rule4: replaced header taxableTotal ({hdr_tx} -> {row_tx_sum}) so Taxable != Grand Total")
+        elif hdr_tot > hdr_tax + hdr_cess:
+            cand_hdr_tx = round2(hdr_tot - hdr_tax - hdr_cess)
+            if cand_hdr_tx > 0:
+                inv["taxableTotal"] = cand_hdr_tx
+                repairs.append(f"Rule4: derived header taxableTotal ({hdr_tx} -> {cand_hdr_tx}) from Total - Tax")
+
+    hdr_tx = float(inv.get("taxableTotal") or 0.0)
+    hdr_ro = float(inv.get("roundOff") or 0.0)
+    if hdr_ro == 0.0 and hdr_tot > 0 and hdr_tx > 0:
+        exp_no_ro = round2(hdr_tx + hdr_tax + hdr_cess - hdr_cn)
+        diff_ro = round2(hdr_tot - exp_no_ro)
+        if 0.01 <= abs(diff_ro) <= 0.99:
+            inv["roundOff"] = diff_ro
+            repairs.append(f"Rule4: absorbed small roundOff ({diff_ro})")
+
+    return repairs
 
 
 def _norm_party_tokens(s: str) -> List[str]:
@@ -449,6 +791,9 @@ def audit_invoice_math(
     amount_in_words: Optional[float] = None,
     qr_einvoice: Optional[Dict[str, Any]] = None,
     printed_total_found: Optional[bool] = None,
+    known_client_gstin: str = "",
+    direction_hint: str = "Auto",
+    known_client_name: str = "",
 ) -> Dict[str, Any]:
     rows: List[Dict[str, Any]] = inv.get("rows") or []
     meta = inv.get("_meta") if isinstance(inv.get("_meta"), dict) else {}
@@ -460,6 +805,12 @@ def audit_invoice_math(
         amount_in_words = float(meta["amount_in_words"])
     if printed_total_found is None and "printed_total_found" in meta:
         printed_total_found = bool(meta["printed_total_found"])
+    if not known_client_gstin and meta.get("known_client_gstin"):
+        known_client_gstin = str(meta["known_client_gstin"])
+    if direction_hint == "Auto" and meta.get("direction_hint"):
+        direction_hint = str(meta["direction_hint"])
+    if not known_client_name and meta.get("known_client_name"):
+        known_client_name = str(meta["known_client_name"])
 
     taxable_total = float(inv.get("taxableTotal") or 0.0)
     cgst_total = float(inv.get("cgstTotal") or 0.0)
@@ -479,6 +830,7 @@ def audit_invoice_math(
 
     bad_rows = []
     row_warnings = []
+    max_gst_exceeded_msgs: List[str] = []
     for idx, r in enumerate(rows):
         tx = float(r.get("taxable") or 0.0)
         cg = float(r.get("cgst") or 0.0)
@@ -493,15 +845,20 @@ def audit_invoice_math(
         if not line_sum_ok:
             issues.append(f"sum_mismatch({tx}+{cg}+{sg}+{ig}+{cs}!={lt})")
         rate_math_ok = True
-        if rate == 0 and (cg + sg + ig) > 0.05:
-            issues.append(f"tax_on_zero_rate(tax={cg+sg+ig:.2f})")
+        got_tax = cg + sg + ig
+        if tx > 0 and got_tax > tx * 0.42:
+            msg_cap = f"tax_exceeds_max_gst_rate(tax={got_tax:.2f},taxable={tx:.2f})"
+            issues.append(msg_cap)
+            max_gst_exceeded_msgs.append(f"Row {idx + 1}: GST tax ({got_tax:.2f}) exceeds 42% of taxable ({tx:.2f}).")
+            rate_math_ok = False
+        if rate == 0 and got_tax > 0.05:
+            issues.append(f"tax_on_zero_rate(tax={got_tax:.2f})")
             rate_math_ok = False
         if rate > 0 and tx > 0:
             if not is_supported_gst_rate(rate):
                 issues.append(f"non_standard_gst_rate({rate})")
                 rate_math_ok = False
             exp_tax = tx * (rate / 100.0)
-            got_tax = cg + sg + ig
             if abs(exp_tax - got_tax) > max(0.35, tx * 0.005):
                 issues.append(f"gst_rate_mismatch(exp={exp_tax:.2f},got={got_tax:.2f})")
                 rate_math_ok = False
@@ -547,6 +904,7 @@ def audit_invoice_math(
 
     slabs = inv.get("gstSlabs") or []
     slab_match = True
+    slab_rate_errors: List[str] = []
     if slabs and taxable_total > 0:
         slab_tx_sum = sum(float(s.get("taxable") or 0.0) for s in slabs)
         slab_tax_sum = sum(float(s.get("cgst") or 0.0) + float(s.get("sgst") or 0.0) + float(s.get("igst") or 0.0) for s in slabs)
@@ -554,9 +912,37 @@ def audit_invoice_math(
             slab_match = False
         if abs(slab_tax_sum - tax_sum) > max(0.50, 0.002 * max(tax_sum, 1.0)):
             slab_match = False
+    for s in slabs:
+        s_tx = float(s.get("taxable") or 0.0)
+        s_rate = float(s.get("gstRate") or 0.0)
+        s_cg = float(s.get("cgst") or 0.0)
+        s_sg = float(s.get("sgst") or 0.0)
+        s_ig = float(s.get("igst") or 0.0)
+        s_tax = s_cg + s_sg + s_ig
+        if s_tx > 0 and s_tax > s_tx * 0.42:
+            slab_match = False
+            slab_rate_errors.append(f"GST slab {s_rate:g}% tax ({s_tax:.2f}) exceeds 42% of taxable ({s_tx:.2f}).")
+        elif s_rate == 0 and s_tax > 0.05:
+            slab_match = False
+            slab_rate_errors.append(f"GST slab 0% carries non-zero tax ({s_tax:.2f}).")
+        elif s_tx > 0 and s_rate > 0:
+            if not is_supported_gst_rate(s_rate):
+                slab_match = False
+                slab_rate_errors.append(f"GST slab rate {s_rate:g}% is not a valid Indian GST rate.")
+            else:
+                exp_s = s_tx * (s_rate / 100.0)
+                if abs(exp_s - s_tax) > max(0.50, s_tx * 0.005):
+                    slab_match = False
+                    slab_rate_errors.append(
+                        f"GST slab {s_rate:g}% tax ({s_tax:.2f}) does not match {s_rate:g}% of taxable ({s_tx:.2f}, expected {exp_s:.2f})."
+                    )
+        if s_ig == 0 and (s_cg > 0 or s_sg > 0) and abs(s_cg - s_sg) > 0.05:
+            slab_match = False
+            slab_rate_errors.append(f"GST slab {s_rate:g}% CGST ({s_cg:.2f}) != SGST ({s_sg:.2f}).")
 
     header_taxable_ok = (invoice_total <= 0) or (taxable_total > 0)
     header_cgst_sgst_ok = (igst_total > 0) or (abs(cgst_total - sgst_total) <= 0.005)
+    header_tax_cap_ok = eff_tx <= 0 or eff_tax <= eff_tx * 0.42
 
     expected_grand = eff_tx + eff_tax + eff_cess - credit_note + round_off
     grand_diff = abs(expected_grand - invoice_total) if invoice_total > 0 else 9999.0
@@ -567,12 +953,25 @@ def audit_invoice_math(
     blocking_issues: List[str] = []
     if truncated or (raw_text and (raw_text.lower().count("<table") > raw_text.lower().count("</table>") or raw_text.rstrip().endswith("<"))):
         blocking_issues.append("OCR output was truncated mid-table before end of invoice.")
+    for m_cap in max_gst_exceeded_msgs:
+        blocking_issues.append(m_cap)
+    if not header_tax_cap_ok:
+        blocking_issues.append(f"Header GST tax ({eff_tax:.2f}) exceeds 42% of taxable ({eff_tx:.2f}).")
+    if credit_note < -0.01:
+        blocking_issues.append(f"Credit note total ({credit_note:.2f}) must be non-negative.")
+    if not str(inv.get("invoiceNumber") or "").strip():
+        blocking_issues.append("Invoice number is missing.")
     if not taxable_match and rows:
         blocking_issues.append(f"Row taxable sum ({row_taxable_sum:.2f}) mismatches header taxable total ({eff_tx:.2f}).")
     if not tax_match and rows:
         blocking_issues.append(f"Row tax sum ({row_tax_sum:.2f}) mismatches header tax total ({eff_tax:.2f}).")
     if not slab_match:
-        blocking_issues.append("GST slab totals do not reconcile to invoice header taxable/tax totals.")
+        if slab_rate_errors:
+            for sre in slab_rate_errors:
+                if sre not in blocking_issues:
+                    blocking_issues.append(sre)
+        else:
+            blocking_issues.append("GST slab totals do not reconcile to invoice header taxable/tax totals.")
     if not grand_balanced:
         blocking_issues.append(f"Taxable + Tax - CreditNote + RoundOff ({expected_grand:.2f}) != Invoice Total ({invoice_total:.2f}).")
     if amount_in_words and amount_in_words > 0 and invoice_total > 0 and abs(amount_in_words - invoice_total) > 1.05:
@@ -584,12 +983,29 @@ def audit_invoice_math(
         if qtot > 0 and invoice_total > 0 and abs(qtot - invoice_total) > 1.05:
             blocking_issues.append(f"e-Invoice QR total ({qtot:.2f}) mismatches Invoice Total ({invoice_total:.2f}).")
 
-    seller_gstin = (inv.get("seller") or {}).get("gstin")
-    buyer_gstin = (inv.get("buyer") or {}).get("gstin")
+    seller_obj = inv.get("seller") or {}
+    buyer_obj = inv.get("buyer") or {}
+    seller_gstin = seller_obj.get("gstin")
+    buyer_gstin = buyer_obj.get("gstin")
     seller_ok = is_valid_gstin(seller_gstin)
     buyer_ok = is_valid_gstin(buyer_gstin)
     if not seller_ok:
         blocking_issues.append("Seller GSTIN checksum invalid or missing.")
+
+    cg_norm = re.sub(r"[^A-Z0-9]", "", (known_client_gstin or "").upper())
+    is_sales_dir = (direction_hint or "Auto").strip().lower() == "sales"
+    if cg_norm and is_valid_gstin(cg_norm):
+        sg_norm = re.sub(r"[^A-Z0-9]", "", str(seller_gstin or "").upper())
+        bg_norm = re.sub(r"[^A-Z0-9]", "", str(buyer_gstin or "").upper())
+        if not is_sales_dir and sg_norm == cg_norm:
+            blocking_issues.append("Client GSTIN cannot be assigned to Seller on a Purchase invoice.")
+        elif is_sales_dir and bg_norm == cg_norm:
+            blocking_issues.append("Client GSTIN cannot be assigned to Buyer on a Sales invoice.")
+
+    client_names_chk = _infer_client_names_from_raw(raw_text, cg_norm, known_client_name, str(buyer_obj.get("name") or ""))
+    cp_name_chk = str((buyer_obj if is_sales_dir else seller_obj).get("name") or "").strip()
+    if cp_name_chk and client_names_chk and names_match_client(cp_name_chk, client_names_chk):
+        blocking_issues.append(f"Counterparty name '{cp_name_chk}' cannot match Client name.")
 
     cross_verification = independent_cross_verify_invoice(inv, raw_text=raw_text, qr_einvoice=qr_einvoice)
     for c_msg in cross_verification.get("crossBlocking") or []:
@@ -610,6 +1026,7 @@ def audit_invoice_math(
         and len(blocking_issues) == 0
         and header_taxable_ok
         and header_cgst_sgst_ok
+        and header_tax_cap_ok
         and seller_ok
     )
     needs_ai_crosscheck = (

@@ -33,13 +33,15 @@ from category_agents import (
     initialize_base_parse,
     persist_learned_agent_memories,
 )
-from gst_math import audit_invoice_math, run_parallel_category_audits
+from gst_math import audit_invoice_math, enforce_post_extraction_ground_rules, run_parallel_category_audits
 from gst_parser import clean_num, normalize_canonical_dict, parse_document_text_to_canonical
 from hybrid_merger import (
     LlamaServerSession,
+    RemoteLlamaSession,
     apply_qwen_escalation_to_worker_payload,
     apply_text_ai_repair_to_worker_payload,
     apply_two_stage_cross_verify_to_worker_payload,
+    get_remote_gpu_config,
     img_to_data_url,
     is_partial_continuation_payload,
     should_attempt_stage25_text_ai,
@@ -63,6 +65,7 @@ class BatchJob:
     memory_db: Optional[Path] = None
     cached_ocr_json: Optional[Path] = None
     text_model: Optional[Path] = None
+    qwen_mmproj: Optional[Path] = None
     source_sha256: List[Dict[str, Any]] = field(default_factory=list)
     done_event: threading.Event = field(default_factory=threading.Event)
     result_payload: Optional[Dict[str, Any]] = None
@@ -92,6 +95,7 @@ class ManagerAgent:
         progress_cb: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
         daemon_log_dir: Optional[Path] = None,
         text_model: Optional[Path] = None,
+        qwen_mmproj: Optional[Path] = None,
     ) -> None:
         self.llama_server = Path(llama_server)
         self.lighton_model = Path(lighton_model)
@@ -100,6 +104,7 @@ class ManagerAgent:
         self.cache_dir = Path(cache_dir)
         self.daemon_log_dir = Path(daemon_log_dir) if daemon_log_dir else None
         self.default_text_model = Path(text_model) if text_model else None
+        self.qwen_mmproj = Path(qwen_mmproj) if qwen_mmproj else None
         self.ocr_cache_dir = self.cache_dir / "ocr_cache"
         self.ocr_cache_dir.mkdir(parents=True, exist_ok=True)
         self.threads = max(2, int(threads))
@@ -176,9 +181,9 @@ class ManagerAgent:
         self._close_ocr_session()
         self._close_text_session()
 
-    def _ensure_ocr_session(self, log_dir: Path) -> LlamaServerSession:
+    def _ensure_local_ocr_session(self, log_dir: Path) -> LlamaServerSession:
         with self._server_lock:
-            if self._ocr_session is None or self._ocr_session.proc is None or self._ocr_session.proc.poll() is not None:
+            if self._ocr_session is None or not self._ocr_session.is_alive():
                 eff_log_dir = self.daemon_log_dir or log_dir
                 eff_log_dir.mkdir(parents=True, exist_ok=True)
                 sess = LlamaServerSession(
@@ -198,6 +203,12 @@ class ManagerAgent:
                 self.llama_boot_count += 1
             return self._ocr_session
 
+    def _ensure_ocr_session(self, log_dir: Path) -> Any:
+        rcfg = get_remote_gpu_config(self.cache_dir)
+        if rcfg:
+            return RemoteLlamaSession(str(rcfg["url"]), role="ocr", api_key=str(rcfg.get("apiKey") or ""))
+        return self._ensure_local_ocr_session(log_dir)
+
     def _close_ocr_session(self) -> None:
         with self._server_lock:
             if self._ocr_session is not None:
@@ -206,13 +217,29 @@ class ManagerAgent:
                 finally:
                     self._ocr_session = None
 
-    def _ensure_text_session(self, text_model: Path, log_dir: Path) -> LlamaServerSession:
+    def _resolve_qwen_mmproj(self, resolved_model: Path, explicit_mmproj: Optional[Path] = None) -> Optional[Path]:
+        if explicit_mmproj is not None and Path(explicit_mmproj).is_file():
+            return Path(explicit_mmproj).resolve()
+        if self.qwen_mmproj is not None and self.qwen_mmproj.is_file():
+            return self.qwen_mmproj.resolve()
+        if "vl" in resolved_model.name.lower():
+            sib = resolved_model.parent / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"
+            if sib.is_file():
+                return sib.resolve()
+        return None
+
+    def _ensure_local_text_session(
+        self,
+        text_model: Path,
+        log_dir: Path,
+        mmproj_path: Optional[Path] = None,
+    ) -> LlamaServerSession:
         resolved_model = Path(text_model).resolve()
+        eff_mm = self._resolve_qwen_mmproj(resolved_model, mmproj_path)
         with self._server_lock:
             alive = (
                 self._text_session is not None
-                and self._text_session.proc is not None
-                and self._text_session.proc.poll() is None
+                and self._text_session.is_alive()
                 and self._text_session_model == resolved_model
             )
             if not alive:
@@ -227,7 +254,7 @@ class ManagerAgent:
                 sess = LlamaServerSession(
                     str(self.llama_server),
                     str(resolved_model),
-                    None,
+                    str(eff_mm) if eff_mm is not None else None,
                     eff_log_dir,
                     threads=self.threads,
                     ctx=8192,
@@ -235,12 +262,24 @@ class ManagerAgent:
                     flash_attn="on",
                     no_warmup=True,
                     cache_reuse=256,
+                    kv_quant="q8_0",
                 )
                 sess.__enter__()
                 self._text_session = sess
                 self._text_session_model = resolved_model
                 self.text_boot_count += 1
             return self._text_session  # type: ignore[return-value]
+
+    def _ensure_text_session(
+        self,
+        text_model: Path,
+        log_dir: Path,
+        mmproj_path: Optional[Path] = None,
+    ) -> Any:
+        rcfg = get_remote_gpu_config(self.cache_dir)
+        if rcfg:
+            return RemoteLlamaSession(str(rcfg["url"]), role="qwen", api_key=str(rcfg.get("apiKey") or ""))
+        return self._ensure_local_text_session(text_model, log_dir, mmproj_path=mmproj_path)
 
     def _close_text_session(self) -> None:
         with self._server_lock:
@@ -418,7 +457,13 @@ class ManagerAgent:
 
         with self._lighton_inference_slot():
             srv = self._ensure_ocr_session(log_dir)
-            res = srv.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
+            try:
+                res = srv.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
+            except Exception:
+                if not isinstance(srv, RemoteLlamaSession):
+                    raise
+                srv = self._ensure_local_ocr_session(log_dir)
+                res = srv.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
         txt = str(res.get("text") or "")
         fr = str(res.get("finish_reason") or "")
         tr = bool(res.get("truncated")) or bool(res.get("truncated_by_loop"))
@@ -455,12 +500,23 @@ class ManagerAgent:
         eff_prompt = prompt or "Extract the tax breakdown table, CGST, SGST, IGST, round off, grand total, and amount in words from this invoice bottom section."
         with self._lighton_inference_slot():
             srv = self._ensure_ocr_session(work_dir / "logs")
-            res = srv.chat_image_stream(
-                img_to_data_url(str(cropped)),
-                eff_prompt,
-                max_tokens=max_tokens,
-                timeout_s=180,
-            )
+            try:
+                res = srv.chat_image_stream(
+                    img_to_data_url(str(cropped)),
+                    eff_prompt,
+                    max_tokens=max_tokens,
+                    timeout_s=180,
+                )
+            except Exception:
+                if not isinstance(srv, RemoteLlamaSession):
+                    raise
+                srv = self._ensure_local_ocr_session(work_dir / "logs")
+                res = srv.chat_image_stream(
+                    img_to_data_url(str(cropped)),
+                    eff_prompt,
+                    max_tokens=max_tokens,
+                    timeout_s=180,
+                )
         txt = str(res.get("text") or "")
         self.tracker.record_child_agent(
             invoice_id,
@@ -829,7 +885,21 @@ class ManagerAgent:
             try:
                 self.tracker.transition(job.invoice_id, "FINAL_HANDOFF")
                 canon = dict(ctx.canonical)
-                audit = dict(ctx.audit)
+                canon.pop("_audit", None)
+                enforce_post_extraction_ground_rules(
+                    canon,
+                    raw_text=ctx.raw_ocr_text or "",
+                    known_client_gstin=job.client_gstin,
+                    direction_hint=job.direction,
+                    memory_db=str(job.memory_db or ""),
+                )
+                audit = audit_invoice_math(
+                    canon,
+                    raw_text=ctx.raw_ocr_text or "",
+                    qr_einvoice=(pkt.get("qr_info") or {}).get("einvoice"),
+                    known_client_gstin=job.client_gstin,
+                    direction_hint=job.direction,
+                )
                 canon.pop("_audit", None)
                 raw_tables = list(canon.pop("rawTablesHtml", []) or [])
 
@@ -882,6 +952,7 @@ class ManagerAgent:
                     "finishReasons": pkt.get("finish_reasons", []),
                     "savedAgentMemories": saved_agents,
                     "agentNotes": ctx.agent_notes,
+                    "agentWarnings": [],
                     "peerMessages": self.bus.trace_for_invoice(job.invoice_id),
                     "stageHistory": snap.get("stageHistory", []),
                 }
@@ -904,6 +975,7 @@ class ManagerAgent:
                 }
 
                 eff_text_model = job.text_model or self.default_text_model
+                eff_qwen_mmproj = job.qwen_mmproj or self.qwen_mmproj
                 if (
                     eff_text_model is not None
                     and eff_text_model.is_file()
@@ -920,19 +992,40 @@ class ManagerAgent:
                         or not cur_audit.get("buyer_gstin_valid")
                     )
                     if job.mode == "hybrid" and need_esc and should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical")):
-                        with self.exclusive_qwen_gate():
-                            srv_txt = self._ensure_text_session(eff_text_model, log_dir)
-                            apply_text_ai_repair_to_worker_payload(
-                                payload,
-                                llama_server=self.llama_server,
-                                text_model=eff_text_model,
-                                work_dir=work_dir,
-                                client_gstin=job.client_gstin,
-                                direction=job.direction,
-                                memory_db=str(job.memory_db or ""),
-                                threads=self.threads,
-                                server_session=srv_txt,
-                            )
+                        try:
+                            with self.exclusive_qwen_gate():
+                                srv_txt = self._ensure_text_session(eff_text_model, log_dir, mmproj_path=eff_qwen_mmproj)
+                                try:
+                                    apply_text_ai_repair_to_worker_payload(
+                                        payload,
+                                        llama_server=self.llama_server,
+                                        text_model=eff_text_model,
+                                        work_dir=work_dir,
+                                        client_gstin=job.client_gstin,
+                                        direction=job.direction,
+                                        memory_db=str(job.memory_db or ""),
+                                        threads=self.threads,
+                                        server_session=srv_txt,
+                                        mmproj_path=eff_qwen_mmproj,
+                                    )
+                                except Exception:
+                                    if not isinstance(srv_txt, RemoteLlamaSession):
+                                        raise
+                                    srv_local = self._ensure_local_text_session(eff_text_model, log_dir, mmproj_path=eff_qwen_mmproj)
+                                    apply_text_ai_repair_to_worker_payload(
+                                        payload,
+                                        llama_server=self.llama_server,
+                                        text_model=eff_text_model,
+                                        work_dir=work_dir,
+                                        client_gstin=job.client_gstin,
+                                        direction=job.direction,
+                                        memory_db=str(job.memory_db or ""),
+                                        threads=self.threads,
+                                        server_session=srv_local,
+                                        mmproj_path=eff_qwen_mmproj,
+                                    )
+                        except Exception as s25_ex:
+                            trace["agentWarnings"].append(f"Stage2.5 TextAI skipped: {type(s25_ex).__name__}: {s25_ex}")
                         cur_audit = payload.get("audit") or {}
                         need_esc = (
                             not cur_audit.get("fully_balanced")
@@ -948,19 +1041,40 @@ class ManagerAgent:
                         and not (job.mode == "hybrid" and need_esc)
                         and (job.mode in ("hybrid", "qwen") or bool(cur_audit.get("needs_ai_crosscheck")))
                     ):
-                        with self.exclusive_qwen_gate():
-                            srv_txt = self._ensure_text_session(eff_text_model, log_dir)
-                            apply_two_stage_cross_verify_to_worker_payload(
-                                payload,
-                                llama_server=self.llama_server,
-                                text_model=eff_text_model,
-                                work_dir=work_dir,
-                                client_gstin=job.client_gstin,
-                                direction=job.direction,
-                                memory_db=str(job.memory_db or ""),
-                                threads=self.threads,
-                                server_session=srv_txt,
-                            )
+                        try:
+                            with self.exclusive_qwen_gate():
+                                srv_txt = self._ensure_text_session(eff_text_model, log_dir, mmproj_path=eff_qwen_mmproj)
+                                try:
+                                    apply_two_stage_cross_verify_to_worker_payload(
+                                        payload,
+                                        llama_server=self.llama_server,
+                                        text_model=eff_text_model,
+                                        work_dir=work_dir,
+                                        client_gstin=job.client_gstin,
+                                        direction=job.direction,
+                                        memory_db=str(job.memory_db or ""),
+                                        threads=self.threads,
+                                        server_session=srv_txt,
+                                        mmproj_path=eff_qwen_mmproj,
+                                    )
+                                except Exception:
+                                    if not isinstance(srv_txt, RemoteLlamaSession):
+                                        raise
+                                    srv_local = self._ensure_local_text_session(eff_text_model, log_dir, mmproj_path=eff_qwen_mmproj)
+                                    apply_two_stage_cross_verify_to_worker_payload(
+                                        payload,
+                                        llama_server=self.llama_server,
+                                        text_model=eff_text_model,
+                                        work_dir=work_dir,
+                                        client_gstin=job.client_gstin,
+                                        direction=job.direction,
+                                        memory_db=str(job.memory_db or ""),
+                                        threads=self.threads,
+                                        server_session=srv_local,
+                                        mmproj_path=eff_qwen_mmproj,
+                                    )
+                        except Exception as s2_ex:
+                            trace["agentWarnings"].append(f"Stage2 CrossVerify skipped: {type(s2_ex).__name__}: {s2_ex}")
 
                 payload["elapsedSec"] = round(time.perf_counter() - float(pkt["started"]), 2)
                 out_path = Path(job.output_path).resolve()
@@ -991,6 +1105,7 @@ def run_batch_jobs(
     threads: int = 8,
     progress_cb: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
     text_model: Optional[Path] = None,
+    qwen_mmproj: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run 1..N invoices through the continuous ManagerAgent pipeline and exit cleanly when 0 remain."""
     mgr = ManagerAgent(
@@ -1002,6 +1117,7 @@ def run_batch_jobs(
         threads=threads,
         progress_cb=progress_cb,
         text_model=text_model,
+        qwen_mmproj=qwen_mmproj,
     )
     t0 = time.perf_counter()
     try:
@@ -1087,18 +1203,40 @@ def serve_warm_daemon(
                     req = json.loads(raw.decode("utf-8"))
                     out_p = Path(req["workerOutput"])
                     wo = json.loads(out_p.read_text(encoding="utf-8"))
+                    q_model = Path(req["qwenModel"])
+                    q_mm = Path(req["qwenMmproj"])
+                    w_dir = Path(req["workDir"])
                     with manager.exclusive_qwen_gate():
-                        apply_qwen_escalation_to_worker_payload(
-                            wo,
-                            llama_server=manager.llama_server,
-                            qwen_model=Path(req["qwenModel"]),
-                            qwen_mmproj=Path(req["qwenMmproj"]),
-                            work_dir=Path(req["workDir"]),
-                            client_gstin=str(req.get("clientGstin") or ""),
-                            direction=str(req.get("direction") or "Auto"),
-                            memory_db=str(req.get("memoryDb") or ""),
-                            threads=manager.threads,
-                        )
+                        srv_vis = manager._ensure_text_session(q_model, w_dir / "logs", mmproj_path=q_mm)
+                        try:
+                            apply_qwen_escalation_to_worker_payload(
+                                wo,
+                                llama_server=manager.llama_server,
+                                qwen_model=q_model,
+                                qwen_mmproj=q_mm,
+                                work_dir=w_dir,
+                                client_gstin=str(req.get("clientGstin") or ""),
+                                direction=str(req.get("direction") or "Auto"),
+                                memory_db=str(req.get("memoryDb") or ""),
+                                threads=manager.threads,
+                                server_session=srv_vis,
+                            )
+                        except Exception:
+                            if not isinstance(srv_vis, RemoteLlamaSession):
+                                raise
+                            srv_local = manager._ensure_local_text_session(q_model, w_dir / "logs", mmproj_path=q_mm)
+                            apply_qwen_escalation_to_worker_payload(
+                                wo,
+                                llama_server=manager.llama_server,
+                                qwen_model=q_model,
+                                qwen_mmproj=q_mm,
+                                work_dir=w_dir,
+                                client_gstin=str(req.get("clientGstin") or ""),
+                                direction=str(req.get("direction") or "Auto"),
+                                memory_db=str(req.get("memoryDb") or ""),
+                                threads=manager.threads,
+                                server_session=srv_local,
+                            )
                     wo["elapsedSec"] = round(
                         float(wo.get("elapsedSec") or 0.0)
                         + (time.perf_counter() - t_esc0)
@@ -1132,20 +1270,39 @@ def serve_warm_daemon(
                     out_p = Path(req["workerOutput"])
                     wo = json.loads(out_p.read_text(encoding="utf-8"))
                     t_model = Path(req["textModel"])
+                    mm_p = Path(req["mmprojPath"]) if req.get("mmprojPath") else manager.qwen_mmproj
                     w_dir = Path(req["workDir"])
                     with manager.exclusive_qwen_gate():
-                        srv_txt = manager._ensure_text_session(t_model, w_dir / "logs")
-                        apply_two_stage_cross_verify_to_worker_payload(
-                            wo,
-                            llama_server=manager.llama_server,
-                            text_model=t_model,
-                            work_dir=w_dir,
-                            client_gstin=str(req.get("clientGstin") or ""),
-                            direction=str(req.get("direction") or "Auto"),
-                            memory_db=str(req.get("memoryDb") or ""),
-                            threads=manager.threads,
-                            server_session=srv_txt,
-                        )
+                        srv_txt = manager._ensure_text_session(t_model, w_dir / "logs", mmproj_path=mm_p)
+                        try:
+                            apply_two_stage_cross_verify_to_worker_payload(
+                                wo,
+                                llama_server=manager.llama_server,
+                                text_model=t_model,
+                                work_dir=w_dir,
+                                client_gstin=str(req.get("clientGstin") or ""),
+                                direction=str(req.get("direction") or "Auto"),
+                                memory_db=str(req.get("memoryDb") or ""),
+                                threads=manager.threads,
+                                server_session=srv_txt,
+                                mmproj_path=mm_p,
+                            )
+                        except Exception:
+                            if not isinstance(srv_txt, RemoteLlamaSession):
+                                raise
+                            srv_local = manager._ensure_local_text_session(t_model, w_dir / "logs", mmproj_path=mm_p)
+                            apply_two_stage_cross_verify_to_worker_payload(
+                                wo,
+                                llama_server=manager.llama_server,
+                                text_model=t_model,
+                                work_dir=w_dir,
+                                client_gstin=str(req.get("clientGstin") or ""),
+                                direction=str(req.get("direction") or "Auto"),
+                                memory_db=str(req.get("memoryDb") or ""),
+                                threads=manager.threads,
+                                server_session=srv_local,
+                                mmproj_path=mm_p,
+                            )
                     wo["elapsedSec"] = round(float(wo.get("elapsedSec") or 0.0) + (time.perf_counter() - t_xv0), 2)
                     tmp_out = out_p.with_suffix(".json.tmp")
                     tmp_out.write_text(json.dumps(wo, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1182,20 +1339,39 @@ def serve_warm_daemon(
                     out_p = Path(req["workerOutput"])
                     wo = json.loads(out_p.read_text(encoding="utf-8"))
                     t_model = Path(req["textModel"])
+                    mm_p = Path(req["mmprojPath"]) if req.get("mmprojPath") else manager.qwen_mmproj
                     w_dir = Path(req["workDir"])
                     with manager.exclusive_qwen_gate():
-                        srv_txt = manager._ensure_text_session(t_model, w_dir / "logs")
-                        res = apply_text_ai_repair_to_worker_payload(
-                            wo,
-                            llama_server=manager.llama_server,
-                            text_model=t_model,
-                            work_dir=w_dir,
-                            client_gstin=str(req.get("clientGstin") or ""),
-                            direction=str(req.get("direction") or "Auto"),
-                            memory_db=str(req.get("memoryDb") or ""),
-                            threads=manager.threads,
-                            server_session=srv_txt,
-                        )
+                        srv_txt = manager._ensure_text_session(t_model, w_dir / "logs", mmproj_path=mm_p)
+                        try:
+                            res = apply_text_ai_repair_to_worker_payload(
+                                wo,
+                                llama_server=manager.llama_server,
+                                text_model=t_model,
+                                work_dir=w_dir,
+                                client_gstin=str(req.get("clientGstin") or ""),
+                                direction=str(req.get("direction") or "Auto"),
+                                memory_db=str(req.get("memoryDb") or ""),
+                                threads=manager.threads,
+                                server_session=srv_txt,
+                                mmproj_path=mm_p,
+                            )
+                        except Exception:
+                            if not isinstance(srv_txt, RemoteLlamaSession):
+                                raise
+                            srv_local = manager._ensure_local_text_session(t_model, w_dir / "logs", mmproj_path=mm_p)
+                            res = apply_text_ai_repair_to_worker_payload(
+                                wo,
+                                llama_server=manager.llama_server,
+                                text_model=t_model,
+                                work_dir=w_dir,
+                                client_gstin=str(req.get("clientGstin") or ""),
+                                direction=str(req.get("direction") or "Auto"),
+                                memory_db=str(req.get("memoryDb") or ""),
+                                threads=manager.threads,
+                                server_session=srv_local,
+                                mmproj_path=mm_p,
+                            )
                     if res.get("fullyBalanced") or res.get("improved"):
                         wo["elapsedSec"] = round(float(wo.get("elapsedSec") or 0.0) + (time.perf_counter() - t_tx0), 2)
                         tmp_out = out_p.with_suffix(".json.tmp")
@@ -1239,6 +1415,7 @@ def serve_warm_daemon(
                     memory_db=Path(req["memoryDb"]) if req.get("memoryDb") else None,
                     cached_ocr_json=Path(req["cachedOcrJson"]) if req.get("cachedOcrJson") else None,
                     text_model=Path(req["textModel"]) if req.get("textModel") else manager.default_text_model,
+                    qwen_mmproj=Path(req["mmprojPath"]) if req.get("mmprojPath") else manager.qwen_mmproj,
                 )
                 manager.submit(job)
                 job.done_event.wait(timeout=1800)

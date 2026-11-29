@@ -74,6 +74,7 @@ import cv2
 from gst_math import (
     audit_invoice_math,
     clean_party_name_candidate,
+    enforce_post_extraction_ground_rules,
     independent_cross_verify_invoice,
     is_suspicious_party_name,
     is_valid_gstin,
@@ -186,6 +187,268 @@ def img_to_data_url(image_path: str) -> str:
     return f"data:{mime};base64,{b64}"
 
 
+_REMOTE_GPU_NEGATIVE_CACHE: Dict[str, float] = {}
+
+
+def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Resolve optional LAN GPU worker configuration from env or remote_gpu.json and probe /health quickly."""
+    cfg: Optional[Dict[str, Any]] = None
+    env_url = str(os.environ.get("AAH_REMOTE_GPU_URL") or "").strip()
+    if env_url:
+        cfg = {
+            "enabled": True,
+            "url": env_url.rstrip("/"),
+            "apiKey": str(os.environ.get("AAH_REMOTE_GPU_KEY") or "").strip(),
+            "healthTimeoutSec": 1.5,
+        }
+    else:
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        candidates = [
+            Path(local_app) / "InvoiceVisionChild" / "remote_gpu.json" if local_app else None,
+            cache_dir.parent / "remote_gpu.json" if cache_dir else None,
+            cache_dir / "remote_gpu.json" if cache_dir else None,
+        ]
+        for cp in candidates:
+            if cp is not None and cp.is_file():
+                try:
+                    raw_cfg = json.loads(cp.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_cfg, dict) and raw_cfg.get("enabled") and str(raw_cfg.get("url") or "").strip():
+                        cfg = raw_cfg
+                        break
+                except Exception:
+                    continue
+    if not cfg:
+        return None
+    url = str(cfg.get("url") or "").strip().rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        return None
+    now = time.monotonic()
+    dead_until = _REMOTE_GPU_NEGATIVE_CACHE.get(url, 0.0)
+    if dead_until > now:
+        return None
+    timeout_h = min(5.0, max(0.4, float(cfg.get("healthTimeoutSec") or 1.5)))
+    hdrs: Dict[str, str] = {}
+    api_key = str(cfg.get("apiKey") or "").strip()
+    if api_key:
+        hdrs["X-API-Key"] = api_key
+    try:
+        resp = requests.get(f"{url}/health", headers=hdrs, timeout=timeout_h)
+        if resp.status_code == 200:
+            _REMOTE_GPU_NEGATIVE_CACHE.pop(url, None)
+            cfg_out = dict(cfg)
+            cfg_out["url"] = url
+            cfg_out["apiKey"] = api_key
+            return cfg_out
+    except Exception:
+        pass
+    _REMOTE_GPU_NEGATIVE_CACHE[url] = now + 8.0
+    return None
+
+
+def resolve_remote_gpu_url(cache_dir: Optional[Path] = None) -> Optional[str]:
+    cfg = get_remote_gpu_config(cache_dir)
+    return str(cfg["url"]) if cfg else None
+
+
+class RemoteLlamaSession:
+    """Client session mirroring LlamaServerSession against a LAN GPU worker HTTP server (gpu_worker_server.py)."""
+
+    def __init__(self, base_url: str, role: str = "ocr", api_key: str = "") -> None:
+        self.base_url = str(base_url).rstrip("/")
+        self.role = role
+        self.api_key = str(api_key or "").strip()
+        self.proc = None
+        self.model_path = f"remote:{role}@{self.base_url}"
+
+    def __enter__(self) -> "RemoteLlamaSession":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None
+
+    def is_alive(self) -> bool:
+        try:
+            hdrs = {"X-API-Key": self.api_key} if self.api_key else {}
+            r = requests.get(f"{self.base_url}/health", headers=hdrs, timeout=1.5)
+            return r.status_code == 200
+        except Exception:
+            return False
+
+    def _headers(self) -> Dict[str, str]:
+        return {"X-API-Key": self.api_key} if self.api_key else {}
+
+    def chat_image_stream(
+        self,
+        data_url: str,
+        prompt: str,
+        timeout_s: int = 600,
+        max_tokens: Optional[int] = None,
+        json_schema: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        content: List[Dict[str, Any]] = [{"type": "image_url", "image_url": {"url": data_url}}]
+        if prompt:
+            content.append({"type": "text", "text": prompt})
+        payload: Dict[str, Any] = {
+            "model": "local",
+            "model_role": self.role,
+            "temperature": 0.0,
+            "stream": True,
+            "messages": [{"role": "user", "content": content}],
+        }
+        if max_tokens is not None and int(max_tokens) > 0:
+            payload["max_tokens"] = int(max_tokens)
+        if json_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "gst_invoice", "strict": True, "schema": json_schema},
+            }
+        r = requests.post(
+            f"{self.base_url}/v1/chat/completions",
+            json=payload,
+            headers=self._headers(),
+            timeout=(10, timeout_s),
+            stream=True,
+        )
+        if r.status_code in (400, 422) and "response_format" in payload:
+            r.close()
+            payload.pop("response_format", None)
+            r = requests.post(
+                f"{self.base_url}/v1/chat/completions",
+                json=payload,
+                headers=self._headers(),
+                timeout=(10, timeout_s),
+                stream=True,
+            )
+        r.raise_for_status()
+        ctype = str(r.headers.get("Content-Type") or "").lower()
+        if "application/json" in ctype and "text/event-stream" not in ctype:
+            try:
+                data = r.json()
+            finally:
+                r.close()
+            c0 = (data.get("choices") or [{}])[0]
+            txt = str((c0.get("message") or {}).get("content") or "")
+            fr = str(c0.get("finish_reason") or "stop")
+            return {"text": txt, "finish_reason": fr, "truncated": fr == "length", "truncated_by_loop": False}
+
+        r.encoding = "utf-8"
+        chunks: List[str] = []
+        total_len = 0
+        next_loop_check = 800
+        finish_reason = ""
+        truncated_by_loop = False
+        timed_out = False
+        stream_start = time.monotonic()
+        try:
+            for raw_bytes in r.iter_lines(decode_unicode=False):
+                if time.monotonic() - stream_start > timeout_s:
+                    timed_out = True
+                    break
+                if not raw_bytes:
+                    continue
+                line = (raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, bytes) else str(raw_bytes)).strip()
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(data_str)
+                except Exception:
+                    continue
+                choices = ev.get("choices") or []
+                if not choices:
+                    continue
+                c0 = choices[0]
+                if c0.get("finish_reason"):
+                    finish_reason = str(c0["finish_reason"])
+                delta = (c0.get("delta") or {}).get("content") or ""
+                if delta:
+                    chunks.append(delta)
+                    total_len += len(delta)
+                    if total_len >= next_loop_check:
+                        next_loop_check = total_len + 150
+                        joined_so_far = "".join(chunks)
+                        trim_at = LlamaServerSession._detect_repetition_loop(joined_so_far)
+                        if trim_at is not None:
+                            truncated_by_loop = True
+                            chunks = [joined_so_far[:trim_at]]
+                            break
+        finally:
+            r.close()
+        full_text = "".join(chunks)
+        eff_reason = finish_reason or ("repetition_loop" if truncated_by_loop else ("wall_timeout" if timed_out else "stop"))
+        return {
+            "text": full_text,
+            "finish_reason": eff_reason,
+            "truncated": (finish_reason == "length") or truncated_by_loop or timed_out,
+            "truncated_by_loop": truncated_by_loop,
+        }
+
+    def chat_image(
+        self,
+        data_url: str,
+        prompt: str,
+        max_tokens: Optional[int] = None,
+        timeout_s: int = 600,
+        json_schema: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        if max_tokens is None or int(max_tokens) <= 0:
+            return str(self.chat_image_stream(data_url, prompt, timeout_s=timeout_s, max_tokens=None, json_schema=json_schema)["text"])
+        content: List[Dict[str, Any]] = [{"type": "image_url", "image_url": {"url": data_url}}]
+        if prompt:
+            content.append({"type": "text", "text": prompt})
+        payload: Dict[str, Any] = {
+            "model": "local",
+            "model_role": self.role,
+            "temperature": 0.0,
+            "max_tokens": int(max_tokens),
+            "messages": [{"role": "user", "content": content}],
+        }
+        if json_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "gst_invoice", "strict": True, "schema": json_schema},
+            }
+        r = requests.post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
+        if r.status_code in (400, 422) and "response_format" in payload:
+            payload.pop("response_format", None)
+            r = requests.post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
+        r.raise_for_status()
+        return str(r.json()["choices"][0]["message"]["content"] or "")
+
+    def chat_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 380,
+        timeout_s: int = 180,
+        json_schema: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        payload: Dict[str, Any] = {
+            "model": "local",
+            "model_role": self.role,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if json_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "gst_invoice", "strict": True, "schema": json_schema},
+            }
+        r = requests.post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
+        if r.status_code in (400, 422) and "response_format" in payload:
+            payload.pop("response_format", None)
+            r = requests.post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
+        r.raise_for_status()
+        raw_reply = str(r.json()["choices"][0]["message"]["content"] or "")
+        return re.sub(r"<think>.*?</think>", "", raw_reply, flags=re.DOTALL).strip()
+
+
 class LlamaServerSession:
     def __init__(
         self,
@@ -200,6 +463,7 @@ class LlamaServerSession:
         flash_attn: str = "on",
         no_warmup: bool = True,
         cache_reuse: int = 0,
+        kv_quant: str = "q8_0",
     ):
         self.llama_server_exe = llama_server_exe
         self.model_path = model_path
@@ -211,12 +475,16 @@ class LlamaServerSession:
         self.flash_attn = str(flash_attn or "").strip()
         self.no_warmup = bool(no_warmup)
         self.cache_reuse = max(0, int(cache_reuse))
+        self.kv_quant = str(kv_quant or "").strip()
         self.port = free_port()
         self.proc: Optional[subprocess.Popen] = None
         log_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = log_dir / f"llama_{Path(model_path).stem}.log"
         self._log_file = None
         self._job_handle: Optional[int] = None
+
+    def is_alive(self) -> bool:
+        return bool(self.proc is not None and self.proc.poll() is None)
 
     def __enter__(self):
         cmd = [
@@ -232,6 +500,8 @@ class LlamaServerSession:
         ]
         if self.flash_attn:
             cmd.extend(["-fa", self.flash_attn])
+        if self.kv_quant:
+            cmd.extend(["-ctk", self.kv_quant, "-ctv", self.kv_quant])
         if self.no_warmup:
             cmd.append("--no-warmup")
         if self.cache_reuse > 0:
@@ -621,6 +891,34 @@ def merge_consensus(
     return normalize_canonical_dict(best, qr_einvoice=qr_einv, qr_upi_meta=qr_upi_meta)
 
 
+@contextmanager
+def _vision_server_ctx(
+    llama_server: Path,
+    qwen_model: Path,
+    qwen_mmproj: Path,
+    log_dir: Path,
+    threads: int = 8,
+    server_session: Optional[Any] = None,
+):
+    """Reuse an already-warm multimodal Qwen3-VL-4B session (or RemoteLlamaSession), or boot one cleanly."""
+    if server_session is not None and callable(getattr(server_session, "is_alive", None)) and server_session.is_alive():
+        if isinstance(server_session, RemoteLlamaSession) or getattr(server_session, "mmproj_path", None):
+            yield server_session
+            return
+    with LlamaServerSession(
+        str(llama_server),
+        str(qwen_model),
+        str(qwen_mmproj),
+        log_dir,
+        threads=threads,
+        flash_attn="on",
+        no_warmup=True,
+        cache_reuse=256,
+        kv_quant="q8_0",
+    ) as srv:
+        yield srv
+
+
 def escalate_with_qwen(
     *,
     llama_server: Path,
@@ -636,6 +934,7 @@ def escalate_with_qwen(
     memory_db: str = "",
     threads: int = 8,
     progress_cb: Optional[Any] = None,
+    server_session: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run Qwen3-VL-4B escalation ONCE over already-preprocessed images and merge with LightOnOCR canonical."""
     qr_einv = (qr_info or {}).get("einvoice")
@@ -653,7 +952,7 @@ def escalate_with_qwen(
     qwen_dir.mkdir(parents=True, exist_ok=True)
     log_dir = work_dir / "logs"
     qwen_replies: List[str] = []
-    with LlamaServerSession(str(llama_server), str(qwen_model), str(qwen_mmproj), log_dir, threads=threads) as srv:
+    with _vision_server_ctx(llama_server, qwen_model, qwen_mmproj, log_dir, threads=threads, server_session=server_session) as srv:
         for idx, p2_img in enumerate(p2_paths, 1):
             if progress_cb:
                 progress_cb(70 + int(22 * idx / max(1, len(p2_paths))), f"Qwen3-VL-4B verifying page {idx}/{len(p2_paths)}...")
@@ -678,6 +977,7 @@ def escalate_with_qwen(
             known_client_gstin=client_gstin,
             direction_hint=direction,
             qr_upi_meta=qr_upi_meta,
+            memory_db=memory_db,
         )
         for r in qwen_replies
     ]
@@ -697,7 +997,15 @@ def escalate_with_qwen(
                 merged_obj["roundOff"] = pc.get("roundOff", 0.0)
                 merged_obj["creditNoteTotal"] = pc.get("creditNoteTotal", 0.0)
                 break
-        canon_qwen = normalize_canonical_dict(merged_obj, "\n\n".join(qwen_replies), qr_einv, qr_upi_meta=qr_upi_meta)
+        canon_qwen = normalize_canonical_dict(
+            merged_obj,
+            "\n\n".join(qwen_replies),
+            qr_einv,
+            qr_upi_meta=qr_upi_meta,
+            known_client_gstin=client_gstin,
+            direction_hint=direction,
+            memory_db=memory_db,
+        )
 
     if canon_lighton is not None:
         c_lo = dict(canon_lighton)
@@ -711,8 +1019,21 @@ def escalate_with_qwen(
         engine_used = "Qwen3-VL-4B-P2"
         final_raw = "\n\n".join(qwen_replies)
 
+    enforce_post_extraction_ground_rules(
+        final_canon,
+        raw_text=final_raw,
+        known_client_gstin=client_gstin,
+        direction_hint=direction,
+        memory_db=memory_db,
+    )
     memory_meta = apply_supplier_memory(final_canon, memory_db, client_gstin=client_gstin)
-    audit = final_canon.pop("_audit", None) or audit_invoice_math(final_canon, raw_text=final_raw, qr_einvoice=qr_einv)
+    audit = audit_invoice_math(
+        final_canon,
+        raw_text=final_raw,
+        qr_einvoice=qr_einv,
+        known_client_gstin=client_gstin,
+        direction_hint=direction,
+    )
     if audit.get("fully_balanced") and memory_db and combined_lighton:
         try:
             from ai_self_learning import synthesize_and_save_layout_rule
@@ -748,6 +1069,7 @@ def apply_qwen_escalation_to_worker_payload(
     memory_db: str = "",
     threads: int = 8,
     progress_cb: Optional[Any] = None,
+    server_session: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Upgrade an existing worker_output payload via Qwen3-VL-4B without re-running LightOnOCR."""
     p2_paths = [Path(p) for p in (wo.get("preprocessedImages") or []) if Path(p).is_file()]
@@ -767,6 +1089,7 @@ def apply_qwen_escalation_to_worker_payload(
         memory_db=memory_db,
         threads=threads,
         progress_cb=progress_cb,
+        server_session=server_session,
     )
     wo["canonical"] = esc["canonical"]
     wo["audit"] = esc["audit"]
@@ -808,24 +1131,48 @@ def _text_server_ctx(
     log_dir: Path,
     threads: int = 8,
     ctx: int = 8192,
-    server_session: Optional[LlamaServerSession] = None,
+    server_session: Optional[Any] = None,
+    mmproj_path: Optional[Path] = None,
 ):
-    """Reuse an already-warm Qwen3-1.7B daemon session when supplied, or boot a tuned temporary one."""
-    if server_session is not None and server_session.proc is not None and server_session.proc.poll() is None:
-        yield server_session
-        return
+    """Reuse an already-warm Qwen3-VL-4B (or RemoteLlamaSession / 1.7B) daemon session, or boot one cleanly."""
+    if server_session is not None:
+        if callable(getattr(server_session, "is_alive", None)) and server_session.is_alive():
+            yield server_session
+            return
+        if getattr(server_session, "proc", None) is not None and server_session.proc.poll() is None:
+            yield server_session
+            return
+    eff_mmproj: Optional[str] = None
+    if mmproj_path is not None and Path(mmproj_path).is_file():
+        eff_mmproj = str(mmproj_path)
+    elif "vl" in text_model.name.lower():
+        sib = text_model.parent / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"
+        if sib.is_file():
+            eff_mmproj = str(sib)
     with LlamaServerSession(
         str(llama_server),
         str(text_model),
-        None,
+        eff_mmproj,
         log_dir,
         threads=threads,
         ctx=ctx,
         flash_attn="on",
         no_warmup=True,
         cache_reuse=256,
+        kv_quant="q8_0",
     ) as srv:
         yield srv
+
+
+def _format_qwen_model_tag(text_model: Path) -> str:
+    nm = text_model.name.lower()
+    if "vl" in nm and "4b" in nm:
+        return "Qwen3-VL-4B"
+    if "4b" in nm:
+        return "Qwen3-4B"
+    if "1.7b" in nm:
+        return "Qwen3-1.7B"
+    return text_model.stem
 
 
 TEXT_ANALYZER_SYSTEM_PROMPT = (
@@ -859,9 +1206,10 @@ def analyze_html_with_text_ai(
     direction: str = "Auto",
     memory_db: str = "",
     threads: int = 8,
-    server_session: Optional[LlamaServerSession] = None,
+    server_session: Optional[Any] = None,
+    mmproj_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Stage 2.5 fast CPU text-only AI repair on LightOn HTML + automatic self-learning rule synthesis."""
+    """Stage 2.5 text-first AI repair on LightOn HTML + automatic self-learning rule synthesis."""
     qr_einv = (qr_info or {}).get("einvoice")
     qr_upi_meta = (qr_info or {}).get("upi_meta")
     seller_obj = (base_canon or {}).get("seller") or {}
@@ -893,12 +1241,12 @@ def analyze_html_with_text_ai(
     )
 
     log_dir = work_dir / "logs"
-    with _text_server_ctx(llama_server, text_model, log_dir, threads=threads, ctx=8192, server_session=server_session) as srv:
+    with _text_server_ctx(llama_server, text_model, log_dir, threads=threads, ctx=8192, server_session=server_session, mmproj_path=mmproj_path) as srv:
         reply = srv.chat_text(
             TEXT_ANALYZER_SYSTEM_PROMPT,
             user_prompt,
             max_tokens=2000,
-            timeout_s=150,
+            timeout_s=240,
             json_schema=QWEN_INVOICE_JSON_SCHEMA,
         )
 
@@ -908,6 +1256,7 @@ def analyze_html_with_text_ai(
         known_client_gstin=client_gstin,
         direction_hint=direction,
         qr_upi_meta=qr_upi_meta,
+        memory_db=memory_db,
     )
     if base_canon is not None:
         c_base = dict(base_canon)
@@ -917,8 +1266,22 @@ def analyze_html_with_text_ai(
     else:
         merged_canon = canon_ai
 
+    enforce_post_extraction_ground_rules(
+        merged_canon,
+        raw_text=raw_html,
+        known_client_gstin=client_gstin,
+        direction_hint=direction,
+        memory_db=memory_db,
+    )
     memory_meta = apply_supplier_memory(merged_canon, memory_db, client_gstin=client_gstin)
-    merged_audit = merged_canon.pop("_audit", None) or audit_invoice_math(merged_canon, raw_text=raw_html, qr_einvoice=qr_einv)
+    merged_audit = audit_invoice_math(
+        merged_canon,
+        raw_text=raw_html,
+        qr_einvoice=qr_einv,
+        known_client_gstin=client_gstin,
+        direction_hint=direction,
+    )
+    model_tag = _format_qwen_model_tag(text_model)
 
     cross_info = merged_audit.get("cross_verification") or {}
     merged_audit["two_stage_verification"] = {
@@ -928,12 +1291,12 @@ def analyze_html_with_text_ai(
         "stage2AiCrossChecked": True,
         "stage2Model": text_model.name,
         "stage2Method": "full_text_ai_repair",
-        "agreed": not bool(merged_audit.get("needs_ai_crosscheck")),
+        "agreed": bool(merged_audit.get("fully_balanced")) and not bool(merged_audit.get("needs_ai_crosscheck")),
         "correctionsApplied": [],
         "suspectFieldsRemaining": list(cross_info.get("suspectFields") or []),
     }
 
-    base_audit = audit if (isinstance(audit, dict) and "fully_balanced" in audit) else audit_invoice_math(base_canon or {}, raw_text=raw_html, qr_einvoice=qr_einv)
+    base_audit = audit if (isinstance(audit, dict) and "fully_balanced" in audit) else audit_invoice_math(base_canon or {}, raw_text=raw_html, qr_einvoice=qr_einv, known_client_gstin=client_gstin, direction_hint=direction)
     improved = math_fitness({**merged_canon, "_audit": merged_audit}) > math_fitness({**(base_canon or {}), "_audit": base_audit})
     rule_saved: Dict[str, Any] = {"saved": False}
     if merged_audit.get("fully_balanced") and memory_db:
@@ -956,7 +1319,7 @@ def analyze_html_with_text_ai(
         "fullyBalanced": bool(merged_audit.get("fully_balanced")),
         "canonical": merged_canon,
         "audit": merged_audit,
-        "engineUsed": "Hybrid(LightOnOCR-2-1B+Qwen3-1.7B-TextAI)",
+        "engineUsed": f"Hybrid(LightOnOCR-2-1B+{model_tag}-TextAI)",
         "rawReply": reply,
         "supplierMemory": memory_meta,
         "ruleSaved": rule_saved,
@@ -1073,13 +1436,15 @@ def cross_verify_with_text_ai(
     direction: str = "Auto",
     memory_db: str = "",
     threads: int = 8,
-    server_session: Optional[LlamaServerSession] = None,
+    server_session: Optional[Any] = None,
+    mmproj_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
-    Stage-2 Verification Pass: Run compact Qwen3-1.7B header/party/totals cross-check
+    Stage-2 Verification Pass: Run compact Qwen3-VL-4B (or text model) header/party/totals cross-check
     and reconcile Stage-3 extraction, Stage-1 Audit independent extraction, and Stage-2 AI.
     """
     t0 = time.perf_counter()
+    model_tag = _format_qwen_model_tag(text_model)
     qr_einv = (qr_info or {}).get("einvoice")
     qr_upi_meta = (qr_info or {}).get("upi_meta")
     canon = json.loads(json.dumps(canonical or {}))
@@ -1131,12 +1496,12 @@ def cross_verify_with_text_ai(
     )
 
     log_dir = work_dir / "logs"
-    with _text_server_ctx(llama_server, text_model, log_dir, threads=threads, ctx=8192, server_session=server_session) as srv:
+    with _text_server_ctx(llama_server, text_model, log_dir, threads=threads, ctx=8192, server_session=server_session, mmproj_path=mmproj_path) as srv:
         reply = srv.chat_text(
             CROSS_VERIFY_SYSTEM_PROMPT,
             user_prompt,
             max_tokens=260,
-            timeout_s=90,
+            timeout_s=180,
             json_schema=QWEN_CROSS_VERIFY_SCHEMA,
         )
 
@@ -1180,7 +1545,7 @@ def cross_verify_with_text_ai(
     if not is_valid_gstin(cur_s_gst) and len(ai_s_gst) >= 14:
         rep_s, ok_s, _ = repair_gstin(ai_s_gst)
         if ok_s and rep_s in raw_flat_lower.upper():
-            corrections.append(f"seller.gstin: '{cur_s_gst or '<empty>'}' -> '{rep_s}' (Qwen3-1.7B AI)")
+            corrections.append(f"seller.gstin: '{cur_s_gst or '<empty>'}' -> '{rep_s}' ({model_tag} AI)")
             seller_obj["gstin"] = rep_s
 
     ai_b_gst = re.sub(r"[^A-Za-z0-9]", "", str(ai_obj.get("buyerGstin") or "").upper())
@@ -1188,7 +1553,7 @@ def cross_verify_with_text_ai(
     if not is_valid_gstin(cur_b_gst) and len(ai_b_gst) >= 14:
         rep_b, ok_b, _ = repair_gstin(ai_b_gst)
         if ok_b and rep_b != seller_obj.get("gstin") and rep_b in raw_flat_lower.upper():
-            corrections.append(f"buyer.gstin: '{cur_b_gst or '<empty>'}' -> '{rep_b}' (Qwen3-1.7B AI)")
+            corrections.append(f"buyer.gstin: '{cur_b_gst or '<empty>'}' -> '{rep_b}' ({model_tag} AI)")
             buyer_obj["gstin"] = rep_b
 
     canon["seller"] = seller_obj
@@ -1205,7 +1570,15 @@ def cross_verify_with_text_ai(
     if ai_inv_dt and not str(canon.get("invoiceDate") or "").strip():
         canon["invoiceDate"] = ai_inv_dt
 
-    canon = normalize_canonical_dict(canon, raw_html, qr_einv, qr_upi_meta=qr_upi_meta)
+    canon = normalize_canonical_dict(
+        canon,
+        raw_html,
+        qr_einv,
+        qr_upi_meta=qr_upi_meta,
+        known_client_gstin=client_gstin,
+        direction_hint=direction,
+        memory_db=memory_db,
+    )
     memory_meta = apply_supplier_memory(canon, memory_db, client_gstin=client_gstin) if memory_db else {
         "profileFound": False,
         "gstin": str((canon.get("seller") or {}).get("gstin") or ""),
@@ -1215,7 +1588,14 @@ def cross_verify_with_text_ai(
         "preferredRecognitionMode": "",
         "appliedRules": [],
     }
-    updated_audit = canon.pop("_audit", None) or audit_invoice_math(canon, raw_text=raw_html, qr_einvoice=qr_einv)
+    updated_audit = audit_invoice_math(
+        canon,
+        raw_text=raw_html,
+        qr_einvoice=qr_einv,
+        known_client_gstin=client_gstin,
+        direction_hint=direction,
+    )
+    canon.pop("_audit", None)
     post_cross = updated_audit.get("cross_verification") or {}
 
     rule_saved: Dict[str, Any] = {"saved": False}
@@ -1241,7 +1621,12 @@ def cross_verify_with_text_ai(
         "stage2AiCrossChecked": True,
         "stage2Model": text_model.name,
         "stage2Method": "compact_header_footer_crosscheck",
-        "agreed": bool(post_cross.get("stage1Passed", True)) and bool(ai_obj.get("stage3Accurate", True) or corrections),
+        "agreed": (
+            bool(updated_audit.get("fully_balanced"))
+            and bool(post_cross.get("stage1Passed", True))
+            and not bool(post_cross.get("crossBlocking"))
+            and bool(ai_obj.get("stage3Accurate", True) or corrections)
+        ),
         "correctionsApplied": corrections,
         "aiNotes": str(ai_obj.get("issueNotes") or "").strip()[:240],
         "suspectFieldsRemaining": list(post_cross.get("suspectFields") or []),
@@ -1258,7 +1643,7 @@ def cross_verify_with_text_ai(
         "stage1Passed": stage2_meta["stage1Passed"],
         "canonical": canon,
         "audit": updated_audit,
-        "engineUsed": "Hybrid(LightOnOCR-2-1B+2Stage-Audit+Qwen3-1.7B)",
+        "engineUsed": f"Hybrid(LightOnOCR-2-1B+2Stage-Audit+{model_tag})",
         "supplierMemory": memory_meta,
         "ruleSaved": rule_saved,
         "twoStageVerification": stage2_meta,

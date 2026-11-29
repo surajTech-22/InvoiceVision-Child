@@ -10,8 +10,11 @@ from gst_math import (
     PARTY_NOISE_PREFIX_RE,
     audit_invoice_math,
     clean_party_name_candidate,
+    enforce_post_extraction_ground_rules,
     is_supported_gst_rate,
+    is_suspicious_party_name,
     is_valid_gstin,
+    names_match_client,
     repair_gstin,
     round2,
 )
@@ -43,6 +46,7 @@ def clean_num(val: Any) -> float:
     if "(-)" in s or s.startswith("-") or s.endswith("-"):
         neg = True
     s = s.replace("₹", "").replace("Rs.", "").replace("Rs", "").replace("INR", "").strip()
+    s = re.sub(r"(\d)\s+\.(\d)", r"\1.\2", s)
     s = re.sub(r",(\d{2})(?!\d)", r".\1", s)
     s = s.replace(",", "")
     m = re.search(r"[-+]?\d+(?:\.\d+)?", s)
@@ -57,7 +61,8 @@ def clean_num(val: Any) -> float:
 def parse_nums_in_cell(text: str) -> List[float]:
     if not text:
         return []
-    s = re.sub(r"(\d+\.\d)\s+(\d)\b", r"\1\2", text)
+    s = re.sub(r"(\d)\s+\.(\d)", r"\1.\2", text)
+    s = re.sub(r"(\d+\.\d)\s+(\d)\b", r"\1\2", s)
     s = re.sub(r",(\d{2})(?!\d)", r".\1", s).replace(",", "")
     return [float(x) for x in re.findall(r"[-+]?\d+(?:\.\d+)?", s)]
 
@@ -545,9 +550,13 @@ def _otsl_tables_to_matrices(text: str) -> List[List[List[str]]]:
 
 def _is_item_table_header(header_row: List[str]) -> bool:
     joined = " ".join(header_row).lower()
+    non_empty_cells = [c.strip().lower() for c in header_row if (c or "").strip()]
     has_desc = any(k in joined for k in ("product", "item", "description", "particulars", "goods", "service"))
     has_hsn = "hsn" in joined or "sac" in joined or bool(re.search(r"(?:^|\s)hs[n\\/|]?(?:\s|$)", joined))
-    has_qty_or_rate = any(k in joined for k in ("qty", "units", "pcs", "box", "rate", "quantity", "shipped", "taxable", "amount"))
+    has_qty_or_rate = any(k in joined for k in ("qty", "units", "pcs", "box", "rate", "quantity", "shipped", "taxable", "salval", "sal val", "amount"))
+    has_real_item_cols = any(
+        k in joined for k in ("qty", "quantity", "pcs", "units", "rate", "mrp", "price", "taxable", "salval", "sal val", "assessable", "uom")
+    )
     is_tax_summary = (
         "cgst 2.5" in joined
         or ("taxable value" in joined and "central gst" in joined)
@@ -561,20 +570,38 @@ def _is_item_table_header(header_row: List[str]) -> bool:
                 or any(k in joined for k in ("cgst", "sgst", "utgst", "igst"))
             )
         )
-        or ("cgst %" in joined and "cgst amount" in joined and not any(k in joined for k in ("qty", "quantity", "rate", "product", "item", "particulars", "description")))
+        or ("cgst %" in joined and "cgst amount" in joined and not has_real_item_cols)
         or ("class" in joined and "total gst" in joined)
     )
-    is_scheme_table = ("initiative name" in joined or "credit note number" in joined)
+    is_scheme_table = (
+        "initiative name" in joined
+        or "credit note number" in joined
+        or (
+            "item" in joined
+            and "amount" in joined
+            and not has_hsn
+            and not has_real_item_cols
+            and len(non_empty_cells) <= 3
+        )
+    )
     if is_scheme_table or is_tax_summary:
         return False
     return (has_hsn and (has_desc or has_qty_or_rate)) or (has_desc and has_qty_or_rate)
 
 
 def _is_tax_summary_table(rows_mat: List[List[str]]) -> bool:
-    joined_hdr = " ".join(" ".join(r) for r in rows_mat[:2]).lower()
-    joined = " ".join(" ".join(r) for r in rows_mat[:3]).lower()
+    joined_hdr_raw = " ".join(" ".join(r) for r in rows_mat[:2]).lower()
+    joined_raw = " ".join(" ".join(r) for r in rows_mat[:3]).lower()
+    joined_hdr = re.sub(r"\bno\.?\s*of\s*items?(?:\s+sold)?\b", " ", joined_hdr_raw)
+    joined = re.sub(r"\bno\.?\s*of\s*items?(?:\s+sold)?\b", " ", joined_raw)
+    if (
+        ("taxable" in joined or "taxa." in joined)
+        and ("cgst/ igst" in joined or "cgst/igst" in joined or "tot cgst" in joined or "cgst" in joined or "sgst" in joined)
+        and not any(re.search(rf"\b{k}\b", joined) for k in ("product", "item", "qty", "quantity", "pcs", "hsn", "description", "rate", "mrp", "sku", "pack"))
+    ):
+        return True
     if ("hsn" in joined_hdr or "sac" in joined_hdr) and "taxable" in joined_hdr and not any(
-        k in joined_hdr for k in ("product", "item", "description", "particulars", "goods", "service", "mrp", "sku", "pack", "price")
+        re.search(rf"\b{k}\b", joined_hdr) for k in ("product", "item", "description", "particulars", "goods", "service", "mrp", "sku", "pack", "price")
     ):
         has_qty_hdr = any(k in joined_hdr for k in ("qty", "quantity", "pcs", "units"))
         if ("rate" not in joined_hdr and (not has_qty_hdr or any(k in joined_hdr for k in ("cgst", "sgst", "igst", "utgst")))) or (
@@ -583,23 +610,23 @@ def _is_tax_summary_table(rows_mat: List[List[str]]) -> bool:
             return True
     if "hsn" in joined_hdr and ("central gst" in joined_hdr or "taxable value" in joined_hdr) and "rate" in joined_hdr and not any(k in joined_hdr for k in ("qty", "quantity", "sku", "mrp", "gross")):
         return True
-    if "cgst %" in joined_hdr and "cgst amount" in joined_hdr and not any(k in joined_hdr for k in ("qty", "quantity", "rate", "product", "item", "particulars", "description")):
+    if "cgst %" in joined_hdr and "cgst amount" in joined_hdr and not any(k in joined_hdr for k in ("qty", "quantity", "rate", "mrp", "price", "taxable", "salval", "assessable", "pcs", "units")):
         return True
-    if "particulars" in joined and ("cgst 2.5" in joined or "cgst 0." in joined or "net payable" in joined):
+    if "particulars" in joined and ("cgst 2.5" in joined or "cgst 0." in joined or "net payable" in joined or ("taxable amt" in joined and "gross amt" in joined)):
         return True
     if ("gst%" in joined and ("taxable rs" in joined or "sale val" in joined)) or ("class" in joined and "total gst" in joined and ("taxable" in joined or "sgst" in joined or "cgst" in joined)):
         return True
-    if (("taxable" in joined or "taxa." in joined) and ("cgst/ igst" in joined or "cgst/igst" in joined or "tot cgst" in joined or "cgst" in joined or "sgst" in joined)
-            and not any(k in joined for k in ("product", "item", "qty", "quantity", "pcs", "hsn", "description"))):
-        return True
-    if (("taxable" in joined_hdr or "taxa." in joined_hdr) and any(k in joined_hdr for k in ("cgst", "sgst", "utgst", "igst", "total tax"))
-            and not any(k in joined_hdr for k in ("product", "item", "description", "particulars", "goods", "service", "qty", "quantity", "pcs", "units", "mrp", "sku", "pack"))):
+    if (
+        ("taxable" in joined_hdr or "taxa." in joined_hdr)
+        and any(k in joined_hdr for k in ("cgst", "sgst", "utgst", "igst", "total tax"))
+        and not any(re.search(rf"\b{k}\b", joined_hdr) for k in ("product", "item", "description", "particulars", "goods", "service", "qty", "quantity", "pcs", "units", "mrp", "sku", "pack"))
+    ):
         return True
     if rows_mat and max((len(r) for r in rows_mat), default=0) <= 3:
         all_txt = " ".join(" ".join(r) for r in rows_mat).lower()
         has_sub = any(k in all_txt for k in ("sub total", "subtotal", "taxable", "grand total", "net amt", "net payable"))
         has_tax_lbl = any(re.search(rf"\b{k}\b", all_txt) for k in ("cgst", "sgst", "utgst", "igst"))
-        has_item_hdr = any(k in joined_hdr for k in ("product", "item", "description", "particulars", "goods", "qty", "quantity", "hsn", "sac", "mrp"))
+        has_item_hdr = any(re.search(rf"\b{k}\b", joined_hdr) for k in ("product", "item", "description", "particulars", "goods", "qty", "quantity", "hsn", "sac", "mrp"))
         if has_sub and has_tax_lbl and not has_item_hdr:
             return True
     return False
@@ -608,12 +635,104 @@ def _is_tax_summary_table(rows_mat: List[List[str]]) -> bool:
 def _try_parse_dual_stacked_itc_table(mat_norm: List[List[str]], data_start: int) -> Optional[List[Dict[str, Any]]]:
     hdr_joined = " ".join(c.lower() for c in mat_norm[0])
     hdr_two_rows = " ".join(c.lower() for r in mat_norm[:2] for c in r)
+    h0 = [c.lower() for c in mat_norm[0]]
+
+    # Vertical-stacked ITC table where right-hand column headers/values wrap across 5-8 continuation rows per item.
+    is_vertical_stacked_itc = (
+        len(h0) <= 9
+        and "item name" in hdr_joined
+        and ("uom taxable amt" in hdr_joined or "taxable amt" in hdr_joined)
+        and "rate cgst amt" in hdr_joined
+        and len(mat_norm) > 2
+        and all(not c.strip() for c in mat_norm[1][:-1])
+        and any(k in mat_norm[1][-1].lower() for k in ("sgst", "grossamt", "free", "disc"))
+    )
+    if is_vertical_stacked_itc:
+        out_v: List[Dict[str, Any]] = []
+        k = 1
+        while k < len(mat_norm) and all(not c.strip() for c in mat_norm[k][:-1]) and not re.search(r"\d", mat_norm[k][-1]):
+            k += 1
+        i = k
+        while i < len(mat_norm):
+            r = mat_norm[i]
+            if len(r) >= 7 and re.fullmatch(r"\d{1,3}\.?", r[0].strip()):
+                cont: List[str] = []
+                j = i + 1
+                while j < len(mat_norm) and len(mat_norm[j]) >= 7 and all(not c.strip() for c in mat_norm[j][:5]):
+                    cont.append(mat_norm[j][-1].strip())
+                    j += 1
+                desc_cell = r[1].strip()
+                hsn_m = re.search(r"\b(\d{6,8})\b", desc_cell)
+                hsn = hsn_m.group(1) if hsn_m else ""
+                desc = re.sub(r"\|\s*\d+(?:\.\d+)?\s*[A-Za-z]+\b", "", desc_cell)
+                desc = re.sub(r"\b\d{6,8}\b", "", desc).strip(" |")
+
+                unit_cell = r[3].strip()
+                u_nums = parse_nums_in_cell(unit_cell)
+                taxable = round2(u_nums[-1]) if u_nums else 0.0
+                unit = re.sub(r"\s+\d[\d,]*\.?\d*\s*$", "", unit_cell).strip()
+
+                mrp_cg = parse_nums_in_cell(r[4])
+                cg_pct = mrp_cg[-1] if len(mrp_cg) >= 2 else 0.0
+                rt_cg = parse_nums_in_cell(r[5])
+                rate_price = rt_cg[0] if rt_cg else 0.0
+                cgst = round2(rt_cg[-1]) if len(rt_cg) >= 2 else 0.0
+
+                q_nums = parse_nums_in_cell(r[6])
+                qty = round2(q_nums[0]) if q_nums else 0.0
+                cont_nums = [parse_nums_in_cell(c) for c in cont]
+                lt = round2(cont_nums[-1][-1]) if (cont_nums and cont_nums[-1]) else 0.0
+                tot_tax = round2(cont_nums[-2][-1]) if (len(cont_nums) >= 2 and cont_nums[-2]) else 0.0
+
+                gst_rate = round2(cg_pct * 2.0) if is_supported_gst_rate(cg_pct * 2.0) else (
+                    round2(tot_tax / taxable * 100.0) if (taxable > 0 and tot_tax > 0) else 0.0
+                )
+                if cgst == 0.0 and tot_tax > 0:
+                    half = _equal_local_tax_half(taxable, gst_rate, tot_tax)
+                    cgst = half
+                    sgst = half
+                elif len(cont_nums) >= 2 and cont_nums[0] and len(cont_nums[0]) == 2 and abs(cont_nums[0][1] - cgst) <= 0.15:
+                    sgst = round2(cont_nums[0][1])
+                else:
+                    sgst = cgst
+
+                gross_cand = q_nums[1] if len(q_nums) >= 2 else (
+                    cont_nums[0][0] if (len(cont_nums) >= 6 and cont_nums[0] and cont_nums[0][0] > taxable * 0.9) else 0.0
+                )
+                disc = round2(max(0.0, gross_cand - taxable)) if gross_cand > taxable else 0.0
+                if len(cont_nums) >= 5:
+                    for cand_idx in range(len(cont_nums) - 2):
+                        c_ns = cont_nums[cand_idx]
+                        if c_ns and abs(c_ns[-1] - disc) <= 0.05 and c_ns[-1] > 0:
+                            disc = round2(c_ns[-1])
+                            break
+                if lt == 0.0 and taxable > 0:
+                    lt = round2(taxable + cgst + sgst)
+                out_v.append({
+                    "description": desc,
+                    "hsnSac": hsn,
+                    "quantity": round2(qty),
+                    "unit": unit,
+                    "rate": round2(rate_price),
+                    "discount": round2(disc),
+                    "taxable": round2(taxable),
+                    "gstRate": round2(gst_rate),
+                    "cgst": round2(cgst),
+                    "sgst": round2(sgst),
+                    "igst": 0.0,
+                    "cess": 0.0,
+                    "lineTotal": round2(lt),
+                })
+                i = j
+            else:
+                i += 1
+        return out_v or None
+
     is_single_merged_hdr = "uom taxable amt" in hdr_joined or ("rate cgst amt" in hdr_joined and "grossamt" in hdr_joined)
     is_two_row_split_hdr = "grossamt" in hdr_two_rows and "tot.tax" in hdr_two_rows and "taxable amt" in hdr_two_rows and "cgst" in hdr_two_rows
     if not (is_single_merged_hdr or is_two_row_split_hdr):
         return None
 
-    h0 = [c.lower() for c in mat_norm[0]]
     h1 = [c.lower() for c in mat_norm[1]] if is_two_row_split_hdr and len(mat_norm) > 1 else []
     desc_col = next((idx for idx, c in enumerate(h0) if "item name" in c), 1)
     uom_col = next((idx for idx, c in enumerate(h0) if "uom" in c), 2 if is_two_row_split_hdr else 3)
@@ -695,6 +814,89 @@ def _try_parse_dual_stacked_itc_table(mat_norm: List[List[str]], data_start: int
     return out
 
 
+def _try_parse_space_merged_amazon_table(mat_norm: List[List[str]]) -> Optional[Tuple[List[Dict[str, Any]], Dict[str, Any]]]:
+    """Parse 2-to-4 column space-merged distributor tables (e.g. Amazon Distributors) where numeric columns share one cell."""
+    if not mat_norm or len(mat_norm) < 2:
+        return None
+    h0 = [c.lower() for c in mat_norm[0]]
+    if len(h0) > 5:
+        return None
+    rest_hdr = " ".join(h0[1:])
+    if not ("pcode" in h0[0] and "item" in h0[0] and "hsn" in rest_hdr and "taxable" in rest_hdr and "gst" in rest_hdr):
+        return None
+
+    out: List[Dict[str, Any]] = []
+    fh: Dict[str, Any] = {}
+    for r in mat_norm[1:]:
+        if len(r) < 2:
+            continue
+        c0 = (r[0] or "").strip()
+        if c0.lower().startswith("total"):
+            tail_nums = parse_nums_in_cell(" ".join(r[1:]))
+            if tail_nums:
+                fh["table_total_last"] = round2(tail_nums[-1])
+            continue
+        if not re.match(r"^\d{1,3}\s+[A-Z0-9]{4,}", c0):
+            continue
+        desc = re.sub(r"^\d{1,3}\s+[A-Z0-9]{4,14}\s+", "", c0).strip()
+        lt = clean_num(r[-1]) if (len(r) >= 3 and re.search(r"\d", r[-1] or "")) else 0.0
+        mid = " ".join(r[1:-1] if len(r) >= 3 else r[1:])
+        hsn_m = re.match(r"^\s*(\d{6,8})\b", mid)
+        hsn = hsn_m.group(1) if hsn_m else ""
+        tail = mid[hsn_m.end():] if hsn_m else mid
+        nums = parse_nums_in_cell(tail)
+        if len(nums) < 3:
+            continue
+
+        chosen_idx = -1
+        for idx in range(len(nums) - 1, max(0, len(nums) - 6) - 1, -1):
+            rt = nums[idx]
+            if not is_supported_gst_rate(rt) or idx == 0:
+                continue
+            tx_c = nums[idx - 1]
+            if tx_c <= 0.0:
+                continue
+            if lt > 0.0 and abs(tx_c * (1.0 + rt / 100.0) - lt) <= max(1.0, lt * 0.015):
+                chosen_idx = idx
+                break
+            if idx + 1 < len(nums) and abs((tx_c * rt / 200.0) - nums[idx + 1]) <= max(0.50, tx_c * 0.005):
+                chosen_idx = idx
+                break
+        if chosen_idx == -1:
+            for idx in range(len(nums) - 1, max(0, len(nums) - 5) - 1, -1):
+                if is_supported_gst_rate(nums[idx]) and idx > 0 and nums[idx - 1] > 0:
+                    chosen_idx = idx
+                    break
+        if chosen_idx == -1:
+            continue
+
+        gst_rate = round2(nums[chosen_idx])
+        taxable = round2(nums[chosen_idx - 1])
+        disc_a = nums[chosen_idx - 2] if chosen_idx >= 2 else 0.0
+        disc_sch = nums[chosen_idx - 4] if (chosen_idx >= 4 and 0.0 <= nums[chosen_idx - 3] <= 25.0) else 0.0
+        disc = round2(max(0.0, disc_a) + max(0.0, disc_sch))
+        combined_hint = round2(lt - taxable) if lt > taxable else 0.0
+        half = _equal_local_tax_half(taxable, gst_rate, combined_hint)
+        if lt <= 0.0:
+            lt = round2(taxable + 2.0 * half)
+        out.append({
+            "description": desc,
+            "hsnSac": hsn,
+            "quantity": 0.0,
+            "unit": "",
+            "rate": 0.0,
+            "discount": disc,
+            "taxable": taxable,
+            "gstRate": gst_rate,
+            "cgst": half,
+            "sgst": half,
+            "igst": 0.0,
+            "cess": 0.0,
+            "lineTotal": round2(lt),
+        })
+    return (out, fh) if out else None
+
+
 def _parse_item_rows_from_matrix(
     mat: List[List[str]],
     learned_rules: Optional[Dict[str, Any]] = None,
@@ -713,7 +915,8 @@ def _parse_item_rows_from_matrix(
             k += 1
         return row[k:]
 
-    mat_norm = [list(r) for r in mat]
+    mat_norm = [list(r) for r in mat[hdr_idx:]]
+    hdr_idx = 0
     lead_hdr = len(mat_norm[hdr_idx]) - len(_strip_leading_blanks(mat_norm[hdr_idx]))
     if lead_hdr > 0:
         mat_norm[hdr_idx] = mat_norm[hdr_idx][lead_hdr:]
@@ -735,11 +938,16 @@ def _parse_item_rows_from_matrix(
     stacked_itc_rows = _try_parse_dual_stacked_itc_table(mat_norm, data_start)
     if stacked_itc_rows is not None:
         return stacked_itc_rows, {}
+    amazon_parsed = _try_parse_space_merged_amazon_table(mat_norm)
+    if amazon_parsed is not None:
+        return amazon_parsed
     learned_aliases = {
         str(k).strip().lower(): str(v).strip()
         for k, v in ((learned_rules or {}).get("columnAliases") or {}).items()
         if str(k).strip() and str(v).strip()
     }
+    all_hdr_tokens = {((hdr1_filled[c] if c < len(hdr1_filled) else "") + " " + (hdr2[c] if c < len(hdr2) else "")).strip() for c in range(ncols)}
+    has_explicit_taxval_cols = any(k in tok for tok in all_hdr_tokens for k in ("cgstval", "cgst val", "sgstval", "sgst val", "igstval", "igst val"))
     for c in range(ncols):
         t1 = hdr1_filled[c] if c < len(hdr1_filled) else ""
         t2 = hdr2[c] if c < len(hdr2) else ""
@@ -756,7 +964,7 @@ def _parse_item_rows_from_matrix(
             col_map.setdefault("qty", []).append(c)
         elif t in ("unit", "uom", "per"):
             col_map.setdefault("unit", []).append(c)
-        elif "taxable" in t or "assessable" in t:
+        elif "taxable" in t or "assessable" in t or "salval" in t or "sal val" in t:
             col_map.setdefault("taxable", []).append(c)
         elif (re.match(r"^(?:gst|tax)\b", t) or re.search(r"\b(?:gst|tax)\s*(?:%|rate)\b", t)) and not any(k in t for k in ("cgst", "sgst", "utgst", "igst", "c/i", "s/ut", "amt", "amount", "desc")):
             col_map.setdefault("gstrate", []).append(c)
@@ -772,6 +980,16 @@ def _parse_item_rows_from_matrix(
             col_map.setdefault("alt_price", []).append(c)
         elif "net price" in t or "net rate" in t:
             col_map.setdefault("net_price", []).append(c)
+        elif "cgstval" in t or "cgst val" in t:
+            col_map.setdefault("cgst", []).append(c)
+        elif "sgstval" in t or "sgst val" in t:
+            col_map.setdefault("sgst", []).append(c)
+        elif "igstval" in t or "igst val" in t:
+            col_map.setdefault("igst", []).append(c)
+        elif has_explicit_taxval_cols and t.strip() in ("cgst", "sgst", "utgst"):
+            col_map.setdefault("half_gstrate", []).append(c)
+        elif has_explicit_taxval_cols and t.strip() == "igst":
+            col_map.setdefault("gstrate", []).append(c)
         elif ("cgst" in t or "sgst" in t or "utgst" in t or re.search(r"(?:c\s*/\s*i|s\s*/\s*ut)\s*gst", t)) and ("%" in t or "rate" in t) and "amt" not in t and "amount" not in t:
             col_map.setdefault("half_gstrate", []).append(c)
         elif ("cgst" in t or "igst/ cgst" in t or re.search(r"c\s*/\s*i\s*gst", t)) and "rate" not in t2 and "%" not in t:
@@ -784,7 +1002,7 @@ def _parse_item_rows_from_matrix(
             col_map.setdefault("gross", []).append(c)
         elif ("disc" in t or "scheme" in t or "dis" == t.strip()) and ("%" in t or "pct" in t):
             col_map.setdefault("disc_pct", []).append(c)
-        elif "disc" in t or "sch amt" in t or "scheme" in t or t.strip() in ("dis", "dis."):
+        elif "disc" in t or "sch amt" in t or "scheme" in t or t.strip() in ("dis", "dis.", "psch", "ssch", "cd"):
             col_map.setdefault("disc", []).append(c)
         elif "net amt" in t or "net amount" in t or "net value" in t or "total value" in t or "amount" in t or t in ("total", "total amt", "total amount", "line total", "net total", "bill amt", "value"):
             col_map.setdefault("total", []).append(c)
@@ -1018,6 +1236,7 @@ def _parse_item_rows_from_matrix(
             taxable = round2(gross - disc)
         gst_rate = 0.0
         combined_tax_from_rate_cell = 0.0
+        saw_unsupported_raw_rate = False
         for raw_gr_idx in col_map.get("gstrate", []):
             gr_idx = _row_idx(raw_gr_idx)
             if gr_idx < len(r) and re.search(r"\d", r[gr_idx]):
@@ -1035,9 +1254,27 @@ def _parse_item_rows_from_matrix(
                 else:
                     nums_gr = parse_nums_in_cell(gr_cell)
                     if nums_gr:
-                        gst_rate = nums_gr[0]
+                        cand_gr = nums_gr[0]
+                        if is_supported_gst_rate(cand_gr):
+                            gst_rate = cand_gr
+                        else:
+                            saw_unsupported_raw_rate = True
                 if gst_rate > 0 or "%" in gr_cell:
                     break
+        # Repair 1-column right shift (e.g. Nakul BRATE '809.52' lands in GST% while '5.0%' lands in DIS%)
+        if (gst_rate == 0.0 or saw_unsupported_raw_rate) and col_map.get("disc_pct"):
+            for raw_dp_idx in col_map.get("disc_pct", []):
+                dp_idx = _row_idx(raw_dp_idx)
+                if dp_idx < len(r):
+                    m_dp_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", r[dp_idx])
+                    if m_dp_pct:
+                        cand_pct = clean_num(m_dp_pct.group(1))
+                        if cand_pct > 0 and is_supported_gst_rate(cand_pct):
+                            gst_rate = cand_pct
+                            disc_pct_vals = []
+                            break
+        if gst_rate > 40.0 and not is_supported_gst_rate(gst_rate):
+            gst_rate = 0.0
         if gst_rate == 0.0 and "half_gstrate" in col_map:
             hr, _ = pick_first_num("half_gstrate")
             if hr in (0, 1.5, 2.5, 6, 9, 14):
@@ -1191,6 +1428,9 @@ def _parse_item_rows_from_matrix(
         if qty > 1 and disc > 0 and rate_price > 0 and taxable > 0 and abs((qty * rate_price - disc) - taxable) > max(1.5, taxable * 0.01):
             if abs((qty * (rate_price - disc)) - taxable) <= max(1.0, taxable * 0.005):
                 disc = round2(disc * qty)
+
+        if line_total < 0 and taxable <= 0 and qty <= 0 and rate_price <= 0:
+            continue
 
         rows.append({
             "description": desc,
@@ -1502,12 +1742,34 @@ def resolve_seller_buyer(
                 buyer_g = cg
             elif hint == "auto" and seller_g == cg:
                 ss, bs = scores.get(cg, (0, 0))
-                if bs > ss:
-                    if len(gstins) >= 2:
-                        others = [x for x in gstins if x != cg]
-                        seller_g = max(others, key=lambda x: scores[x][0] - scores[x][1])
-                    else:
-                        seller_g = ""
+                cg_ctx = " ".join(
+                    ln for ln in upper_lines[:75]
+                    if cg[2:12] in re.sub(r"[^A-Za-z0-9]", "", ln).upper() or cg in re.sub(r"[^A-Za-z0-9]", "", ln).upper()
+                )
+                is_explicit_sales_sig = False
+                if sig_seller_hint and len(sig_seller_hint) >= 5:
+                    # Only treat cg as Sales seller if the bottom "For <Firm>" signature actually belongs to cg's nearby name/firm, not to another party.
+                    cg_zone_lines = []
+                    for i_ln, ln in enumerate(upper_lines[:75]):
+                        norm_l = re.sub(r"[^A-Za-z0-9]", "", ln).upper()
+                        if cg in norm_l or cg[2:12] in norm_l:
+                            cg_zone_lines.extend(upper_lines[max(0, i_ln - 6):i_ln + 2])
+                    cg_zone_toks = {t for t in re.findall(r"[A-Z]{4,}", " ".join(cg_zone_lines).upper()) if t not in {"STATE", "KARNATAKA", "GSTIN", "INDIA", "TRADING"}}
+                    sig_raw = ""
+                    for ln in reversed(upper_lines):
+                        m_for2 = re.search(r"\bfor\s+([A-Z][A-Z0-9 &.,'-]{3,})$", ln, re.IGNORECASE)
+                        if m_for2:
+                            sig_raw = m_for2.group(1).upper()
+                            break
+                    sig_toks = {t for t in re.findall(r"[A-Z]{4,}", sig_raw) if t not in {"STATE", "KARNATAKA", "GSTIN", "INDIA"}}
+                    if sig_toks and cg_zone_toks and (sig_toks & cg_zone_toks) and bs == 0 and ss > bs:
+                        is_explicit_sales_sig = True
+                others = [x for x in gstins if x != cg]
+                if others and (bs > ss or not is_explicit_sales_sig):
+                    seller_g = max(others, key=lambda x: scores[x][0] - scores[x][1])
+                    buyer_g = cg
+                elif bs > ss:
+                    seller_g = ""
                     buyer_g = cg
         elif cok and buyer_g == "" and seller_g != cg:
             # Fill buyer GSTIN from client GSTIN when only client's PAN is printed under Buyer/BillTo/ShipTo (e.g. Metro Cash & Carry or split '29ABZPB5530G / ZE')
@@ -1653,11 +1915,22 @@ def parse_document_text_to_canonical(
     direction_hint: str = "Auto",
     qr_upi_meta: Optional[Dict[str, Any]] = None,
     learned_rules: Optional[Dict[str, Any]] = None,
+    known_client_name: str = "",
+    memory_db: str = "",
 ) -> Dict[str, Any]:
     """Unified parser handling JSON VLM output, multi-page OTSL/HTML/Markdown tables, or plain OCR text."""
     obj = extract_json_object(raw_text)
     if obj and (obj.get("rows") or obj.get("invoiceNumber") or obj.get("invoiceTotal")):
-        return normalize_canonical_dict(obj, raw_text, qr_einvoice, qr_upi_meta=qr_upi_meta)
+        return normalize_canonical_dict(
+            obj,
+            raw_text,
+            qr_einvoice,
+            qr_upi_meta=qr_upi_meta,
+            known_client_gstin=known_client_gstin or "",
+            direction_hint=direction_hint,
+            known_client_name=known_client_name,
+            memory_db=memory_db,
+        )
 
     page_texts = [p.strip() for p in re.split(r"<!--\s*PAGE\s+BREAK\s*-->", raw_text or "", flags=re.IGNORECASE) if p.strip()]
     if not page_texts:
@@ -1680,6 +1953,7 @@ def parse_document_text_to_canonical(
     for page_mats in page_tables_list:
         seen_page_table_fps = set()
         seen_page_row_sigs = set()
+        seen_page_tx_sigs = set()
         for mat in page_mats:
             if _is_tax_summary_table(mat):
                 continue
@@ -1698,7 +1972,7 @@ def parse_document_text_to_canonical(
                     ncols_prev > 0
                     and abs(ncols_cur - ncols_prev) <= 1
                     and (re.search(r"\b\d{4,8}\b", joined_mat) or re.search(r"\b\d+[.,]\d{2}\b", joined_mat))
-                    and not re.search(r"\b(?:delivery note|dispatch doc|buyer.?s order|terms of delivery|total\s*amount|grand\s*total|net\s*payable|amount\s*in\s*words)\b", joined_mat, re.IGNORECASE)
+                    and not re.search(r"\b(?:delivery note|dispatch doc|buyer.?s order|terms of delivery|total\s*amount|grand\s*total|net\s*payable|amount\s*in\s*words|initiative\s*name|credit\s*note\s*number|free\s*product|total\s*margin|cgst\s*2\.5|scst\s*9\.0)\b", joined_mat, re.IGNORECASE)
                     and not (re.search(r"\brupees\b", joined_mat, re.IGNORECASE) and not re.search(r"\b\d{6,8}\b", joined_mat))
                 ):
                     effective_mat = last_item_hdr_rows + mat
@@ -1729,14 +2003,28 @@ def parse_document_text_to_canonical(
                         dn = re.sub(r"[^a-z0-9]", "", str(rw.get("description") or "").lower())[:24]
                         return (dn, str(rw.get("hsnSac") or ""), round(float(rw.get("quantity") or 0.0), 2), round(float(rw.get("lineTotal") or 0.0), 2))
 
+                    def _tx_sig(rw: Dict[str, Any]) -> Optional[Tuple[str, float]]:
+                        txv = float(rw.get("taxable") or 0.0)
+                        if txv <= 0.0:
+                            return None
+                        return (str(rw.get("hsnSac") or ""), round(txv, 1))
+
                     sigs = [_row_sig(rw) for rw in parsed_rows]
                     dup_hits = sum(1 for sg in sigs if sg[0] and sg in seen_page_row_sigs)
-                    # Drop same-page duplicate slice (e.g. footer-crop re-OCR repeating bottom rows of same page)
-                    if dup_hits == len(parsed_rows) or (not had_explicit_hdr and dup_hits >= 2 and dup_hits * 2 >= len(parsed_rows)):
+                    tx_sigs = [s for s in (_tx_sig(rw) for rw in parsed_rows) if s is not None]
+                    tx_dup_hits = sum(1 for ts in tx_sigs if ts in seen_page_tx_sigs)
+                    # Drop same-page duplicate slice (e.g. footer-crop or dual-extracted Amazon T0+T5 table on same page)
+                    if (
+                        dup_hits == len(parsed_rows)
+                        or (not had_explicit_hdr and dup_hits >= 2 and dup_hits * 2 >= len(parsed_rows))
+                        or (len(tx_sigs) >= 2 and tx_dup_hits * 10 >= len(tx_sigs) * 6)
+                    ):
                         continue
                     for sg in sigs:
                         if sg[0]:
                             seen_page_row_sigs.add(sg)
+                    for ts in tx_sigs:
+                        seen_page_tx_sigs.add(ts)
                     has_hdr2 = len(sub) > 1 and not any(re.search(r"\b\d{4,8}\b", c) for c in sub[1])
                     last_item_hdr_rows = sub[:2] if has_hdr2 else sub[:1]
                     all_rows.extend(parsed_rows)
@@ -1813,39 +2101,91 @@ def parse_document_text_to_canonical(
             r["cgst"] = 0.0
             r["sgst"] = 0.0
 
+    def _is_valid_inv_no_candidate(val: str) -> bool:
+        v = (val or "").strip(" :-|,")
+        if not v or len(v) < 2 or len(v) > 32:
+            return False
+        if not re.search(r"\d", v):
+            return False
+        vl = v.lower()
+        if vl in ("date", "dated", "no", "amt", "number", "na", "nil", "null", "none", "bill", "invoice"):
+            return False
+        if re.fullmatch(r"\d{2}[A-Z]{5}\d{4}[A-Z][0-9A-Z]{3}", v.upper()):
+            return False
+        return True
+
     inv_no = _extract_table_kv(
         page_tables_list[0] if len(page_texts) > 1 else tables,
         re.compile(r"^(?:tax\s*invoice\s*no\.?|bill\s*no\.?|invoice\s*no\.?|inv\.?\s*no\.?|document\s*(?:no\.?|number)|voucher\s*no\.?)\s*[:#\-]?$", re.IGNORECASE),
-        lambda v: bool(re.search(r"\d", v)) and 2 <= len(v) <= 28 and v.lower() not in ("date", "dated", "no", "amt", "number"),
+        _is_valid_inv_no_candidate,
     )
-    if not inv_no:
-        for pat in [
-            r"\b(?:Tax\s*Invoice\s*No\.?|Bill\s*No\.?|Invoice\s*No\.?|Inv\.?\s*No\.?|Document\s*(?:No\.?|Number)|Voucher\s*No\.?)(?=$|[\s:#\-|\n])(?:\s*[:#\-]+\s*|\s*\n\s*|\s+)([A-Z]{1,6}\s+\d[A-Z0-9\-/]{1,20}|[A-Z0-9][A-Z0-9\-/]{1,28})",
-            r"(?:^|\n)\s*([A-Z0-9\-/]{3,18})\s*\n\s*(?:Bill\s*No\.?|Invoice\s*No\.?|No\.?)\s*(?=$|\n)",
-        ]:
-            for m in re.finditer(pat, header_scope_text, re.IGNORECASE):
-                cand = m.group(1).strip(" :-|,")
-                if re.search(r"\d", cand) and cand.lower() not in ("date", "dated", "no", "amt", "number"):
-                    inv_no = cand
-                    break
-            if inv_no:
-                break
+    if not inv_no and len(page_texts) > 1:
+        inv_no = _extract_table_kv(
+            tables,
+            re.compile(r"^(?:tax\s*invoice\s*no\.?|bill\s*no\.?|invoice\s*no\.?|inv\.?\s*no\.?|document\s*(?:no\.?|number)|voucher\s*no\.?)\s*[:#\-]?$", re.IGNORECASE),
+            _is_valid_inv_no_candidate,
+        )
 
     inv_date = _extract_table_kv(
         page_tables_list[0] if len(page_texts) > 1 else tables,
         re.compile(r"^(?:bill\s*date|invoice\s*date|inv\.?\s*date|dated|date)\s*[:\-]?$", re.IGNORECASE),
         lambda v: len(normalize_date(v)) == 10,
     )
-    if not inv_date:
-        for pat in [
-            r"\b(?:Bill\s*Date|Invoice\s*Date|Inv\.?\s*Date|Dated|Date)(?=$|[\s:#\-|\n])(?:\s*[:\-]+\s*|\s*\n\s*|\s+)([0-9]{1,2}[./-][A-Za-z0-9]{2,9}[./-][0-9]{2,4})",
-            r"\b([0-3]?\d[./-](?:0?[1-9]|1[0-2]|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[./-](?:19|20)?\d{2})\b",
-        ]:
-            m = re.search(pat, header_scope_text, re.IGNORECASE)
-            if m:
-                inv_date = normalize_date(m.group(1))
-                if len(inv_date) == 10:
+
+    search_scopes = [header_scope_text] + ([plain_joined] if plain_joined != header_scope_text else [])
+    if not inv_no:
+        for src_txt in search_scopes:
+            m_comb = re.search(
+                r"\bInv(?:oice)?\s*No\.?\s*/\s*(?:Invoice\s*)?Date\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-/]{2,30})\s*/\s*([0-9]{1,2}[./-][A-Za-z0-9]{2,9}[./-][0-9]{2,4})\b",
+                src_txt,
+                re.IGNORECASE,
+            )
+            if m_comb and _is_valid_inv_no_candidate(m_comb.group(1)):
+                inv_no = m_comb.group(1).strip(" :-|,")
+                if not inv_date:
+                    d_split = normalize_date(m_comb.group(2))
+                    if len(d_split) == 10:
+                        inv_date = d_split
+                break
+
+    if not inv_no:
+        for src_txt in search_scopes:
+            for pat in [
+                r"(?:^|\n)[^\n]{0,20}\b(?:Tax\s*Invoice\s*No\.?|Invoice\s*No\.?|Bill\s*No\.?|Inv\.?\s*No\.?)\b[^\n]{0,60}\b(?:e-?Way\s*Bill|Dated|Delivery\s*Note)\b[^\n]*\n\s*([A-Z0-9][A-Z0-9\-/]{2,28})(?=[\s\n]|$)",
+                r"\b(?:Tax\s*Invoice\s*No\.?|Bill\s*No\.?|Invoice\s*No\.?|Inv\.?\s*No\.?|Document\s*(?:No\.?|Number)|Voucher\s*No\.?)(?=$|[\s:#\-|\n])(?:\s*[:#\-]+\s*|\s*\n\s*|\s+)([A-Z]{1,6}\s+\d[A-Z0-9\-/]{1,20}|[A-Z0-9][A-Z0-9\-/]{1,28})",
+                r"(?:^|\n)\s*([A-Z0-9\-/]{3,18})\s*\n\s*(?:Bill\s*No\.?|Invoice\s*No\.?|No\.?)\s*(?=$|\n)",
+            ]:
+                for m in re.finditer(pat, src_txt, re.IGNORECASE):
+                    cand = m.group(1).strip(" :-|,")
+                    if _is_valid_inv_no_candidate(cand):
+                        inv_no = cand
+                        break
+                if inv_no:
                     break
+            if inv_no:
+                break
+
+    if inv_no and "/" in inv_no:
+        lhs, rhs = inv_no.rsplit("/", 1)
+        d_rhs = normalize_date(rhs.strip())
+        if len(d_rhs) == 10 and _is_valid_inv_no_candidate(lhs):
+            inv_no = lhs.strip(" :-|,")
+            if not inv_date:
+                inv_date = d_rhs
+
+    if not inv_date:
+        for src_txt in search_scopes:
+            for pat in [
+                r"\b(?:Bill\s*Date|Invoice\s*Date|Inv\.?\s*Date|Dated|Date)(?=$|[\s:#\-|\n])(?:\s*[:\-]+\s*|\s*\n\s*|\s+)([0-9]{1,2}[./-][A-Za-z0-9]{2,9}[./-][0-9]{2,4})",
+                r"\b([0-3]?\d[./-](?:0?[1-9]|1[0-2]|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[./-](?:19|20)?\d{2})\b",
+            ]:
+                m = re.search(pat, src_txt, re.IGNORECASE)
+                if m:
+                    inv_date = normalize_date(m.group(1))
+                    if len(inv_date) == 10:
+                        break
+            if len(inv_date) == 10:
+                break
 
     # Search totals/roundoff/credit note from final page backwards using markdown-cleaned text
     rev_plain_clean = "\n".join(
@@ -1866,15 +2206,15 @@ def parse_document_text_to_canonical(
     inv_total = 0.0
     for text_src, pats in (
         (rev_plain_clean, [
-            r"(?:Net\s*(?:Amount\s*)?(?:Payable|Receivable)|(?:Receivable|Collectable)\s*Amt(?:ount)?|Payable\s*Amt)\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*([0-9,]+(?:[.,]\d{2}|[ \t]+\d{2}(?!\d))|[0-9,]{3,}(?!\d))",
-            r"(?:Grand\s*Total|Invoice\s*Total|Total\s*Invoice\s*Value|Total\s*Payable)\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*([0-9,]+(?:[.,]\d{2}|[ \t]+\d{2}(?!\d))|[0-9,]{2,}(?!\d))",
-            r"Net\s*Amt(?:\s*Payable)?\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*([0-9,]+(?:[.,]\d{2}|[ \t]+\d{2}(?!\d))|[0-9,]{3,}(?!\d))",
-            r"Net\s*Amount(?:\s*after\s*TAX)?\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*([0-9,]+(?:[.,]\d{2}|[ \t]+\d{2}(?!\d))|[0-9,]{3,}(?!\d))",
-            r"Bill\s*Amount\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*([0-9,]+(?:[.,]\d{2}|[ \t]+\d{2}(?!\d))|[0-9,]{3,}(?!\d))",
+            r"(?:Net\s*(?:Amount\s*)?(?:Payable|Receivable)|(?:Receivable|Collectable)\s*Amt(?:ount)?|Payable\s*Amt)\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*([0-9,]+(?:[.,]\d{1,2}|[ \t]+\d{2}(?!\d))|[0-9,]{3,}(?!\d))",
+            r"(?:Grand\s*Total|Invoice\s*Total|Total\s*Invoice\s*Value|Total\s*Payable)\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*([0-9,]+(?:[.,]\d{1,2}|[ \t]+\d{2}(?!\d))|[0-9,]{2,}(?!\d))",
+            r"Net\s*Amt(?:\s*Payable)?\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*([0-9,]+(?:[.,]\d{1,2}|[ \t]+\d{2}(?!\d))|[0-9,]{3,}(?!\d))",
+            r"Net\s*Amount(?:\s*after\s*TAX)?\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*([0-9,]+(?:[.,]\d{1,2}|[ \t]+\d{2}(?!\d))|[0-9,]{3,}(?!\d))",
+            r"(?<!Save\s)Bill\s*Amount\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*([0-9,]+(?:[.,]\d{1,2}|[ \t]+\d{2}(?!\d))|[0-9,]{3,}(?!\d))",
         ]),
         (rev_lines_bot, [
-            r"(?:^|\n)Total\b[^\n]{0,60}(?:→|₹|INR|Rs\.?)\s*([0-9,]+\.\d{2})",
-            r"(?:^|\n)₹\s*([0-9,]+\.\d{2})\s*(?:\n|$)",
+            r"(?:^|\n)Total\b[^\n]{0,60}(?:→|₹|INR|Rs\.?)\s*([0-9,]+\.\d{1,2})",
+            r"(?:^|\n)₹\s*([0-9,]+\.\d{1,2})\s*(?:\n|$)",
         ]),
     ):
         for pat in pats:
@@ -1891,9 +2231,13 @@ def parse_document_text_to_canonical(
             break
 
     credit_note = 0.0
-    m_cn = re.search(r"Credit\s*(?:Note|Adj/Payout)[^\d\n]{0,20}(?:₹|INR|Rs\.?)?\s*([0-9,]+\.\d{2})", rev_plain_clean, re.IGNORECASE)
+    m_cn = re.search(
+        r"Credit\s*(?:Note|Adj(?:/Payout)?)(?:\s*Amt)?(?:\s*\([^\)]*\))?\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*(-?\s*[0-9,]+\.\d{1,2})",
+        rev_plain_clean,
+        re.IGNORECASE,
+    )
     if m_cn:
-        credit_note = clean_num(m_cn.group(1))
+        credit_note = round2(abs(clean_num(m_cn.group(1))))
 
     round_off = footer_hints.get("roundOff", 0.0)
     m_ro = re.search(r"(?:Less\s*:\s*)?Round\s*Off(?:\s*Amt)?\s*[:\-]?\s*(?:₹|INR|Rs\.?)?\s*(\(?-\)?\s*\d+\.\d{2}-?|[-+]?\d+\.\d{2}-?)", rev_plain_clean, re.IGNORECASE)
@@ -2065,6 +2409,16 @@ def parse_document_text_to_canonical(
                         summary_taxable = val_r
 
                 if "total" in (tr[0].lower() if tr else "") or joined_tr.startswith("total"):
+                    if len(tr) <= 3 and len(hdr_cells) <= 3 and any("net payable" in h and "taxable" in h for h in hdr_cells):
+                        m_nums = parse_nums_in_cell(" ".join(tr[1:]))
+                        if m_nums:
+                            summary_net_payable = round2(m_nums[-1])
+                            if len(m_nums) >= 6 and m_nums[4] > 0 and abs((m_nums[1] - m_nums[2] - m_nums[3]) - m_nums[4]) <= 1.50:
+                                summary_taxable = round2(m_nums[4])
+                                if m_nums[5] > 0 and abs((m_nums[4] + m_nums[5]) - summary_net_payable) <= 2.50 and summary_cgst == 0.0 and summary_sgst == 0.0:
+                                    half_s = _equal_local_tax_half(summary_taxable, 0.0, m_nums[5])
+                                    summary_cgst = half_s
+                                    summary_sgst = half_s
                     if len(tr) == len(hdr_cells) and any("net payable" in h or "credit note" in h or "taxable" in h for h in hdr_cells):
                         for h, val in zip(hdr_cells, tr):
                             if not re.search(r"\d", val):
@@ -2686,7 +3040,16 @@ def parse_document_text_to_canonical(
             "summary_slabs_detail": summary_slabs_detail,
         },
     }
-    return normalize_canonical_dict(raw_dict, raw_text, qr_einvoice, qr_upi_meta=qr_upi_meta)
+    return normalize_canonical_dict(
+        raw_dict,
+        raw_text,
+        qr_einvoice,
+        qr_upi_meta=qr_upi_meta,
+        known_client_gstin=known_client_gstin or "",
+        direction_hint=direction_hint,
+        known_client_name=known_client_name,
+        memory_db=memory_db,
+    )
 
 
 def normalize_canonical_dict(
@@ -2694,6 +3057,10 @@ def normalize_canonical_dict(
     raw_text: str = "",
     qr_einvoice: Optional[Dict[str, Any]] = None,
     qr_upi_meta: Optional[Dict[str, Any]] = None,
+    known_client_gstin: str = "",
+    direction_hint: str = "Auto",
+    known_client_name: str = "",
+    memory_db: str = "",
 ) -> Dict[str, Any]:
     seller_obj = obj.get("seller") if isinstance(obj.get("seller"), dict) else {}
     buyer_obj = obj.get("buyer") if isinstance(obj.get("buyer"), dict) else {}
@@ -2756,12 +3123,21 @@ def normalize_canonical_dict(
         if lt == 0.0 and taxable > 0:
             lt = round2(taxable + cgst + sgst + igst + cess)
         if taxable > 0 and (cgst + sgst + igst) > 0:
-            est = ((cgst + sgst + igst) / taxable) * 100.0
+            row_tax_v = round2(cgst + sgst + igst)
+            est = (row_tax_v / taxable) * 100.0
             if gst_rate == 0.0 or abs(est - gst_rate * 2.0) <= 0.6:
                 for std in (0, 3, 5, 12, 18, 28):
                     if abs(est - std) <= 0.6:
                         gst_rate = float(std)
                         break
+            elif gst_rate > 0 and (lt <= 0.0 or abs((taxable + row_tax_v + cess) - lt) <= 0.25):
+                # Recover single-cell GST% OCR typos (e.g. '9%' misread as '0.5%'/'2.5%') when tax & lineTotal agree on an exact standard slab
+                exp_cur_tax = round2(taxable * gst_rate / 100.0)
+                if abs(exp_cur_tax - row_tax_v) > max(1.0, taxable * 0.01):
+                    for std in (0, 3, 5, 12, 18, 28):
+                        if abs(round2(taxable * std / 100.0) - row_tax_v) <= 0.15:
+                            gst_rate = float(std)
+                            break
 
         if desc or hsn or taxable > 0 or lt > 0:
             norm_rows.append({
@@ -2786,12 +3162,28 @@ def normalize_canonical_dict(
     sgst_total = round2(clean_num(obj.get("sgstTotal")))
     igst_total = round2(clean_num(obj.get("igstTotal")))
     cess_total = round2(clean_num(obj.get("cessTotal")))
-    credit_note = round2(clean_num(obj.get("creditNoteTotal")))
+    credit_note = round2(abs(clean_num(obj.get("creditNoteTotal"))))
     round_off = round2(clean_num(obj.get("roundOff")))
     inv_total = round2(clean_num(obj.get("invoiceTotal")))
 
     if taxable_total == 0.0 and norm_rows:
         taxable_total = round2(sum(r["taxable"] for r in norm_rows))
+    # Guard against invoiceTotal/grand total accidentally copied into taxableTotal when GST tax > 0
+    _hdr_tax_sum = round2(cgst_total + sgst_total + igst_total + cess_total)
+    if (
+        _hdr_tax_sum > 0.05
+        and inv_total > _hdr_tax_sum
+        and credit_note == 0.0
+        and abs(taxable_total - inv_total) <= 1.0
+    ):
+        if norm_rows:
+            _row_tx_cand = round2(sum(r["taxable"] for r in norm_rows))
+            if 0.0 < _row_tx_cand < inv_total - _hdr_tax_sum * 0.5:
+                taxable_total = _row_tx_cand
+            else:
+                taxable_total = round2(inv_total - _hdr_tax_sum - round_off)
+        else:
+            taxable_total = round2(inv_total - _hdr_tax_sum - round_off)
     if discount_total == 0.0 and norm_rows:
         discount_total = round2(sum(r["discount"] for r in norm_rows))
     if igst_total == 0.0 and norm_rows and any((r["cgst"] > 0.0 or r["sgst"] > 0.0) for r in norm_rows):
@@ -2852,7 +3244,8 @@ def normalize_canonical_dict(
         if qr_einvoice.get("TotInvVal"):
             inv_total = round2(clean_num(qr_einvoice["TotInvVal"]))
 
-    seller_name_val = str(seller_obj.get("name") or obj.get("sellerName") or "").strip()
+    seller_name_raw = str(seller_obj.get("name") or obj.get("sellerName") or "").strip()
+    seller_name_val = _clean_party_name(seller_name_raw) or seller_name_raw
     if qr_upi_meta:
         upi_g = str(qr_upi_meta.get("sellerGstin") or "").strip().upper()
         if upi_g and is_valid_gstin(upi_g) and not is_valid_gstin(s_gstin) and upi_g != b_gstin:
@@ -2860,12 +3253,16 @@ def normalize_canonical_dict(
         if not seller_name_val or not _clean_party_name(seller_name_val):
             upi_payee = str(qr_upi_meta.get("payeeName") or "").strip()
             if upi_payee:
-                seller_name_val = upi_payee
+                seller_name_val = _clean_party_name(upi_payee) or upi_payee
+
+    buyer_name_raw = str(buyer_obj.get("name") or obj.get("buyerName") or "").strip()
+    buyer_name_val = _clean_party_name(buyer_name_raw) or buyer_name_raw
 
     raw_meta = obj.get("_meta") if isinstance(obj.get("_meta"), dict) else {}
+    eff_raw_text = raw_text or str(raw_meta.get("raw_text") or "")
     canon = {
         "seller": {"name": seller_name_val, "gstin": s_gstin},
-        "buyer": {"name": str(buyer_obj.get("name") or obj.get("buyerName") or "").strip(), "gstin": b_gstin},
+        "buyer": {"name": buyer_name_val, "gstin": b_gstin},
         "invoiceNumber": inv_no,
         "invoiceDate": inv_date,
         "documentType": str(obj.get("documentType") or "Tax Invoice").strip() or "Tax Invoice",
@@ -2881,16 +3278,28 @@ def normalize_canonical_dict(
         "roundOff": round_off,
         "invoiceTotal": inv_total,
         "rows": norm_rows,
-        "gstSlabs": build_gst_slabs(norm_rows),
+        "gstSlabs": [],
         "rawTablesHtml": list(obj.get("rawTablesHtml") or []),
     }
     if raw_meta:
         canon["_meta"] = raw_meta
+    enforce_post_extraction_ground_rules(
+        canon,
+        raw_text=eff_raw_text,
+        known_client_gstin=known_client_gstin,
+        known_client_name=known_client_name,
+        direction_hint=direction_hint,
+        memory_db=memory_db,
+    )
+    canon["gstSlabs"] = build_gst_slabs(canon.get("rows") or [])
     canon["_audit"] = audit_invoice_math(
         canon,
-        raw_text=raw_text or str(raw_meta.get("raw_text") or ""),
+        raw_text=eff_raw_text,
         amount_in_words=raw_meta.get("amount_in_words"),
         qr_einvoice=qr_einvoice,
         printed_total_found=raw_meta.get("printed_total_found"),
+        known_client_gstin=known_client_gstin,
+        direction_hint=direction_hint,
+        known_client_name=known_client_name,
     )
     return canon
