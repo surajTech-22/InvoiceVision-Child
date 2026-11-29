@@ -2,6 +2,7 @@
 param(
     [int]$Port = 8081,
     [string]$RuntimeRoot = "C:\AccountingAutomationHub\InvoiceVisionChild\Runtime",
+    [switch]$DownloadModels,
     [switch]$StartNow
 )
 
@@ -62,16 +63,45 @@ Write-Host "CUDA llama-server.exe ready: $LlamaServer" -ForegroundColor Green
 $ModelsRoot = Join-Path $RuntimeRoot "models"
 $RequiredModels = @(
     @{ Rel = "lightonocr-2-1b\LightOnOCR-2-1B-Q8_0.gguf"; Url = "https://huggingface.co/mradermacher/LightOnOCR-2-1B-GGUF/resolve/main/LightOnOCR-2-1B.Q8_0.gguf" },
-    @{ Rel = "lightonocr-2-1b\mmproj-LightOnOCR-2-1B-f16.gguf"; Url = "https://huggingface.co/lightonai/LightOnOCR-2-1B/resolve/main/mmproj-model-f16.gguf" },
+    @{ Rel = "lightonocr-2-1b\mmproj-LightOnOCR-2-1B-f16.gguf"; Url = "https://huggingface.co/mradermacher/LightOnOCR-2-1B-GGUF/resolve/main/LightOnOCR-2-1B.mmproj-f16.gguf" },
     @{ Rel = "qwen3-vl-4b\Qwen3VL-4B-Instruct-Q4_K_M.gguf"; Url = "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/Qwen3VL-4B-Instruct-Q4_K_M.gguf" },
     @{ Rel = "qwen3-vl-4b\mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"; Url = "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf" }
 )
 $Missing = @()
 foreach ($m in $RequiredModels) {
     $Target = Join-Path $ModelsRoot $m.Rel
-    if (-not (Test-Path $Target)) {
-        $Missing += $Target
-        Write-Warning "Missing model: $Target (copy from main PC's C:\AccountingAutomationHub\InvoiceVisionChild\Runtime\models\)"
+    $IsReady = (Test-Path $Target) -and ((Get-Item $Target).Length -ge 10MB)
+    if (-not $IsReady) {
+        if ($DownloadModels) {
+            New-Item -ItemType Directory -Force -Path (Split-Path $Target -Parent) | Out-Null
+            Write-Host "Downloading $($m.Rel) from $($m.Url)..." -ForegroundColor Yellow
+            $curlExe = Get-Command curl.exe -ErrorAction SilentlyContinue
+            if ($curlExe) {
+                & $curlExe.Source -L --fail --retry 3 -C - -o "$Target" "$($m.Url)"
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning "curl.exe exited with $LASTEXITCODE for $($m.Rel); retrying via Invoke-WebRequest..."
+                    Remove-Item -Path $Target -Force -ErrorAction SilentlyContinue
+                    try {
+                        Invoke-WebRequest -Uri $m.Url -OutFile $Target -UseBasicParsing
+                    } catch {
+                        Write-Warning "Download failed for $($m.Rel): $_"
+                    }
+                }
+            } else {
+                try {
+                    Invoke-WebRequest -Uri $m.Url -OutFile $Target -UseBasicParsing
+                } catch {
+                    Write-Warning "Download failed for $($m.Rel): $_"
+                }
+            }
+            $IsReady = (Test-Path $Target) -and ((Get-Item $Target).Length -ge 10MB)
+        }
+        if (-not $IsReady) {
+            $Missing += $Target
+            Write-Warning "Missing model: $Target (copy from main PC's C:\AccountingAutomationHub\InvoiceVisionChild\Runtime\models\ or run with -DownloadModels)"
+        } else {
+            Write-Host "Downloaded model: $Target" -ForegroundColor Green
+        }
     } else {
         Write-Host "Found model: $Target" -ForegroundColor Green
     }
