@@ -74,6 +74,15 @@ $PyvenvCfg = @(
 ) -join "`r`n"
 [System.IO.File]::WriteAllText((Join-Path $RuntimeRoot "venv\pyvenv.cfg"), $PyvenvCfg + "`r`n", $Utf8NoBom)
 
+# Replace uv trampoline stubs (which hardcode the original build machine's user profile) with stdlib venv launchers
+$StdVenvNt = Join-Path $PythonHome "Lib\venv\scripts\nt"
+foreach ($exeName in @("python.exe", "pythonw.exe")) {
+    $stdLauncher = Join-Path $StdVenvNt $exeName
+    if (Test-Path $stdLauncher) {
+        Copy-Item -Path $stdLauncher -Destination (Join-Path $RuntimeRoot "venv\Scripts\$exeName") -Force
+    }
+}
+
 foreach ($sub in @("paddlex", "paddlex_cache", "official_models")) {
     $srcSub = Join-Path $SourceRoot "Runtime\$sub"
     if (Test-Path $srcSub) {
