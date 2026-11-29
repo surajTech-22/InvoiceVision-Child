@@ -856,6 +856,83 @@ class EngineRegressionTests(unittest.TestCase):
             self.assertEqual(canon["rows"][0]["gstRate"], 5.0)
             self.assertTrue(any("11874" in r for r in meta["appliedRules"]))
 
+    def test_single_slot_pipeline_and_redundant_stage_skips(self) -> None:
+        from unittest import mock
+        import batch_manager
+        import hybrid_merger
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            mgr = batch_manager.ManagerAgent(
+                llama_server=td_p / "llama-server.exe",
+                lighton_model=td_p / "LightOnOCR-2-1B-Q8_0.gguf",
+                lighton_mmproj=td_p / "mmproj.gguf",
+                paddlex_cache=td_p / "pdx",
+                cache_dir=td_p / "cache",
+                threads=8,
+            )
+            try:
+                self.assertEqual(mgr.llama_parallel, 1)
+                self.assertEqual(mgr.threads, 8)
+            finally:
+                mgr.shutdown()
+
+        # Stage 2.5 should be skipped when OCR output has 0 rows, is truncated, or omits GSTIN completely.
+        self.assertFalse(
+            hybrid_merger.should_attempt_stage25_text_ai(
+                {"fully_balanced": False, "row_count": 0, "truncated": False},
+                "<table><tbody></tbody></table>" * 10,
+            )
+        )
+        self.assertFalse(
+            hybrid_merger.should_attempt_stage25_text_ai(
+                {"fully_balanced": False, "row_count": 2, "truncated": True},
+                "TAX INVOICE " * 30,
+            )
+        )
+        self.assertTrue(
+            hybrid_merger.should_attempt_stage25_text_ai(
+                {"fully_balanced": False, "row_count": 2, "truncated": False, "taxable_match": False},
+                f"TAX INVOICE GSTIN: 29DFMPP8346J1ZJ Buyer: {CLIENT_GSTIN} " + ("row " * 60),
+            )
+        )
+
+        # Clean Qwen3-VL-4B escalation stamps two_stage_verification so redundant 1.7B text check is skipped.
+        wo = {
+            "rawOcrText": f"TAX INVOICE GSTIN: 29DFMPP8346J1ZJ Buyer: {CLIENT_GSTIN}",
+            "qrInfo": {},
+            "preprocessedImages": [],
+            "renderedPageImages": [],
+            "canonical": {"seller": {"name": "SLNS DISTRIBUTORS", "gstin": "29DFMPP8346J1ZJ"}},
+            "agentPipelineTrace": {},
+        }
+        fake_esc = {
+            "canonical": {
+                "seller": {"name": "SLNS DISTRIBUTORS", "gstin": "29DFMPP8346J1ZJ"},
+                "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+                "invoiceNumber": "3466/2026-27",
+                "invoiceTotal": 1050.0,
+            },
+            "audit": {
+                "fully_balanced": True,
+                "cross_verification": {"stage1Passed": True, "suspectFields": []},
+            },
+            "engineUsed": "Hybrid(LightOnOCR-2-1B+Qwen3-VL-4B)",
+            "rawOcrText": wo["rawOcrText"],
+            "supplierMemory": {},
+        }
+        with mock.patch.object(hybrid_merger, "escalate_with_qwen", return_value=fake_esc):
+            hybrid_merger.apply_qwen_escalation_to_worker_payload(
+                wo,
+                llama_server=Path("llama-server.exe"),
+                qwen_model=Path("Qwen3VL-4B-Instruct-Q4_K_M.gguf"),
+                qwen_mmproj=Path("mmproj.gguf"),
+                work_dir=Path("."),
+                client_gstin=CLIENT_GSTIN,
+            )
+        self.assertTrue(wo["audit"]["two_stage_verification"]["stage2AiCrossChecked"])
+        self.assertEqual(wo["audit"]["two_stage_verification"]["stage2Method"], "qwen3_vl_4b_vision_verified")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

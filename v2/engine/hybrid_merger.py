@@ -10,6 +10,7 @@ import socket
 import subprocess
 import time
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -192,10 +193,13 @@ class LlamaServerSession:
         model_path: str,
         mmproj_path: Optional[str],
         log_dir: Path,
-        threads: int = 10,
+        threads: int = 8,
         ctx: int = 16384,
         repeat_penalty: float = 1.05,
         parallel: int = 1,
+        flash_attn: str = "on",
+        no_warmup: bool = True,
+        cache_reuse: int = 0,
     ):
         self.llama_server_exe = llama_server_exe
         self.model_path = model_path
@@ -204,6 +208,9 @@ class LlamaServerSession:
         self.ctx = ctx
         self.repeat_penalty = repeat_penalty
         self.parallel = max(1, int(parallel))
+        self.flash_attn = str(flash_attn or "").strip()
+        self.no_warmup = bool(no_warmup)
+        self.cache_reuse = max(0, int(cache_reuse))
         self.port = free_port()
         self.proc: Optional[subprocess.Popen] = None
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -223,6 +230,12 @@ class LlamaServerSession:
             "--temp", "0",
             "--repeat-penalty", str(self.repeat_penalty),
         ]
+        if self.flash_attn:
+            cmd.extend(["-fa", self.flash_attn])
+        if self.no_warmup:
+            cmd.append("--no-warmup")
+        if self.cache_reuse > 0:
+            cmd.extend(["--cache-reuse", str(self.cache_reuse)])
         if self.mmproj_path:
             cmd.extend(["--mmproj", self.mmproj_path])
 
@@ -621,7 +634,7 @@ def escalate_with_qwen(
     client_gstin: str = "",
     direction: str = "Auto",
     memory_db: str = "",
-    threads: int = 10,
+    threads: int = 8,
     progress_cb: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run Qwen3-VL-4B escalation ONCE over already-preprocessed images and merge with LightOnOCR canonical."""
@@ -733,7 +746,7 @@ def apply_qwen_escalation_to_worker_payload(
     client_gstin: str = "",
     direction: str = "Auto",
     memory_db: str = "",
-    threads: int = 10,
+    threads: int = 8,
     progress_cb: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Upgrade an existing worker_output payload via Qwen3-VL-4B without re-running LightOnOCR."""
@@ -763,9 +776,56 @@ def apply_qwen_escalation_to_worker_payload(
     raw_tbls = esc["canonical"].pop("rawTablesHtml", None) if isinstance(esc["canonical"], dict) else None
     if raw_tbls:
         wo["rawTablesHtml"] = list(raw_tbls)
+    audit_obj = wo["audit"] if isinstance(wo.get("audit"), dict) else {}
+    cross_s1 = audit_obj.get("cross_verification") or {}
+    # If Qwen3-VL-4B + Stage-1 Audit already balanced and cleared all suspect fields, skip redundant 1.7B text re-check.
+    if audit_obj.get("fully_balanced") and not cross_s1.get("suspectFields"):
+        stage2_meta = {
+            "enabled": True,
+            "stage1AuditCrossVerified": True,
+            "stage1Passed": bool(cross_s1.get("stage1Passed", True)),
+            "stage2AiCrossChecked": True,
+            "stage2Model": qwen_model.name,
+            "stage2Method": "qwen3_vl_4b_vision_verified",
+            "agreed": True,
+            "correctionsApplied": [],
+            "aiNotes": "Verified directly by Qwen3-VL-4B vision extraction and Stage-1 math audit.",
+            "suspectFieldsRemaining": [],
+        }
+        audit_obj["two_stage_verification"] = stage2_meta
+        audit_obj["needs_ai_crosscheck"] = False
+        if isinstance(wo.get("agentPipelineTrace"), dict):
+            wo["agentPipelineTrace"]["twoStageVerification"] = stage2_meta
     if isinstance(wo.get("agentPipelineTrace"), dict):
         wo["agentPipelineTrace"]["qwenEscalated"] = True
     return wo
+
+
+@contextmanager
+def _text_server_ctx(
+    llama_server: Path,
+    text_model: Path,
+    log_dir: Path,
+    threads: int = 8,
+    ctx: int = 8192,
+    server_session: Optional[LlamaServerSession] = None,
+):
+    """Reuse an already-warm Qwen3-1.7B daemon session when supplied, or boot a tuned temporary one."""
+    if server_session is not None and server_session.proc is not None and server_session.proc.poll() is None:
+        yield server_session
+        return
+    with LlamaServerSession(
+        str(llama_server),
+        str(text_model),
+        None,
+        log_dir,
+        threads=threads,
+        ctx=ctx,
+        flash_attn="on",
+        no_warmup=True,
+        cache_reuse=256,
+    ) as srv:
+        yield srv
 
 
 TEXT_ANALYZER_SYSTEM_PROMPT = (
@@ -798,7 +858,8 @@ def analyze_html_with_text_ai(
     client_gstin: str = "",
     direction: str = "Auto",
     memory_db: str = "",
-    threads: int = 10,
+    threads: int = 8,
+    server_session: Optional[LlamaServerSession] = None,
 ) -> Dict[str, Any]:
     """Stage 2.5 fast CPU text-only AI repair on LightOn HTML + automatic self-learning rule synthesis."""
     qr_einv = (qr_info or {}).get("einvoice")
@@ -832,7 +893,7 @@ def analyze_html_with_text_ai(
     )
 
     log_dir = work_dir / "logs"
-    with LlamaServerSession(str(llama_server), str(text_model), None, log_dir, threads=threads, ctx=8192) as srv:
+    with _text_server_ctx(llama_server, text_model, log_dir, threads=threads, ctx=8192, server_session=server_session) as srv:
         reply = srv.chat_text(
             TEXT_ANALYZER_SYSTEM_PROMPT,
             user_prompt,
@@ -1011,7 +1072,8 @@ def cross_verify_with_text_ai(
     client_gstin: str = "",
     direction: str = "Auto",
     memory_db: str = "",
-    threads: int = 10,
+    threads: int = 8,
+    server_session: Optional[LlamaServerSession] = None,
 ) -> Dict[str, Any]:
     """
     Stage-2 Verification Pass: Run compact Qwen3-1.7B header/party/totals cross-check
@@ -1069,7 +1131,7 @@ def cross_verify_with_text_ai(
     )
 
     log_dir = work_dir / "logs"
-    with LlamaServerSession(str(llama_server), str(text_model), None, log_dir, threads=threads, ctx=4096) as srv:
+    with _text_server_ctx(llama_server, text_model, log_dir, threads=threads, ctx=8192, server_session=server_session) as srv:
         reply = srv.chat_text(
             CROSS_VERIFY_SYSTEM_PROMPT,
             user_prompt,
@@ -1203,6 +1265,105 @@ def cross_verify_with_text_ai(
     }
 
 
+def is_partial_continuation_payload(payload_dict: Dict[str, Any]) -> bool:
+    """Detect mid-invoice continuation pages (e.g. Page 2 of 2 without full summary) that should not trigger full-bill escalation."""
+    audit_pl = payload_dict.get("audit") or {}
+    raw_pl = payload_dict.get("rawOcrText") or ""
+    canon_pl = payload_dict.get("canonical") or {}
+    pages_cnt = len(payload_dict.get("renderedPageImages") or [])
+    inv_tot_pl = float(canon_pl.get("invoiceTotal") or 0.0)
+    tx_tax_pl = (
+        float(canon_pl.get("taxableTotal") or 0.0)
+        + float(canon_pl.get("cgstTotal") or 0.0)
+        + float(canon_pl.get("sgstTotal") or 0.0)
+        + float(canon_pl.get("igstTotal") or 0.0)
+    )
+    blk_pl = " ".join(str(b).lower() for b in (audit_pl.get("blocking_issues") or []))
+    m_first_row = re.search(r"<tbody>\s*<tr>\s*<td[^>]*>\s*(\d{1,3})\s*\.?\s*</td>", raw_pl, re.IGNORECASE)
+    is_cont_by_rowno = bool(m_first_row and int(m_first_row.group(1)) >= 2 and inv_tot_pl > max(100.0, tx_tax_pl * 1.5))
+    return (
+        pages_cnt <= 1
+        and audit_pl.get("row_count", 0) > 0
+        and (
+            (inv_tot_pl <= 0.0 and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_pl, re.IGNORECASE)))
+            or ("printed grand total was not found" in blk_pl and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_pl, re.IGNORECASE)))
+            or (inv_tot_pl > tx_tax_pl + 1.0 and (bool(re.search(r"\bpage\s*[2-9]\s*(?:of|/)\s*[2-9]\b", raw_pl, re.IGNORECASE)) or is_cont_by_rowno))
+        )
+    )
+
+
+def should_attempt_stage25_text_ai(audit: Optional[Dict[str, Any]], raw_html: str, canonical: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True only when OCR text actually contains enough structure/tokens for text-only Qwen3-1.7B repair."""
+    audit_obj = audit or {}
+    if audit_obj.get("fully_balanced"):
+        return False
+    raw = str(raw_html or "").strip()
+    if len(raw) < 200 or audit_obj.get("truncated") or int(audit_obj.get("row_count") or 0) <= 0:
+        return False
+    # If Seller GSTIN failed solely because OCR omitted any 14-15 char GSTIN pattern, only Vision (Qwen3-VL-4B) can see it.
+    if not audit_obj.get("seller_gstin_valid") and audit_obj.get("grand_balanced") and audit_obj.get("taxable_match"):
+        if not re.search(r"[0-9]{2}[A-Z0-9]{12,13}", re.sub(r"[^A-Z0-9]", "", raw.upper())):
+            return False
+    # If all math/totals/GSTINs pass and ONLY invoiceNumber is missing, check if header tokens exist before re-generating all rows.
+    if (
+        audit_obj.get("taxable_match")
+        and audit_obj.get("tax_match")
+        and audit_obj.get("grand_balanced")
+        and not audit_obj.get("bad_rows")
+        and audit_obj.get("seller_gstin_valid")
+        and audit_obj.get("buyer_gstin_valid")
+        and canonical is not None
+        and not str(canonical.get("invoiceNumber") or "").strip()
+    ):
+        hdr_slice = re.sub(r"<[^>]+>", " ", raw[:2800])
+        if not re.search(r"\b(?:inv(?:oice)?|bill|memo|voucher|doc)\b", hdr_slice, re.IGNORECASE):
+            return False
+    return True
+
+
+def apply_text_ai_repair_to_worker_payload(
+    wo: Dict[str, Any],
+    *,
+    llama_server: Path,
+    text_model: Path,
+    work_dir: Path,
+    client_gstin: str = "",
+    direction: str = "Auto",
+    memory_db: str = "",
+    threads: int = 8,
+    server_session: Optional[LlamaServerSession] = None,
+) -> Dict[str, Any]:
+    """Run Stage 2.5 Qwen3-1.7B repair against an existing worker_output payload, optionally reusing a warm session."""
+    raw_pl = str(wo.get("rawOcrText") or "").strip()
+    audit_pl = wo.get("audit") or {}
+    if not should_attempt_stage25_text_ai(audit_pl, raw_pl, wo.get("canonical")):
+        return {"improved": False, "fullyBalanced": False, "skipped": True}
+    res = analyze_html_with_text_ai(
+        llama_server=llama_server,
+        text_model=text_model,
+        raw_html=raw_pl,
+        base_canon=wo.get("canonical"),
+        audit=audit_pl,
+        work_dir=work_dir,
+        qr_info=wo.get("qrInfo") or {},
+        client_gstin=client_gstin,
+        direction=direction,
+        memory_db=memory_db,
+        threads=threads,
+        server_session=server_session,
+    )
+    if res.get("fullyBalanced") or res.get("improved"):
+        wo["canonical"] = res["canonical"]
+        wo["audit"] = res["audit"]
+        wo["engineUsed"] = res["engineUsed"]
+        wo["supplierMemory"] = res["supplierMemory"]
+        trace = wo.get("agentPipelineTrace")
+        if isinstance(trace, dict):
+            trace["textAiAnalyzed"] = True
+            trace["selfLearnedRuleSaved"] = bool((res.get("ruleSaved") or {}).get("saved"))
+    return res
+
+
 def apply_two_stage_cross_verify_to_worker_payload(
     wo: Dict[str, Any],
     *,
@@ -1212,7 +1373,8 @@ def apply_two_stage_cross_verify_to_worker_payload(
     client_gstin: str = "",
     direction: str = "Auto",
     memory_db: str = "",
-    threads: int = 10,
+    threads: int = 8,
+    server_session: Optional[LlamaServerSession] = None,
 ) -> Dict[str, Any]:
     """Run compact Stage-2 Qwen3-1.7B AI cross-check on a worker output payload in-place."""
     xv = cross_verify_with_text_ai(
@@ -1227,6 +1389,7 @@ def apply_two_stage_cross_verify_to_worker_payload(
         direction=direction,
         memory_db=memory_db,
         threads=threads,
+        server_session=server_session,
     )
     wo["canonical"] = xv["canonical"]
     wo["audit"] = xv["audit"]

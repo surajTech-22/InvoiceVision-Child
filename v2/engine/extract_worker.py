@@ -32,10 +32,14 @@ from hybrid_merger import (
     QWEN_INVOICE_JSON_SCHEMA,
     LlamaServerSession,
     apply_qwen_escalation_to_worker_payload,
+    apply_text_ai_repair_to_worker_payload,
+    apply_two_stage_cross_verify_to_worker_payload,
     escalate_with_qwen,
     img_to_data_url,
+    is_partial_continuation_payload,
     math_fitness,
     merge_consensus,
+    should_attempt_stage25_text_ai,
 )
 from preprocess import configure_isolated_paddlex, preprocess_pages_p2, render_input_to_images, resize_max_side
 from qr_decode import decode_qr_from_image
@@ -268,7 +272,7 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
 
     if need_escalation and canon_lighton is not None and combined_lighton.strip():
         text_ai_model = qwen_text_model if qwen_text_model.is_file() else qwen_model
-        if text_ai_model.is_file():
+        if text_ai_model.is_file() and should_attempt_stage25_text_ai(canon_lighton.get("_audit") or {}, combined_lighton, canon_lighton):
             emit_progress(args.progress, 62, "Stage 2.5 Text AI analyzing HTML structure & layout memory...")
             try:
                 from hybrid_merger import analyze_html_with_text_ai
@@ -388,7 +392,7 @@ def main() -> int:
     parser.add_argument("--qwen-model")
     parser.add_argument("--qwen-mmproj")
     parser.add_argument("--paddlex-cache")
-    parser.add_argument("--threads", type=int, default=10)
+    parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--memory-db", default="", help="Optional path to SQLite supplier_memory.db")
     parser.add_argument("--cached-ocr-json", help="Optional JSON array of per-page cached LightOnOCR strings for instant multi-page stitching")
     parser.add_argument("--no-daemon", action="store_true", help="Run in-process and exit immediately after batch/job completes")
@@ -404,6 +408,7 @@ def main() -> int:
     lo_model = Path(args.lighton_model or defaults["lighton_model"])
     lo_mmproj = Path(args.lighton_mmproj or defaults["lighton_mmproj"])
     pdx_cache = Path(args.paddlex_cache or defaults["paddlex_cache"])
+    q_txt_default = Path(getattr(args, "qwen_text_model", "") or defaults["qwen_text_model"])
 
     from batch_manager import BatchJob, ManagerAgent, run_batch_jobs, serve_warm_daemon
 
@@ -416,6 +421,7 @@ def main() -> int:
             cache_dir=cache_dir,
             threads=args.threads,
             daemon_log_dir=cache_dir / "logs",
+            text_model=q_txt_default if q_txt_default.is_file() else None,
         )
         return serve_warm_daemon(mgr, cache_dir / "warm_daemon.json", idle_timeout_s=args.idle_timeout)
 
@@ -449,6 +455,7 @@ def main() -> int:
                 if args.progress
                 else None
             ),
+            text_model=q_txt_default if q_txt_default.is_file() else None,
         )
         if args.output:
             out_p = Path(args.output).resolve()
@@ -492,47 +499,62 @@ def main() -> int:
                 pass
             os.close(fd)
 
-    def _try_stage25_text_ai(payload_dict: Dict[str, Any]) -> bool:
+    def _try_stage25_text_ai(payload_dict: Dict[str, Any], daemon_port: int = 0) -> bool:
         if mode not in ("auto", "hybrid"):
             return False
         audit_pl = payload_dict.get("audit") or {}
-        if audit_pl.get("fully_balanced"):
-            return False
         raw_pl = str(payload_dict.get("rawOcrText") or "").strip()
-        if not raw_pl:
+        if not should_attempt_stage25_text_ai(audit_pl, raw_pl, payload_dict.get("canonical")):
             return False
         q_txt = Path(getattr(args, "qwen_text_model", "") or defaults["qwen_text_model"])
         text_model = q_txt if q_txt.is_file() else Path(args.qwen_model or defaults["qwen_model"])
         if not text_model.is_file():
             return False
-        try:
-            from hybrid_merger import analyze_html_with_text_ai
+        work_p = Path(args.work_dir).resolve() if args.work_dir else out_path.parent
+        emit_progress(args.progress, 68, "Stage 2.5 Text AI analyzing HTML structure & layout memory...")
+        if daemon_port > 0:
+            try:
+                import urllib.request
 
-            emit_progress(args.progress, 68, "Stage 2.5 Text AI analyzing HTML structure & layout memory...")
+                tx_req = json.dumps(
+                    {
+                        "workerOutput": str(out_path),
+                        "textModel": str(text_model),
+                        "workDir": str(work_p),
+                        "clientGstin": args.client_gstin,
+                        "direction": args.direction,
+                        "memoryDb": args.memory_db,
+                    }
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{daemon_port}/stage25-text-ai",
+                    data=tx_req,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    if resp.status == 200 and out_path.is_file():
+                        d_tx = json.loads(resp.read().decode("utf-8"))
+                        updated = json.loads(out_path.read_text(encoding="utf-8"))
+                        payload_dict.update(updated)
+                        return bool(d_tx.get("fullyBalanced"))
+            except Exception:
+                pass
+        try:
             t_tx0 = time.perf_counter()
             with _local_qwen_file_lock():
-                res = analyze_html_with_text_ai(
+                res = apply_text_ai_repair_to_worker_payload(
+                    payload_dict,
                     llama_server=llama_srv,
                     text_model=text_model,
-                    raw_html=raw_pl,
-                    base_canon=payload_dict.get("canonical"),
-                    audit=audit_pl,
-                    work_dir=Path(args.work_dir).resolve() if args.work_dir else out_path.parent,
-                    qr_info=payload_dict.get("qrInfo") or {},
+                    work_dir=work_p,
                     client_gstin=args.client_gstin,
                     direction=args.direction,
                     memory_db=args.memory_db,
                     threads=args.threads,
                 )
             if res.get("fullyBalanced") or res.get("improved"):
-                payload_dict["canonical"] = res["canonical"]
-                payload_dict["audit"] = res["audit"]
-                payload_dict["engineUsed"] = res["engineUsed"]
-                payload_dict["supplierMemory"] = res["supplierMemory"]
                 payload_dict["elapsedSec"] = round(float(payload_dict.get("elapsedSec") or 0.0) + (time.perf_counter() - t_tx0), 2)
-                if isinstance(payload_dict.get("agentPipelineTrace"), dict):
-                    payload_dict["agentPipelineTrace"]["textAiAnalyzed"] = True
-                    payload_dict["agentPipelineTrace"]["selfLearnedRuleSaved"] = bool((res.get("ruleSaved") or {}).get("saved"))
                 tmp_path = out_path.with_suffix(".json.tmp")
                 tmp_path.write_text(json.dumps(payload_dict, indent=2, ensure_ascii=False), encoding="utf-8")
                 os.replace(tmp_path, out_path)
@@ -565,33 +587,8 @@ def main() -> int:
         os.replace(tmp_path, out_path)
         return payload_dict
 
-    def _is_partial_continuation_payload(payload_dict: Dict[str, Any]) -> bool:
-        audit_pl = payload_dict.get("audit") or {}
-        raw_pl = payload_dict.get("rawOcrText") or ""
-        canon_pl = payload_dict.get("canonical") or {}
-        pages_cnt = len(payload_dict.get("renderedPageImages") or [])
-        inv_tot_pl = float(canon_pl.get("invoiceTotal") or 0.0)
-        tx_tax_pl = (
-            float(canon_pl.get("taxableTotal") or 0.0)
-            + float(canon_pl.get("cgstTotal") or 0.0)
-            + float(canon_pl.get("sgstTotal") or 0.0)
-            + float(canon_pl.get("igstTotal") or 0.0)
-        )
-        blk_pl = " ".join(str(b).lower() for b in (audit_pl.get("blocking_issues") or []))
-        m_first_row = re.search(r"<tbody>\s*<tr>\s*<td[^>]*>\s*(\d{1,3})\s*\.?\s*</td>", raw_pl, re.IGNORECASE)
-        is_cont_by_rowno = bool(m_first_row and int(m_first_row.group(1)) >= 2 and inv_tot_pl > max(100.0, tx_tax_pl * 1.5))
-        return (
-            pages_cnt <= 1
-            and audit_pl.get("row_count", 0) > 0
-            and (
-                (inv_tot_pl <= 0.0 and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_pl, re.IGNORECASE)))
-                or ("printed grand total was not found" in blk_pl and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_pl, re.IGNORECASE)))
-                or (inv_tot_pl > tx_tax_pl + 1.0 and (bool(re.search(r"\bpage\s*[2-9]\s*(?:of|/)\s*[2-9]\b", raw_pl, re.IGNORECASE)) or is_cont_by_rowno))
-            )
-        )
-
     def _try_two_stage_ai_crosscheck(payload_dict: Dict[str, Any], daemon_port: int = 0) -> bool:
-        if _is_partial_continuation_payload(payload_dict):
+        if is_partial_continuation_payload(payload_dict):
             return False
         audit_pl = payload_dict.get("audit") or {}
         if mode not in ("hybrid", "qwen") and not audit_pl.get("needs_ai_crosscheck"):
@@ -664,7 +661,7 @@ def main() -> int:
         audit_pl = payload_dict.get("audit") or {}
         if audit_pl.get("fully_balanced"):
             return False
-        if _is_partial_continuation_payload(payload_dict):
+        if is_partial_continuation_payload(payload_dict):
             return False
         qwen_txt_m = Path(getattr(args, "qwen_text_model", "") or defaults["qwen_text_model"])
         qwen_m = Path(args.qwen_model or defaults["qwen_model"])
@@ -683,6 +680,7 @@ def main() -> int:
         job_id_unique = f"{out_path.parent.name}_{out_path.stem}"
 
         def _try_submit_daemon(port_num: int) -> bool:
+            q_txt_req = Path(getattr(args, "qwen_text_model", "") or defaults["qwen_text_model"])
             req_body = json.dumps(
                 {
                     "invoiceId": job_id_unique,
@@ -694,6 +692,7 @@ def main() -> int:
                     "direction": args.direction,
                     "memoryDb": args.memory_db,
                     "cachedOcrJson": args.cached_ocr_json,
+                    "textModel": str(q_txt_req) if q_txt_req.is_file() else "",
                 }
             ).encode("utf-8")
 
@@ -768,6 +767,8 @@ def main() -> int:
                             "--lighton-mmproj", str(lo_mmproj),
                             "--paddlex-cache", str(pdx_cache),
                         ]
+                        if q_txt_default.is_file():
+                            dcmd.extend(["--qwen-text-model", str(q_txt_default)])
                         # pythonw.exe (SUBSYSTEM:WINDOWS) + CREATE_NO_WINDOW + SW_HIDE guarantees
                         # Windows never allocates or flashes a cmd/WindowsTerminal console window.
                         cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -808,7 +809,7 @@ def main() -> int:
                     if out_path.is_file():
                         d_out = json.loads(out_path.read_text(encoding="utf-8"))
                         if _needs_qwen_escalation(d_out):
-                            if _try_stage25_text_ai(d_out):
+                            if _try_stage25_text_ai(d_out, daemon_port=port):
                                 _try_two_stage_ai_crosscheck(d_out, daemon_port=port)
                                 emit_progress(args.progress, 100, f"Done in {d_out.get('elapsedSec', 0)}s ({d_out.get('engineUsed', 'TextAI')})")
                                 return 0
@@ -871,6 +872,7 @@ def main() -> int:
             cache_dir=cache_dir,
             threads=args.threads,
             progress_cb=((lambda iid, st, snap: emit_progress(True, 60, f"[{iid}] {st}")) if args.progress else None),
+            text_model=q_txt_default if q_txt_default.is_file() else None,
         )
         if job.error:
             raise RuntimeError(job.error)

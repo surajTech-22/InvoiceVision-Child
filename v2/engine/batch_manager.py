@@ -38,8 +38,10 @@ from gst_parser import clean_num, normalize_canonical_dict, parse_document_text_
 from hybrid_merger import (
     LlamaServerSession,
     apply_qwen_escalation_to_worker_payload,
+    apply_text_ai_repair_to_worker_payload,
     apply_two_stage_cross_verify_to_worker_payload,
     img_to_data_url,
+    is_partial_continuation_payload,
 )
 from preprocess import configure_isolated_paddlex, crop_footer_strip, orient_image_upright, preprocess_pages_p2, render_input_to_images
 from qr_decode import decode_qr_from_image
@@ -59,6 +61,7 @@ class BatchJob:
     direction: str = "Auto"
     memory_db: Optional[Path] = None
     cached_ocr_json: Optional[Path] = None
+    text_model: Optional[Path] = None
     source_sha256: List[Dict[str, Any]] = field(default_factory=list)
     done_event: threading.Event = field(default_factory=threading.Event)
     result_payload: Optional[Dict[str, Any]] = None
@@ -83,10 +86,11 @@ class ManagerAgent:
         lighton_mmproj: Path,
         paddlex_cache: Path,
         cache_dir: Path,
-        threads: int = 10,
+        threads: int = 8,
         subagent_workers: int = 6,
         progress_cb: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
         daemon_log_dir: Optional[Path] = None,
+        text_model: Optional[Path] = None,
     ) -> None:
         self.llama_server = Path(llama_server)
         self.lighton_model = Path(lighton_model)
@@ -94,20 +98,24 @@ class ManagerAgent:
         self.paddlex_cache = Path(paddlex_cache)
         self.cache_dir = Path(cache_dir)
         self.daemon_log_dir = Path(daemon_log_dir) if daemon_log_dir else None
+        self.default_text_model = Path(text_model) if text_model else None
         self.ocr_cache_dir = self.cache_dir / "ocr_cache"
         self.ocr_cache_dir.mkdir(parents=True, exist_ok=True)
         self.threads = max(2, int(threads))
-        self.llama_parallel = 2 if self.threads >= 8 else 1
+        # Always run one full-bandwidth OCR slot (-np 1) sequentially instead of 2-slot CPU contention.
+        self.llama_parallel = 1
 
         self.bus = PeerBus()
         self.tracker = InvoiceStageTracker(progress_cb=progress_cb)
         self._prep_job_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="PrepJob")
         self._prep_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="PrepQRChild")
-        self._ocr_job_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="OCRJob")
-        self._ocr_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="VisualOCRChild")
+        self._ocr_job_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="OCRJob")
+        self._ocr_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="VisualOCRChild")
         self.pool = ThreadPoolExecutor(max_workers=max(2, subagent_workers), thread_name_prefix="SubAgent")
         self._audit_pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="AuditChild")
-        self._ocr_slot_sem = threading.Semaphore(self.llama_parallel)
+        self._ocr_slot_sem = threading.Semaphore(1)
+        # Serializes each bill from Visual OCR -> Audit -> Warm Stage-2 Qwen so the next bill starts OCR immediately after.
+        self._bill_pipeline_sem = threading.Semaphore(1)
         self._infer_lock = threading.Lock()
         self._infer_cond = threading.Condition(self._infer_lock)
         self._active_ocr_slots = 0
@@ -121,7 +129,10 @@ class ManagerAgent:
 
         self._server_lock = threading.Lock()
         self._ocr_session: Optional[LlamaServerSession] = None
+        self._text_session: Optional[LlamaServerSession] = None
+        self._text_session_model: Optional[Path] = None
         self.llama_boot_count = 0
+        self.text_boot_count = 0
 
         self._active_lock = threading.Lock()
         self._pending_count = 0
@@ -162,10 +173,11 @@ class ManagerAgent:
         for p in (self._prep_job_pool, self._prep_pool, self._ocr_job_pool, self._ocr_pool, self.pool, self._audit_pool):
             p.shutdown(wait=True)
         self._close_ocr_session()
+        self._close_text_session()
 
     def _ensure_ocr_session(self, log_dir: Path) -> LlamaServerSession:
         with self._server_lock:
-            if self._ocr_session is None:
+            if self._ocr_session is None or self._ocr_session.proc is None or self._ocr_session.proc.poll() is not None:
                 eff_log_dir = self.daemon_log_dir or log_dir
                 eff_log_dir.mkdir(parents=True, exist_ok=True)
                 sess = LlamaServerSession(
@@ -177,6 +189,8 @@ class ManagerAgent:
                     ctx=16384 * self.llama_parallel,
                     repeat_penalty=1.12,
                     parallel=self.llama_parallel,
+                    flash_attn="on",
+                    no_warmup=True,
                 )
                 sess.__enter__()
                 self._ocr_session = sess
@@ -190,6 +204,58 @@ class ManagerAgent:
                     self._ocr_session.__exit__(None, None, None)
                 finally:
                     self._ocr_session = None
+
+    def _ensure_text_session(self, text_model: Path, log_dir: Path) -> LlamaServerSession:
+        resolved_model = Path(text_model).resolve()
+        with self._server_lock:
+            alive = (
+                self._text_session is not None
+                and self._text_session.proc is not None
+                and self._text_session.proc.poll() is None
+                and self._text_session_model == resolved_model
+            )
+            if not alive:
+                if self._text_session is not None:
+                    try:
+                        self._text_session.__exit__(None, None, None)
+                    except Exception:
+                        pass
+                    self._text_session = None
+                eff_log_dir = self.daemon_log_dir or log_dir
+                eff_log_dir.mkdir(parents=True, exist_ok=True)
+                sess = LlamaServerSession(
+                    str(self.llama_server),
+                    str(resolved_model),
+                    None,
+                    eff_log_dir,
+                    threads=self.threads,
+                    ctx=8192,
+                    parallel=1,
+                    flash_attn="on",
+                    no_warmup=True,
+                    cache_reuse=256,
+                )
+                sess.__enter__()
+                self._text_session = sess
+                self._text_session_model = resolved_model
+                self.text_boot_count += 1
+            return self._text_session  # type: ignore[return-value]
+
+    def _close_text_session(self) -> None:
+        with self._server_lock:
+            if self._text_session is not None:
+                try:
+                    self._text_session.__exit__(None, None, None)
+                finally:
+                    self._text_session = None
+                    self._text_session_model = None
+
+    def _release_bill_sem(self, pkt: Dict[str, Any]) -> None:
+        if pkt.pop("holds_bill_sem", False):
+            try:
+                self._bill_pipeline_sem.release()
+            except ValueError:
+                pass
 
     def _ocr_cache_path(self, img_sha: str) -> Path:
         return self.ocr_cache_dir / f"{img_sha}.json"
@@ -225,6 +291,7 @@ class ManagerAgent:
         os.replace(tmp, cp)
 
     def _mark_job_failed(self, pkt: Dict[str, Any], err: str) -> None:
+        self._release_bill_sem(pkt)
         job: BatchJob = pkt["job"]
         job.error = err
         self.tracker.transition(job.invoice_id, "FAILED", {"error": err})
@@ -405,6 +472,8 @@ class ManagerAgent:
 
     def _ocr_one_job(self, pkt: Dict[str, Any]) -> None:
         job: BatchJob = pkt["job"]
+        self._bill_pipeline_sem.acquire()
+        pkt["holds_bill_sem"] = True
         try:
             self.tracker.transition(job.invoice_id, "VISUAL_OCR")
             p2_paths: List[Path] = pkt["p2_paths"]
@@ -830,6 +899,66 @@ class ManagerAgent:
                     "agentPipelineTrace": trace,
                 }
 
+                eff_text_model = job.text_model or self.default_text_model
+                if (
+                    eff_text_model is not None
+                    and eff_text_model.is_file()
+                    and str(ctx.raw_ocr_text or "").strip()
+                    and not is_partial_continuation_payload(payload)
+                ):
+                    work_dir = Path(job.work_dir)
+                    log_dir = work_dir / "logs"
+                    cur_audit = payload.get("audit") or {}
+                    need_esc = (
+                        not cur_audit.get("fully_balanced")
+                        or int(cur_audit.get("row_count") or 0) == 0
+                        or not cur_audit.get("seller_gstin_valid")
+                        or not cur_audit.get("buyer_gstin_valid")
+                    )
+                    if job.mode == "hybrid" and need_esc:
+                        with self.exclusive_qwen_gate():
+                            srv_txt = self._ensure_text_session(eff_text_model, log_dir)
+                            apply_text_ai_repair_to_worker_payload(
+                                payload,
+                                llama_server=self.llama_server,
+                                text_model=eff_text_model,
+                                work_dir=work_dir,
+                                client_gstin=job.client_gstin,
+                                direction=job.direction,
+                                memory_db=str(job.memory_db or ""),
+                                threads=self.threads,
+                                server_session=srv_txt,
+                            )
+                        cur_audit = payload.get("audit") or {}
+                        need_esc = (
+                            not cur_audit.get("fully_balanced")
+                            or int(cur_audit.get("row_count") or 0) == 0
+                            or not cur_audit.get("seller_gstin_valid")
+                            or not cur_audit.get("buyer_gstin_valid")
+                        )
+
+                    # Run warm Stage-2 Cross-Check inside the serialized per-bill turn unless full Qwen3-VL-4B escalation is needed.
+                    two_stg = cur_audit.get("two_stage_verification") or {}
+                    if (
+                        not two_stg.get("stage2AiCrossChecked")
+                        and not (job.mode == "hybrid" and need_esc)
+                        and (job.mode in ("hybrid", "qwen") or bool(cur_audit.get("needs_ai_crosscheck")))
+                    ):
+                        with self.exclusive_qwen_gate():
+                            srv_txt = self._ensure_text_session(eff_text_model, log_dir)
+                            apply_two_stage_cross_verify_to_worker_payload(
+                                payload,
+                                llama_server=self.llama_server,
+                                text_model=eff_text_model,
+                                work_dir=work_dir,
+                                client_gstin=job.client_gstin,
+                                direction=job.direction,
+                                memory_db=str(job.memory_db or ""),
+                                threads=self.threads,
+                                server_session=srv_txt,
+                            )
+
+                payload["elapsedSec"] = round(time.perf_counter() - float(pkt["started"]), 2)
                 out_path = Path(job.output_path).resolve()
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = out_path.with_suffix(".json.tmp")
@@ -837,6 +966,7 @@ class ManagerAgent:
                 os.replace(tmp, out_path)
 
                 job.result_payload = payload
+                self._release_bill_sem(pkt)
                 self.tracker.transition(job.invoice_id, "DONE")
                 self.bus.clear_invoice(job.invoice_id)
                 job.done_event.set()
@@ -854,8 +984,9 @@ def run_batch_jobs(
     lighton_mmproj: Path,
     paddlex_cache: Path,
     cache_dir: Path,
-    threads: int = 10,
+    threads: int = 8,
     progress_cb: Optional[Callable[[str, str, Dict[str, Any]], None]] = None,
+    text_model: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run 1..N invoices through the continuous ManagerAgent pipeline and exit cleanly when 0 remain."""
     mgr = ManagerAgent(
@@ -866,6 +997,7 @@ def run_batch_jobs(
         cache_dir=cache_dir,
         threads=threads,
         progress_cb=progress_cb,
+        text_model=text_model,
     )
     t0 = time.perf_counter()
     try:
@@ -995,16 +1127,20 @@ def serve_warm_daemon(
                     req = json.loads(raw.decode("utf-8"))
                     out_p = Path(req["workerOutput"])
                     wo = json.loads(out_p.read_text(encoding="utf-8"))
+                    t_model = Path(req["textModel"])
+                    w_dir = Path(req["workDir"])
                     with manager.exclusive_qwen_gate():
+                        srv_txt = manager._ensure_text_session(t_model, w_dir / "logs")
                         apply_two_stage_cross_verify_to_worker_payload(
                             wo,
                             llama_server=manager.llama_server,
-                            text_model=Path(req["textModel"]),
-                            work_dir=Path(req["workDir"]),
+                            text_model=t_model,
+                            work_dir=w_dir,
                             client_gstin=str(req.get("clientGstin") or ""),
                             direction=str(req.get("direction") or "Auto"),
                             memory_db=str(req.get("memoryDb") or ""),
                             threads=manager.threads,
+                            server_session=srv_txt,
                         )
                     wo["elapsedSec"] = round(float(wo.get("elapsedSec") or 0.0) + (time.perf_counter() - t_xv0), 2)
                     tmp_out = out_p.with_suffix(".json.tmp")
@@ -1017,6 +1153,56 @@ def serve_warm_daemon(
                             "engineUsed": wo.get("engineUsed", ""),
                             "balanced": bool((wo.get("audit") or {}).get("fully_balanced")),
                             "agreed": bool(xv_meta.get("agreed", True)),
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                except Exception as ex:
+                    body = json.dumps({"ok": False, "error": str(ex)}).encode("utf-8")
+                    self.send_response(500)
+                finally:
+                    with activity_lock:
+                        active_escalations[0] = max(0, active_escalations[0] - 1)
+                        last_activity[0] = time.monotonic()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/stage25-text-ai":
+                with activity_lock:
+                    active_escalations[0] += 1
+                    last_activity[0] = time.monotonic()
+                t_tx0 = time.perf_counter()
+                try:
+                    req = json.loads(raw.decode("utf-8"))
+                    out_p = Path(req["workerOutput"])
+                    wo = json.loads(out_p.read_text(encoding="utf-8"))
+                    t_model = Path(req["textModel"])
+                    w_dir = Path(req["workDir"])
+                    with manager.exclusive_qwen_gate():
+                        srv_txt = manager._ensure_text_session(t_model, w_dir / "logs")
+                        res = apply_text_ai_repair_to_worker_payload(
+                            wo,
+                            llama_server=manager.llama_server,
+                            text_model=t_model,
+                            work_dir=w_dir,
+                            client_gstin=str(req.get("clientGstin") or ""),
+                            direction=str(req.get("direction") or "Auto"),
+                            memory_db=str(req.get("memoryDb") or ""),
+                            threads=manager.threads,
+                            server_session=srv_txt,
+                        )
+                    if res.get("fullyBalanced") or res.get("improved"):
+                        wo["elapsedSec"] = round(float(wo.get("elapsedSec") or 0.0) + (time.perf_counter() - t_tx0), 2)
+                        tmp_out = out_p.with_suffix(".json.tmp")
+                        tmp_out.write_text(json.dumps(wo, indent=2, ensure_ascii=False), encoding="utf-8")
+                        os.replace(tmp_out, out_p)
+                    body = json.dumps(
+                        {
+                            "ok": True,
+                            "fullyBalanced": bool(res.get("fullyBalanced")),
+                            "improved": bool(res.get("improved")),
+                            "skipped": bool(res.get("skipped")),
                         }
                     ).encode("utf-8")
                     self.send_response(200)
@@ -1048,6 +1234,7 @@ def serve_warm_daemon(
                     direction=str(req.get("direction") or "Auto"),
                     memory_db=Path(req["memoryDb"]) if req.get("memoryDb") else None,
                     cached_ocr_json=Path(req["cachedOcrJson"]) if req.get("cachedOcrJson") else None,
+                    text_model=Path(req["textModel"]) if req.get("textModel") else manager.default_text_model,
                 )
                 manager.submit(job)
                 job.done_event.wait(timeout=1800)

@@ -234,7 +234,7 @@ def run_llm_explanation(
     llama_server: Path,
     qwen_model: Path,
     work_dir: Path,
-    threads: int = 10,
+    threads: int = 8,
 ) -> tuple[str, str]:
     excerpt = str(req.get("rawOcrText") or "").strip()
     if len(excerpt) > 2000:
@@ -279,7 +279,7 @@ def main() -> int:
     parser.add_argument("--memory-db", default="", help="Optional path to supplier_memory.db")
     parser.add_argument("--llama-server", default="")
     parser.add_argument("--qwen-model", default="")
-    parser.add_argument("--threads", type=int, default=10)
+    parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--no-llm", action="store_true", help="Run fast deterministic GST/memory diagnostics only")
     args = parser.parse_args()
 
