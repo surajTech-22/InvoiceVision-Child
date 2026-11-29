@@ -19,7 +19,8 @@ internal static class Program
             ("App ParseArgs handles --extract, --analyze and --source --result CLI options", TestCliParsing),
             ("SupplierMemory & Request contracts round-trip cleanly", TestSupplierMemoryAndAnalysisContracts),
             ("InvoiceMathVerifier requires exact CGST == SGST on intra-state invoices", TestCgstSgstEqualityGate),
-            ("InvoiceMathVerifier & Orchestrator enforce 0%-tax, row-vs-header tax, inclusive units, and worker blocking issues", TestStrictAuditAndWorkerBlockingGates)
+            ("InvoiceMathVerifier & Orchestrator enforce 0%-tax, row-vs-header tax, inclusive units, and worker blocking issues", TestStrictAuditAndWorkerBlockingGates),
+            ("InvoiceMathVerifier accepts balanced QR total when unpriced free lines account for extra QR item count", TestQrFreeItemCountTolerance)
         };
 
         var passed = 0;
@@ -576,5 +577,53 @@ internal static class Program
         Check(freePromoBill.Verification.IsBalanced && freePromoBill.Status == "Verified" && freePromoBill.Rows[1].MathStatus == "OK",
             "Zero-value free promotional row must verify cleanly: " +
             string.Join("; ", freePromoBill.Verification.Errors.Concat(freePromoBill.Verification.Warnings)));
+    }
+
+    private static void TestQrFreeItemCountTolerance()
+    {
+        var seller = "29ABCDE1234F1Z" + GstChecksumValidator.ComputeCheckDigit("29ABCDE1234F1Z");
+        var buyer = "29KLMNO9876P1Z" + GstChecksumValidator.ComputeCheckDigit("29KLMNO9876P1Z");
+
+        var res = new InvoiceExtractionResult
+        {
+            InvoiceNumber = "SR4A512077",
+            InvoiceDate = "2026-10-15",
+            Seller = new InvoicePartyInfo { Name = "ANVI MARKETING", Gstin = seller },
+            Buyer = new InvoicePartyInfo { Name = "BALAJI TRADING CO", Gstin = buyer },
+            TaxableTotal = 9435.23m,
+            CgstTotal = 235.89m,
+            SgstTotal = 235.89m,
+            RoundOff = -0.01m,
+            InvoiceTotal = 9907.00m,
+            QrEvidence = new EInvoiceQrInfo
+            {
+                Detected = true,
+                SellerGstin = seller,
+                BuyerGstin = buyer,
+                DocNo = "SR4A512077",
+                TotalValue = 9907.01m,
+                ItemCount = 9
+            },
+            Rows =
+            [
+                new InvoiceLineItem
+                {
+                    Description = "Colgate Dental Cream",
+                    HsnSac = "33061020",
+                    Quantity = 10m,
+                    Rate = 943.523m,
+                    Taxable = 9435.23m,
+                    GstRate = 5m,
+                    Cgst = 235.89m,
+                    Sgst = 235.89m,
+                    LineTotal = 9907.01m
+                }
+            ]
+        };
+
+        InvoiceMathVerifier.Verify(res);
+        Check(res.Verification.IsBalanced && res.Status == "Verified" && res.Verification.Warnings.Count == 0,
+            "Balanced invoice with extra zero-value free QR items must verify cleanly: " +
+            string.Join("; ", res.Verification.Errors.Concat(res.Verification.Warnings)));
     }
 }

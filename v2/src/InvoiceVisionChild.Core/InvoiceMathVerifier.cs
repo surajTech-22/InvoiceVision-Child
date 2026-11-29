@@ -258,7 +258,20 @@ public static class InvoiceMathVerifier
                 !qr.DocNo.Equals(result.InvoiceNumber, StringComparison.OrdinalIgnoreCase))
                 warnings.Add($"QR invoice number ({qr.DocNo}) differs from extracted ({result.InvoiceNumber}).");
             if (qr.ItemCount > 0 && result.Rows.Count > 0 && qr.ItemCount != result.Rows.Count)
-                warnings.Add($"QR reports {qr.ItemCount} item(s), extracted {result.Rows.Count} row(s).");
+            {
+                var qrTotalsExact = (qr.TotalValue <= 0m || Math.Abs(qr.TotalValue - result.InvoiceTotal) <= 1.00m) &&
+                                    result.InvoiceTotal > 0m &&
+                                    Math.Abs(computedGrandTotal - result.InvoiceTotal) <= 1.00m &&
+                                    result.Rows.Count < qr.ItemCount;
+                if (qrTotalsExact && errors.Count == 0)
+                {
+                    passed.Add($"QR reports {qr.ItemCount} item(s); {result.Rows.Count} priced row(s) reconciled exact QR total ({result.InvoiceTotal:N2}; {qr.ItemCount - result.Rows.Count} zero-value/free item line(s)).");
+                }
+                else
+                {
+                    warnings.Add($"QR reports {qr.ItemCount} item(s), extracted {result.Rows.Count} row(s).");
+                }
+            }
         }
 
         var totalChecks = passed.Count + warnings.Count + errors.Count;

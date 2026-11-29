@@ -152,9 +152,10 @@ PARTY_NOISE_PREFIX_RE = re.compile(
     r"sn\.?|sl\.?\s*no|sr\.?\s*no|product(?:\s+name)?|particulars|description\s+of\s+goods|item\s+name|hsn(?:/sac)?|qty|quantity|mrp|amount|"
     r"bill\s*to(?:\s+gstin)?|billed\s*to|ship\s*to(?:\s+gstin)?|shipped\s*to|shipping\s+(?:address|date)|"
     r"supplier\s+address|registered\s+address|billing\s+address|customer\s+(?:address|details)|"
-    r"(?:cust|ret|rtr|urc)\.?\s*code|party\s+(?:mobile|gstin)|branch\s+name|channel|tax\s+type|place\s+of\s+(?:sale|supply)|mode\s+of\s+payment|"
+    r"(?:cust|ret|rtr|urc)\.?\s*(?:code|tin)|party\s+(?:mobile|gstin)|branch\s+name|channel|tax\s+type|place\s+of\s+(?:sale|supply)|mode\s+of\s+payment|"
     r"cn\s+(?:number|date)|sdp\s+id|number\s+of\s+totes|ids?\s+of\s+totes|scan\s+this\s+qr|"
-    r"date|dated|inv(?:oice)?\s*(?:no|number|date|dt|details)|bill\s*(?:no|number|date|dt)|doc(?:ument)?\s*(?:no|number|date)|voucher\s*(?:no|number)|"
+    r"date|dated|del(?:ivery)?\s*(?:date|dt|note|challan)|shipping\s*date|inv(?:oice)?\s*(?:no|number|date|dt|details)|bill\s*(?:no|number|date|dt)|doc(?:ument)?\s*(?:no|number|date)|voucher\s*(?:no|number)|"
+    r"po\s*(?:no|number|date)|food\s*lic(?:ense)?|"
     r"sm\s+name|rt\s+name|retailer\s*name|all\s+taxes\s+are|claim|tal\s*%?|credit\s+customer|"
     r"gst\s+invoice(?:/cash)?|tax\s+invoice(?:\s*\(credit\))?|bill\s+of\s+supply|original(?:\s+for\s+recipient)?|"
     r"duplicate|triplicate|reverse\s+charge|for)(?:$|\b|[:.\s\-])",
@@ -162,7 +163,7 @@ PARTY_NOISE_PREFIX_RE = re.compile(
 )
 
 ADDRESS_HINT_RE = re.compile(
-    r"\b(?:main\b|cross|road|rd\b|street|st\b|yard|apmc|a\s*p\s*m\s*c|ayard|nagar|puram|phase|plot|industrial|layout|extension|ddpi|d\.?d\.?p\.?i|circle|enclave|survey|"
+    r"\b(?:main\b|cross|road|rd\b|street|st\b|yard|apmc\w*|a\s*p\s*m\s*c|ayard|nagar|puram|phase|plot|industrial|layout|extension|ddpi|d\.?d\.?p\.?i|circle|enclave|survey|"
     r"ward\s+no|pin\s*code|near|beside|opp\.?|bengaluru|bangalore|tumkur|thumkur|tumakur|tumakuru|mysuru|mysore|karnataka|kamataka|india|"
     r"k(?:ha|at|ath)a\s+no|bata?wadi|balawadi|mandipet|belagumba)\b",
     re.IGNORECASE,
@@ -530,6 +531,47 @@ def enforce_post_extraction_ground_rules(
     inv["seller"] = seller
     inv["buyer"] = buyer
 
+    # Drop hallucinated amount-in-words rows (e.g. Qwen reading "Rupees Two Thousand..." as an item row)
+    rows_raw = list(inv.get("rows") or [])
+    if rows_raw:
+        kept_rows_w: List[Dict[str, Any]] = []
+        for rw in rows_raw:
+            d_txt = str(rw.get("description") or "").strip()
+            if d_txt and re.match(r"^(?:rupees|rs\.?|inr)\s+[a-z\s\-]+(?:only|paise)\b", d_txt, re.IGNORECASE):
+                repairs.append(f"Rule4: dropped amount-in-words pseudo-row '{d_txt[:40]}'")
+                continue
+            kept_rows_w.append(rw)
+        if len(kept_rows_w) != len(rows_raw):
+            inv["rows"] = kept_rows_w
+
+    # Helper to rebuild gstSlabs from rows consistently after any row cleanup
+    def _rebuild_slabs_local(r_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        by_r: Dict[float, Dict[str, Any]] = {}
+        for r in r_list:
+            tx_v = float(r.get("taxable") or 0.0)
+            cg_v = float(r.get("cgst") or 0.0)
+            sg_v = float(r.get("sgst") or 0.0)
+            ig_v = float(r.get("igst") or 0.0)
+            cs_v = float(r.get("cess") or 0.0)
+            if tx_v <= 0.0 and cg_v <= 0.0 and sg_v <= 0.0 and ig_v <= 0.0:
+                continue
+            rt = round2(float(r.get("gstRate") or 0.0))
+            b = by_r.setdefault(rt, {"gstRate": rt, "taxable": 0.0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "cess": 0.0, "combinedTax": 0.0})
+            b["taxable"] = round2(b["taxable"] + tx_v)
+            b["cgst"] = round2(b["cgst"] + cg_v)
+            b["sgst"] = round2(b["sgst"] + sg_v)
+            b["igst"] = round2(b["igst"] + ig_v)
+            b["cess"] = round2(b["cess"] + cs_v)
+            b["combinedTax"] = round2(b["cgst"] + b["sgst"] + b["igst"] + b["cess"])
+        return [by_r[k] for k in sorted(by_r)]
+
+    # Guard 10x decimal slip on invoiceTotal when Amount-in-Words explicitly confirms the true total (e.g. 2997 vs 299.7)
+    amt_words_meta = float(meta.get("amount_in_words") or 0.0)
+    hdr_tot_pre = float(inv.get("invoiceTotal") or 0.0)
+    if amt_words_meta > 0.0 and hdr_tot_pre > 0.0 and abs(hdr_tot_pre * 10.0 - amt_words_meta) <= 2.0:
+        inv["invoiceTotal"] = round2(amt_words_meta)
+        repairs.append(f"Rule4: repaired 10x decimal slip on invoiceTotal ({hdr_tot_pre} -> {inv['invoiceTotal']} via amount_in_words)")
+
     # Rule 4: Credit note must always be non-negative; header taxable cannot copy invoiceTotal when tax > 0; snap <=0.99 round-off
     cn_val = float(inv.get("creditNoteTotal") or 0.0)
     if cn_val < 0.0:
@@ -541,7 +583,69 @@ def enforce_post_extraction_ground_rules(
     hdr_cess = float(inv.get("cessTotal") or 0.0)
     hdr_tot = float(inv.get("invoiceTotal") or 0.0)
     hdr_cn = float(inv.get("creditNoteTotal") or 0.0)
+    hdr_ro = float(inv.get("roundOff") or 0.0)
     rows_list = inv.get("rows") or []
+
+    # Exact duplicate row dedup when header totals prove only one copy belongs (e.g. Qwen duplicating single item row 2x)
+    if len(rows_list) >= 2 and hdr_tx > 0.0:
+        row_tx_all = round2(sum(float(r.get("taxable") or 0.0) for r in rows_list))
+        row_tax_all = round2(sum(float(r.get("cgst") or 0.0) + float(r.get("sgst") or 0.0) + float(r.get("igst") or 0.0) for r in rows_list))
+        if row_tx_all > hdr_tx + 1.0:
+            dedup_rows: List[Dict[str, Any]] = []
+            seen_dup_keys: set = set()
+            for rw in rows_list:
+                dn_k = re.sub(r"[^a-z0-9]", "", str(rw.get("description") or "").lower())
+                hk_k = re.sub(r"[^0-9]", "", str(rw.get("hsnSac") or ""))
+                tx_k = round2(float(rw.get("taxable") or 0.0))
+                rt_k = round2(float(rw.get("gstRate") or 0.0))
+                sig_k = (dn_k, hk_k, tx_k, rt_k)
+                if tx_k > 0.0 and sig_k in seen_dup_keys:
+                    continue
+                seen_dup_keys.add(sig_k)
+                dedup_rows.append(rw)
+            if len(dedup_rows) < len(rows_list):
+                d_tx = round2(sum(float(r.get("taxable") or 0.0) for r in dedup_rows))
+                d_tax = round2(sum(float(r.get("cgst") or 0.0) + float(r.get("sgst") or 0.0) + float(r.get("igst") or 0.0) for r in dedup_rows))
+                if abs(d_tx - hdr_tx) <= 1.00 and (hdr_tax <= 0.05 or abs(d_tax - hdr_tax) <= 1.00):
+                    repairs.append(f"Rule4: deduplicated {len(rows_list) - len(dedup_rows)} identical item row(s) matching header taxable {hdr_tx}")
+                    inv["rows"] = dedup_rows
+                    inv["gstSlabs"] = _rebuild_slabs_local(dedup_rows)
+                    rows_list = dedup_rows
+
+    # Drop spurious promo/scheme rows (e.g. Amazon Page-2 "worth Rs.300 get 11% off") when remaining rows cleanly balance invoice total
+    if len(rows_list) >= 3 and hdr_tot > 0.0:
+        r_tx_s = round2(sum(float(r.get("taxable") or 0.0) for r in rows_list))
+        r_tax_s = round2(sum(float(r.get("cgst") or 0.0) + float(r.get("sgst") or 0.0) + float(r.get("igst") or 0.0) for r in rows_list))
+        if abs((r_tx_s + r_tax_s + hdr_cess + hdr_ro - hdr_cn) - hdr_tot) > 1.50:
+            promo_suspects = [
+                i for i, rw in enumerate(rows_list)
+                if (
+                    float(rw.get("taxable") or 0.0) > 0.0
+                    and (float(rw.get("cgst") or 0.0) + float(rw.get("sgst") or 0.0) + float(rw.get("igst") or 0.0)) > float(rw.get("taxable") or 0.0) * 0.42
+                )
+                or bool(re.search(r"\bworth\s+rs\.?.*\bget\b.*\boff\b|\bscheme\b.*\bpromo\b", str(rw.get("description") or ""), re.IGNORECASE))
+            ]
+            if 1 <= len(promo_suspects) <= 2:
+                rem_rows = [rw for i, rw in enumerate(rows_list) if i not in promo_suspects]
+                if rem_rows:
+                    rem_tx = round2(sum(float(r.get("taxable") or 0.0) for r in rem_rows))
+                    rem_cg = round2(sum(float(r.get("cgst") or 0.0) for r in rem_rows))
+                    rem_sg = round2(sum(float(r.get("sgst") or 0.0) for r in rem_rows))
+                    rem_ig = round2(sum(float(r.get("igst") or 0.0) for r in rem_rows))
+                    rem_tax = round2(rem_cg + rem_sg + rem_ig)
+                    split_ok = rem_ig > 0.0 or abs(rem_cg - rem_sg) <= 0.15
+                    if split_ok and abs((rem_tx + rem_tax + hdr_cess - hdr_cn) - hdr_tot) <= 1.05:
+                        repairs.append(f"Rule4: dropped {len(promo_suspects)} spurious promo row(s) so remaining rows reconcile to {hdr_tot}")
+                        inv["rows"] = rem_rows
+                        inv["taxableTotal"] = rem_tx
+                        inv["cgstTotal"] = rem_cg
+                        inv["sgstTotal"] = rem_sg
+                        inv["igstTotal"] = rem_ig
+                        inv["gstSlabs"] = _rebuild_slabs_local(rem_rows)
+                        rows_list = rem_rows
+                        hdr_tx = rem_tx
+                        hdr_tax = rem_tax
+
     row_tx_sum = round2(sum(float(r.get("taxable") or 0.0) for r in rows_list))
     if hdr_tot > 0 and hdr_tax > 0.05 and hdr_cn <= 0.05 and abs(hdr_tx - hdr_tot) <= 0.50:
         if row_tx_sum > 0 and abs((row_tx_sum + hdr_tax + hdr_cess) - hdr_tot) <= 1.05:
@@ -555,6 +659,18 @@ def enforce_post_extraction_ground_rules(
 
     hdr_tx = float(inv.get("taxableTotal") or 0.0)
     hdr_ro = float(inv.get("roundOff") or 0.0)
+    if hdr_cess > 0.0 and hdr_tot > 0.0 and hdr_tx > 0.0:
+        row_cess_sum = round2(sum(float(r.get("cess") or 0.0) for r in rows_list))
+        slabs_list = inv.get("gstSlabs") or []
+        slab_cess_sum = round2(sum(float(s.get("cess") or 0.0) for s in slabs_list))
+        if row_cess_sum <= 0.01 and slab_cess_sum <= 0.01:
+            without_cess = round2(hdr_tx + hdr_tax - hdr_cn + hdr_ro)
+            with_cess = round2(without_cess + hdr_cess)
+            if abs(without_cess - hdr_tot) <= 2.00 and abs(with_cess - hdr_tot) > 2.00:
+                inv["cessTotal"] = 0.0
+                repairs.append(f"Rule4: cleared spurious cessTotal ({hdr_cess} -> 0.0; rows/slabs have 0 cess and total already balances)")
+                hdr_cess = 0.0
+
     if hdr_ro == 0.0 and hdr_tot > 0 and hdr_tx > 0:
         exp_no_ro = round2(hdr_tx + hdr_tax + hdr_cess - hdr_cn)
         diff_ro = round2(hdr_tot - exp_no_ro)
@@ -1012,6 +1128,7 @@ def audit_invoice_math(
         if c_msg not in blocking_issues:
             blocking_issues.append(c_msg)
 
+    missing_invoice_date = not bool(str(inv.get("invoiceDate") or "").strip())
     html_complete = not (truncated or (raw_text and (raw_text.lower().count("<table") > raw_text.lower().count("</table>") or raw_text.rstrip().endswith("<"))))
     words_match = True if not (amount_in_words and amount_in_words > 0 and invoice_total > 0) else abs(amount_in_words - invoice_total) <= 1.05
     fully_balanced_val = (
@@ -1031,6 +1148,7 @@ def audit_invoice_math(
     )
     needs_ai_crosscheck = (
         not fully_balanced_val
+        or missing_invoice_date
         or not cross_verification.get("stage1Passed", True)
         or (bool(buyer_gstin) and not buyer_ok)
     )
@@ -1052,6 +1170,7 @@ def audit_invoice_math(
         "grand_diff": round2(grand_diff),
         "words_match": words_match,
         "amount_in_words": round2(amount_in_words) if amount_in_words else 0.0,
+        "missing_invoice_date": missing_invoice_date,
         "html_complete": html_complete,
         "truncated": not html_complete,
         "blocking_issues": blocking_issues,
@@ -1130,17 +1249,20 @@ def _audit_child_invoice_header(inv: Dict[str, Any], meta_ctx: Dict[str, Any]) -
     inv_dt = str(inv.get("invoiceDate") or "").strip()
     cross = (meta_ctx.get("base_audit") or {}).get("cross_verification") or {}
     warnings: List[str] = [] if inv_no else ["Invoice number missing."]
+    if not inv_dt:
+        warnings.append("Invoice date is missing or could not be parsed.")
     for m in cross.get("mismatches") or []:
         if "invoice number" in m.lower() and m not in warnings:
             warnings.append(m)
     return {
-        "passed": bool(inv_no) and "invoiceNumber" not in (cross.get("suspectFields") or []),
+        "passed": bool(inv_no) and bool(inv_dt) and "invoiceNumber" not in (cross.get("suspectFields") or []),
         "blocking": [],
         "warnings": warnings,
         "metrics": {
             "invoiceNumber": inv_no,
             "independentInvoiceNumber": str(cross.get("independentInvoiceNumber") or ""),
             "invoiceDate": inv_dt,
+            "missingInvoiceDate": not bool(inv_dt),
         },
     }
 
@@ -1148,16 +1270,27 @@ def _audit_child_invoice_header(inv: Dict[str, Any], meta_ctx: Dict[str, Any]) -
 def _audit_child_qr_authority(inv: Dict[str, Any], meta_ctx: Dict[str, Any]) -> Dict[str, Any]:
     qr_e = meta_ctx.get("qr_einvoice") or {}
     inv_tot = float(inv.get("invoiceTotal") or 0.0)
+    rows = inv.get("rows") or []
+    free_rows = sum(1 for r in rows if float(r.get("taxable") or 0.0) <= 0.0 and float(r.get("lineTotal") or 0.0) <= 0.0 and str(r.get("description") or "").strip())
+    qr_cnt = int(qr_e.get("ItemCnt") or 0) if qr_e else 0
     blocking: List[str] = []
+    warnings: List[str] = []
     if qr_e:
         qtot = float(qr_e.get("TotInvVal") or 0.0)
         if qtot > 0 and inv_tot > 0 and abs(qtot - inv_tot) > 1.05:
             blocking.append(f"e-Invoice QR total ({qtot:.2f}) mismatches Invoice Total ({inv_tot:.2f}).")
+        if qr_cnt > 0 and len(rows) > 0 and len(rows) != qr_cnt:
+            warnings.append(f"QR reports {qr_cnt} item(s), extracted {len(rows)} row(s) ({free_rows} zero-value/free).")
     return {
         "passed": len(blocking) == 0,
         "blocking": blocking,
-        "warnings": [],
-        "metrics": {"hasQr": bool(qr_e)},
+        "warnings": warnings,
+        "metrics": {
+            "hasQr": bool(qr_e),
+            "qrItemCount": qr_cnt,
+            "extractedRowCount": len(rows),
+            "freeZeroRows": free_rows,
+        },
     }
 
 

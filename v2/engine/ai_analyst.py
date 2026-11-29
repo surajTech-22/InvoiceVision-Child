@@ -24,7 +24,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from gst_math import VALID_STATE_CODES, is_valid_gstin  # noqa: E402
-from hybrid_merger import LlamaServerSession  # noqa: E402
+from hybrid_merger import LlamaServerSession, RemoteLlamaSession, get_remote_gpu_config  # noqa: E402
 from supplier_memory import lookup_supplier_profile, normalize_gstin  # noqa: E402
 
 ANALYST_SYSTEM_PROMPT = (
@@ -250,6 +250,17 @@ def run_llm_explanation(
         f"Deterministic Findings:\n- " + "\n- ".join(audit["findings"][:8]) + "\n\n"
         f"OCR Excerpt:\n{excerpt}"
     )
+
+    cfg = get_remote_gpu_config()
+    if cfg is not None:
+        try:
+            with RemoteLlamaSession(str(cfg["url"]), role="qwen", api_key=str(cfg.get("apiKey") or "")) as srv:
+                reply = srv.chat_text(ANALYST_SYSTEM_PROMPT, user_prompt, max_tokens=360, timeout_s=75)
+            host_lbl = str(cfg.get("hostName") or cfg["url"])
+            return reply.strip(), f"Qwen3-VL-4B (Remote GPU: {host_lbl})"
+        except Exception:
+            if get_remote_gpu_config() is not None:
+                raise
 
     with LlamaServerSession(str(llama_server), str(qwen_model), None, work_dir / "logs", threads=threads, ctx=3072) as srv:
         reply = srv.chat_text(ANALYST_SYSTEM_PROMPT, user_prompt, max_tokens=360, timeout_s=75)

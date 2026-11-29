@@ -15,6 +15,7 @@ import ctypes
 import http.client
 import json
 import os
+import platform
 import socket
 import subprocess
 import sys
@@ -25,6 +26,66 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+
+def _probe_machine_specs() -> Dict[str, Any]:
+    """Capture local CPU, RAM, and GPU/VRAM specs once at startup for /health telemetry."""
+    specs: Dict[str, Any] = {
+        "hostName": socket.gethostname(),
+        "gpuName": "",
+        "vramGb": 0.0,
+        "cpuName": platform.processor() or "",
+        "ramGb": 0.0,
+    }
+    if os.name == "nt":
+        try:
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                val, _ = winreg.QueryValueEx(k, "ProcessorNameString")
+                if str(val or "").strip():
+                    specs["cpuName"] = " ".join(str(val).split())
+        except Exception:
+            pass
+        try:
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("sullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            ms = _MemStatus()
+            ms.dwLength = ctypes.sizeof(ms)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)) and ms.ullTotalPhys > 0:
+                specs["ramGb"] = round(ms.ullTotalPhys / (1024.0 ** 3), 1)
+        except Exception:
+            pass
+    try:
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            creationflags=cflags,
+        ).decode("utf-8", errors="ignore")
+        first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+        if first and "," in first:
+            gname, mem_mb = first.rsplit(",", 1)
+            specs["gpuName"] = gname.strip()
+            try:
+                specs["vramGb"] = round(float(mem_mb.strip()) / 1024.0, 1)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return specs
 
 
 def free_local_port() -> int:
@@ -95,6 +156,7 @@ class SingleSlotGpuSupervisor:
         self.busy_requests: int = 0
         self.log_dir = Path(args.log_dir).resolve()
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.machine_specs: Dict[str, Any] = _probe_machine_specs()
 
     def _stop_current_locked(self) -> None:
         if self.active_proc is not None and self.active_proc.poll() is None:
@@ -223,7 +285,7 @@ class SingleSlotGpuSupervisor:
     def status_snapshot(self) -> Dict[str, Any]:
         with self.lock:
             alive = bool(self.active_proc is not None and self.active_proc.poll() is None)
-            return {
+            snap = {
                 "ok": True,
                 "activeRole": self.active_role if alive else "",
                 "activePid": self.active_proc.pid if (alive and self.active_proc) else None,
@@ -232,6 +294,8 @@ class SingleSlotGpuSupervisor:
                 "qwenModelReady": Path(self.args.qwen_model).is_file() and Path(self.args.qwen_mmproj).is_file(),
                 "llamaServerFound": Path(self.args.llama_server).is_file(),
             }
+            snap.update(self.machine_specs)
+            return snap
 
     def shutdown(self) -> None:
         with self.lock:

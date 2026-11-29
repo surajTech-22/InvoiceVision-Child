@@ -1245,6 +1245,224 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertFalse(xv["verified"])
         self.assertFalse(xv["agreed"])
 
+    def test_spurious_cess_cleared_when_total_balances_without_cess(self) -> None:
+        from gst_math import audit_invoice_math, enforce_post_extraction_ground_rules
+
+        inv = {
+            "seller": {"name": "INTELLIGENT RETAIL PRIVATE LIMITED", "gstin": "29AAFCI1726B1ZW"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+            "invoiceNumber": "G788726011185",
+            "invoiceDate": "2026-10-14",
+            "taxableTotal": 4296.81,
+            "cgstTotal": 360.53,
+            "sgstTotal": 360.53,
+            "igstTotal": 0.0,
+            "cessTotal": 360.55,
+            "creditNoteTotal": 0.0,
+            "roundOff": 0.0,
+            "invoiceTotal": 5018.0,
+            "gstSlabs": [
+                {"gstRate": 5.0, "taxable": 402.47, "cgst": 10.06, "sgst": 10.06, "igst": 0.0, "cess": 0.0},
+                {"gstRate": 18.0, "taxable": 3894.34, "cgst": 350.47, "sgst": 350.47, "igst": 0.0, "cess": 0.0},
+            ],
+            "rows": [
+                {"description": "ITEM A", "hsnSac": "14049090", "quantity": 1, "rate": 402.47, "discount": 0, "taxable": 402.47, "gstRate": 5.0, "cgst": 10.06, "sgst": 10.06, "igst": 0.0, "cess": 0.0, "lineTotal": 422.59},
+                {"description": "ITEM B", "hsnSac": "33074900", "quantity": 1, "rate": 3894.34, "discount": 0, "taxable": 3894.34, "gstRate": 18.0, "cgst": 350.47, "sgst": 350.47, "igst": 0.0, "cess": 0.0, "lineTotal": 4595.28},
+            ],
+        }
+        repairs = enforce_post_extraction_ground_rules(inv, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(inv["cessTotal"], 0.0)
+        self.assertTrue(any("cessTotal" in r for r in repairs))
+        audit = audit_invoice_math(inv, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertTrue(audit["fully_balanced"], audit["blocking_issues"])
+
+    def test_remote_cpu_fallback_guard(self) -> None:
+        from unittest.mock import patch
+        import batch_manager
+
+        self.assertFalse(batch_manager._should_fallback_to_local_cpu(ValueError("bad json"), None))
+        with patch.object(batch_manager, "get_remote_gpu_config", return_value={"url": "http://192.168.1.17:8081"}):
+            self.assertFalse(batch_manager._should_fallback_to_local_cpu(TimeoutError("remote busy"), None))
+        with patch.object(batch_manager, "get_remote_gpu_config", return_value=None):
+            self.assertTrue(batch_manager._should_fallback_to_local_cpu(TimeoutError("remote down"), None))
+
+    def test_mmproj_path_forwarded_in_stage2_and_stage25_wrappers(self) -> None:
+        from unittest.mock import patch
+        import inspect
+        import hybrid_merger
+
+        sig25 = inspect.signature(hybrid_merger.apply_text_ai_repair_to_worker_payload)
+        sig2 = inspect.signature(hybrid_merger.apply_two_stage_cross_verify_to_worker_payload)
+        self.assertIn("mmproj_path", sig25.parameters)
+        self.assertIn("mmproj_path", sig2.parameters)
+
+        mm = Path("mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf")
+        wo = {
+            "rawOcrText": "DEMO INVOICE " * 30,
+            "canonical": {
+                "seller": {"name": "ALPHA TRADERS", "gstin": "29ABACA5056C1ZY"},
+                "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+                "invoiceNumber": "INV-1",
+                "invoiceDate": "2026-10-10",
+                "invoiceTotal": 105.0,
+                "rows": [{"description": "Item", "taxable": 100.0, "gstRate": 5.0, "cgst": 2.5, "sgst": 2.5, "lineTotal": 105.0}],
+            },
+            "audit": {"fully_balanced": False, "row_count": 1, "seller_gstin_valid": True, "buyer_gstin_valid": True},
+        }
+        seen_mm = []
+
+        def fake_25(**kw):
+            seen_mm.append(kw.get("mmproj_path"))
+            return {"improved": False, "fullyBalanced": False}
+
+        def fake_2(**kw):
+            seen_mm.append(kw.get("mmproj_path"))
+            return {
+                "canonical": wo["canonical"],
+                "audit": wo["audit"],
+                "supplierMemory": {},
+                "engineUsed": "Hybrid",
+                "twoStageVerification": {"agreed": True},
+                "correctionsApplied": [],
+                "ruleSaved": {},
+            }
+
+        with patch.object(hybrid_merger, "analyze_html_with_text_ai", side_effect=fake_25), patch.object(hybrid_merger, "cross_verify_with_text_ai", side_effect=fake_2):
+            hybrid_merger.apply_text_ai_repair_to_worker_payload(wo, llama_server=Path("llama.exe"), text_model=Path("qwen.gguf"), work_dir=Path("."), mmproj_path=mm)
+            hybrid_merger.apply_two_stage_cross_verify_to_worker_payload(wo, llama_server=Path("llama.exe"), text_model=Path("qwen.gguf"), work_dir=Path("."), mmproj_path=mm)
+        self.assertEqual(seen_mm, [mm, mm])
+
+    def test_missing_date_audit_flag_and_date_only_qwen_merge(self) -> None:
+        from gst_math import audit_invoice_math
+
+        inv = {
+            "seller": {"name": "NAKUL COMMERCIAL", "gstin": "29DKOPS2601N1ZH"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+            "invoiceNumber": "NC04391",
+            "invoiceDate": "",
+            "taxableTotal": 26428.57,
+            "cgstTotal": 660.71,
+            "sgstTotal": 660.71,
+            "igstTotal": 0.0,
+            "roundOff": 0.01,
+            "invoiceTotal": 27750.00,
+            "rows": [
+                {"description": "OIL", "hsnSac": "15121910", "quantity": 15.0, "rate": 1761.90, "taxable": 26428.57, "gstRate": 5.0, "cgst": 660.71, "sgst": 660.71, "lineTotal": 27749.99},
+            ],
+            "gstSlabs": [{"gstRate": 5.0, "taxable": 26428.57, "cgst": 660.71, "sgst": 660.71, "igst": 0.0}],
+        }
+        aud = audit_invoice_math(inv, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertTrue(aud["fully_balanced"])
+        self.assertTrue(aud["missing_invoice_date"])
+        self.assertTrue(aud["needs_ai_crosscheck"])
+
+    def test_duplicate_row_combo_row_and_amazon_promo_dedup(self) -> None:
+        from gst_math import audit_invoice_math, enforce_post_extraction_ground_rules
+        from gst_parser import parse_document_text_to_canonical
+
+        # 1. SK Agencies 2x identical row dedup
+        sk_inv = {
+            "seller": {"name": "S K AGENCIES", "gstin": "29ACVPA2511P1Z7"},
+            "buyer": {"name": "Del Date :09-10-2026", "gstin": CLIENT_GSTIN},
+            "invoiceNumber": "W108613G26006696",
+            "invoiceDate": "2026-10-16",
+            "taxableTotal": 5578.80,
+            "cgstTotal": 139.50,
+            "sgstTotal": 139.50,
+            "igstTotal": 0.0,
+            "roundOff": 0.20,
+            "invoiceTotal": 5858.00,
+            "rows": [
+                {"description": "STR 100 Rs40 C168", "hsnSac": "34011190", "quantity": 168, "rate": 35.93, "taxable": 5578.80, "gstRate": 5.0, "cgst": 139.50, "sgst": 139.50, "lineTotal": 5858.00},
+                {"description": "STR 100 Rs40 C168", "hsnSac": "34011190", "quantity": 168, "rate": 35.93, "taxable": 5578.80, "gstRate": 5.0, "cgst": 139.50, "sgst": 139.50, "lineTotal": 5858.00},
+            ],
+        }
+        enforce_post_extraction_ground_rules(sk_inv, raw_text="BALAJI TRADING CO\nS K AGENCIES", known_client_gstin=CLIENT_GSTIN, known_client_name="BALAJI TRADING CO", direction_hint="Purchase")
+        self.assertEqual(len(sk_inv["rows"]), 1)
+        self.assertEqual(sk_inv["buyer"]["name"], "BALAJI TRADING CO")
+
+        # 2. Spaced 8-digit HSNs + genuine Rs 0 free promo row preservation + combo parent row drop
+        html = """
+        <p>NANDI MARKETING GSTIN: 29AAQFM2308H1Z3</p>
+        <p>BALAJI TRADING CO GSTIN: 29ABZPB5530G1ZE</p>
+        <p>Invoice No: INV-FREE-1 Date: 15-10-2026</p>
+        <table>
+          <thead><tr><th>SL</th><th>HSN Code</th><th>Product Name</th><th>Pcs</th><th>Free Qty</th><th>Rate</th><th>Taxable Amt</th><th>GST %</th><th>CGST Amt</th><th>SGST Amt</th><th>Net Amt</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>1513.1 1.00</td><td>3 ROSES DUST (With Free Product)</td><td>40</td><td>0</td><td>0</td><td>1000.00</td><td></td><td></td><td></td><td>1040.00</td></tr>
+            <tr><td></td><td>15131 100</td><td>3 ROSES DUST</td><td>20</td><td>0</td><td>50.00</td><td>1000.00</td><td>5</td><td>25.00</td><td>25.00</td><td>1050.00</td></tr>
+            <tr><td>2</td><td>11041 200</td><td>PROMO PACK FREE</td><td>0</td><td>6</td><td>0.00</td><td>0.00</td><td>5</td><td>0.00</td><td>0.00</td><td>0.00</td></tr>
+          </tbody>
+        </table>
+        <p>Net Amount: 1050.00</p>
+        """
+        canon = parse_document_text_to_canonical(html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(len(canon["rows"]), 2)
+        self.assertEqual(canon["rows"][0]["hsnSac"], "15131100")
+        self.assertEqual(canon["rows"][1]["hsnSac"], "11041200")
+        self.assertEqual(canon["rows"][1]["taxable"], 0.0)
+        self.assertTrue(canon["_audit"]["fully_balanced"], canon["_audit"]["blocking_issues"])
+
+    def test_durga_words_10x_and_tsun_taxable_and_metro_case_fixes(self) -> None:
+        import json
+        from gst_parser import parse_document_text_to_canonical
+
+        # 1. Amount-in-words row drop & 10x slip repair (Durga)
+        qwen_durga = json.dumps({
+            "seller": {"name": "DURGA DISTRIBUTORS", "gstin": "29CSCPD9072P1Z2"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+            "invoiceNumber": "I73564927002985",
+            "invoiceDate": "2026-10-05",
+            "taxableTotal": 2853.88,
+            "cgstTotal": 71.35,
+            "sgstTotal": 71.35,
+            "igstTotal": 0.0,
+            "roundOff": 0.42,
+            "invoiceTotal": 299.70,
+            "rows": [
+                {"description": "Rupees Two Thousand Nine Hundred And Ninety-Seven Only", "hsnSac": "33049990", "quantity": 1, "rate": 142.69, "taxable": 142.69, "gstRate": 18, "cgst": 7.13, "sgst": 7.13, "lineTotal": 142.69}
+            ],
+            "_meta": {"amount_in_words": 2997.0},
+        })
+        cd = parse_document_text_to_canonical(qwen_durga, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(len(cd["rows"]), 0)
+        self.assertEqual(cd["invoiceTotal"], 2997.0)
+
+        # 2. Gross-in-Taxable recovery on Anvi Page 3 Qwen JSON (net + tax == lineTotal)
+        qwen_anvi = json.dumps({
+            "seller": {"name": "ANVI MARKETING", "gstin": "29COJPP4766B1ZL"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+            "invoiceNumber": "SR4A511568",
+            "invoiceDate": "2026-10-08",
+            "taxableTotal": 2207.06,
+            "cgstTotal": 55.18,
+            "sgstTotal": 55.18,
+            "igstTotal": 0.0,
+            "roundOff": 0.0,
+            "invoiceTotal": 2317.42,
+            "rows": [
+                {"description": "CDC 100 NF", "hsnSac": "33061020", "quantity": 3.0, "unit": "Doz", "rate": 796.36, "discount": 0.0, "taxable": 2275.32, "gstRate": 5.0, "cgst": 55.18, "sgst": 55.18, "igst": 0.0, "lineTotal": 2317.42},
+                {"description": "BNG WS 3% CDC Scheme", "hsnSac": "33061020", "quantity": 0.0, "rate": 0.0, "discount": -68.26, "taxable": 0.0, "gstRate": 2.5, "cgst": 171.18, "sgst": 171.18, "igst": 0.0, "lineTotal": 0.0},
+            ],
+        })
+        ca = parse_document_text_to_canonical(qwen_anvi, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(len(ca["rows"]), 1)
+        self.assertAlmostEqual(ca["rows"][0]["taxable"], 2207.06, places=2)
+        self.assertTrue(ca["_audit"]["fully_balanced"], ca["_audit"]["blocking_issues"])
+
+    def test_gpu_worker_health_reports_hardware_specs(self) -> None:
+        gpu_dir = Path(__file__).resolve().parents[1] / "gpu_worker"
+        if str(gpu_dir) not in sys.path:
+            sys.path.insert(0, str(gpu_dir))
+        import gpu_worker_server
+
+        specs = gpu_worker_server._probe_machine_specs()
+        self.assertTrue(bool(specs.get("hostName")))
+        self.assertIn("gpuName", specs)
+        self.assertIn("vramGb", specs)
+        self.assertIn("cpuName", specs)
+        self.assertIn("ramGb", specs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

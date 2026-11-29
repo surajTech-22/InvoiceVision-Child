@@ -31,10 +31,12 @@ from hybrid_merger import (
     QWEN_INVOICE_JSON_PROMPT,
     QWEN_INVOICE_JSON_SCHEMA,
     LlamaServerSession,
+    RemoteLlamaSession,
     apply_qwen_escalation_to_worker_payload,
     apply_text_ai_repair_to_worker_payload,
     apply_two_stage_cross_verify_to_worker_payload,
     escalate_with_qwen,
+    get_remote_gpu_config,
     img_to_data_url,
     is_partial_continuation_payload,
     math_fitness,
@@ -212,7 +214,13 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
     }
     if mode != "qwen":
         emit_progress(args.progress, 32, f"Running LightOnOCR-2-1B on {len(p2_paths)} preprocessed page(s)...")
-        with LlamaServerSession(str(llama_server), str(lighton_model), str(lighton_mmproj), log_dir, threads=args.threads, repeat_penalty=1.12) as srv:
+        rcfg_ocr = get_remote_gpu_config()
+        ocr_ctx = (
+            RemoteLlamaSession(str(rcfg_ocr["url"]), role="ocr", api_key=str(rcfg_ocr.get("apiKey") or ""))
+            if rcfg_ocr
+            else LlamaServerSession(str(llama_server), str(lighton_model), str(lighton_mmproj), log_dir, threads=args.threads, repeat_penalty=1.12)
+        )
+        with ocr_ctx as srv:
             for idx, p2_img in enumerate(p2_paths, 1):
                 emit_progress(args.progress, 35 + int(25 * idx / len(p2_paths)), f"LightOnOCR-2-1B reading page {idx}/{len(p2_paths)}...")
                 txt = srv.chat_image(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=4096, timeout_s=600)
@@ -272,6 +280,7 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
             or audit.get("row_count", 0) == 0
             or not audit.get("seller_gstin_valid")
             or not audit.get("buyer_gstin_valid")
+            or bool(audit.get("missing_invoice_date"))
         ):
             need_escalation = True
 
@@ -490,22 +499,36 @@ def main() -> int:
 
     @contextmanager
     def _local_qwen_file_lock():
-        if os.name != "nt":
+        from hybrid_merger import get_remote_gpu_config
+
+        if os.name != "nt" or get_remote_gpu_config(cache_dir) is not None:
             yield
             return
         import msvcrt
 
         lock_f = cache_dir / "qwen_infer.lock"
         fd = os.open(str(lock_f), os.O_CREAT | os.O_RDWR)
+        acquired = False
+        deadline = time.monotonic() + 360.0
         try:
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for local Qwen CPU lock (360s).")
+                    time.sleep(0.35)
             yield
         finally:
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            except Exception:
-                pass
+            if acquired:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except Exception:
+                    pass
             os.close(fd)
 
     def _try_stage25_text_ai(payload_dict: Dict[str, Any], daemon_port: int = 0) -> bool:
@@ -674,7 +697,7 @@ def main() -> int:
         if mode != "hybrid":
             return False
         audit_pl = payload_dict.get("audit") or {}
-        if audit_pl.get("fully_balanced"):
+        if audit_pl.get("fully_balanced") and not audit_pl.get("missing_invoice_date"):
             return False
         if is_partial_continuation_payload(payload_dict):
             return False

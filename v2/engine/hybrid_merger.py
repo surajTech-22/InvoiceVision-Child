@@ -226,22 +226,25 @@ def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str
     dead_until = _REMOTE_GPU_NEGATIVE_CACHE.get(url, 0.0)
     if dead_until > now:
         return None
-    timeout_h = min(5.0, max(0.4, float(cfg.get("healthTimeoutSec") or 1.5)))
+    timeout_h = min(5.0, max(2.0, float(cfg.get("healthTimeoutSec") or 1.5)))
     hdrs: Dict[str, str] = {}
     api_key = str(cfg.get("apiKey") or "").strip()
     if api_key:
         hdrs["X-API-Key"] = api_key
-    try:
-        resp = requests.get(f"{url}/health", headers=hdrs, timeout=timeout_h)
-        if resp.status_code == 200:
-            _REMOTE_GPU_NEGATIVE_CACHE.pop(url, None)
-            cfg_out = dict(cfg)
-            cfg_out["url"] = url
-            cfg_out["apiKey"] = api_key
-            return cfg_out
-    except Exception:
-        pass
-    _REMOTE_GPU_NEGATIVE_CACHE[url] = now + 8.0
+    for attempt in range(2):
+        try:
+            resp = requests.get(f"{url}/health", headers=hdrs, timeout=timeout_h)
+            if resp.status_code == 200:
+                _REMOTE_GPU_NEGATIVE_CACHE.pop(url, None)
+                cfg_out = dict(cfg)
+                cfg_out["url"] = url
+                cfg_out["apiKey"] = api_key
+                return cfg_out
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(0.3)
+    _REMOTE_GPU_NEGATIVE_CACHE[url] = now + 4.0
     return None
 
 
@@ -762,8 +765,10 @@ class LlamaServerSession:
 def math_fitness(canon: Dict[str, Any]) -> tuple:
     a = canon.get("_audit") or audit_invoice_math(canon)
     has_header_tx = float(canon.get("invoiceTotal") or 0.0) <= 0.0 or float(canon.get("taxableTotal") or 0.0) > 0.0
+    words_ok = 1 if (a.get("words_match", True) and float(a.get("amount_in_words") or 0.0) > 0.0 and float(canon.get("invoiceTotal") or 0.0) > 0.0 and abs(float(a.get("amount_in_words") or 0.0) - float(canon.get("invoiceTotal") or 0.0)) <= 1.05) else 0
     return (
         1 if a["fully_balanced"] else 0,
+        words_ok,
         1 if a["row_count"] > 0 else 0,
         1 if has_header_tx else 0,
         1 if (a["row_count"] > 0 and len(a["bad_rows"]) == 0 and a["grand_balanced"] and a["taxable_match"] and a["tax_match"]) else 0,
@@ -905,6 +910,10 @@ def _vision_server_ctx(
         if isinstance(server_session, RemoteLlamaSession) or getattr(server_session, "mmproj_path", None):
             yield server_session
             return
+    rcfg = get_remote_gpu_config()
+    if rcfg:
+        yield RemoteLlamaSession(str(rcfg["url"]), role="qwen", api_key=str(rcfg.get("apiKey") or ""))
+        return
     with LlamaServerSession(
         str(llama_server),
         str(qwen_model),
@@ -984,19 +993,33 @@ def escalate_with_qwen(
     if len(page_canons) == 1:
         canon_qwen = page_canons[0]
     else:
-        merged_obj = dict(page_canons[0])
-        all_rows = []
-        for pc in page_canons:
-            all_rows.extend(pc.get("rows") or [])
-        merged_obj["rows"] = all_rows
-        for fld in ("taxableTotal", "discountTotal", "cgstTotal", "sgstTotal", "igstTotal", "cessTotal"):
-            merged_obj[fld] = 0.0
-        for pc in reversed(page_canons):
-            if float(pc.get("invoiceTotal") or 0.0) > 0:
-                merged_obj["invoiceTotal"] = pc["invoiceTotal"]
-                merged_obj["roundOff"] = pc.get("roundOff", 0.0)
-                merged_obj["creditNoteTotal"] = pc.get("creditNoteTotal", 0.0)
-                break
+        non_empty_pcs = [pc for pc in page_canons if pc.get("rows")]
+        best_hdr_pc = max(
+            page_canons,
+            key=lambda pc: (
+                1 if (pc.get("_audit") or {}).get("fully_balanced") else 0,
+                len(pc.get("rows") or []),
+                float(pc.get("invoiceTotal") or 0.0),
+            ),
+        )
+        merged_obj = dict(best_hdr_pc)
+        # If one single page already extracted a complete, fully balanced invoice (e.g. Anvi SR4A511568 Page 1 of 3
+        # paired with scheme/QR summary pages that yielded 0 valid rows), preserve that single page cleanly.
+        if len(non_empty_pcs) == 1:
+            merged_obj = dict(non_empty_pcs[0])
+        else:
+            all_rows = []
+            for pc in page_canons:
+                all_rows.extend(pc.get("rows") or [])
+            merged_obj["rows"] = all_rows
+            for fld in ("taxableTotal", "discountTotal", "cgstTotal", "sgstTotal", "igstTotal", "cessTotal"):
+                merged_obj[fld] = 0.0
+            for pc in reversed(page_canons):
+                if float(pc.get("invoiceTotal") or 0.0) > 0:
+                    merged_obj["invoiceTotal"] = pc["invoiceTotal"]
+                    merged_obj["roundOff"] = pc.get("roundOff", 0.0)
+                    merged_obj["creditNoteTotal"] = pc.get("creditNoteTotal", 0.0)
+                    break
         canon_qwen = normalize_canonical_dict(
             merged_obj,
             "\n\n".join(qwen_replies),
@@ -1008,10 +1031,30 @@ def escalate_with_qwen(
         )
 
     if canon_lighton is not None:
-        c_lo = dict(canon_lighton)
-        c_lo["_source"] = "lighton"
-        canon_qwen["_source"] = "qwen"
-        final_canon = merge_consensus([c_lo, canon_qwen], qr_einv=qr_einv, qr_upi_meta=qr_upi_meta)
+        base_audit_lo = canon_lighton.get("_audit") or audit_invoice_math(
+            canon_lighton,
+            raw_text=combined_lighton,
+            qr_einvoice=qr_einv,
+            known_client_gstin=client_gstin,
+            direction_hint=direction,
+        )
+        # If primary LightOnOCR is already 100% math-balanced and escalation only ran to recover a missing date,
+        # never risk overwriting balanced rows/totals with Qwen vision rows — only merge the recovered header date/fields.
+        if (
+            base_audit_lo.get("fully_balanced")
+            and base_audit_lo.get("missing_invoice_date")
+            and bool(str(canon_qwen.get("invoiceDate") or "").strip())
+        ):
+            final_canon = json.loads(json.dumps(canon_lighton))
+            final_canon.pop("_source", None)
+            final_canon["invoiceDate"] = str(canon_qwen["invoiceDate"]).strip()
+            if not str(final_canon.get("invoiceNumber") or "").strip() and canon_qwen.get("invoiceNumber"):
+                final_canon["invoiceNumber"] = canon_qwen["invoiceNumber"]
+        else:
+            c_lo = dict(canon_lighton)
+            c_lo["_source"] = "lighton"
+            canon_qwen["_source"] = "qwen"
+            final_canon = merge_consensus([c_lo, canon_qwen], qr_einv=qr_einv, qr_upi_meta=qr_upi_meta)
         engine_used = "Hybrid(LightOnOCR-2-1B+Qwen3-VL-4B)"
         final_raw = combined_lighton + "\n\n===== QWEN3-VL-4B VERIFICATION =====\n" + "\n\n".join(qwen_replies)
     else:
@@ -1142,6 +1185,10 @@ def _text_server_ctx(
         if getattr(server_session, "proc", None) is not None and server_session.proc.poll() is None:
             yield server_session
             return
+    rcfg = get_remote_gpu_config()
+    if rcfg:
+        yield RemoteLlamaSession(str(rcfg["url"]), role="qwen", api_key=str(rcfg.get("apiKey") or ""))
+        return
     eff_mmproj: Optional[str] = None
     if mmproj_path is not None and Path(mmproj_path).is_file():
         eff_mmproj = str(mmproj_path)
@@ -1717,6 +1764,7 @@ def apply_text_ai_repair_to_worker_payload(
     memory_db: str = "",
     threads: int = 8,
     server_session: Optional[LlamaServerSession] = None,
+    mmproj_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run Stage 2.5 Qwen3-1.7B repair against an existing worker_output payload, optionally reusing a warm session."""
     raw_pl = str(wo.get("rawOcrText") or "").strip()
@@ -1736,6 +1784,7 @@ def apply_text_ai_repair_to_worker_payload(
         memory_db=memory_db,
         threads=threads,
         server_session=server_session,
+        mmproj_path=mmproj_path,
     )
     if res.get("fullyBalanced") or res.get("improved"):
         wo["canonical"] = res["canonical"]
@@ -1760,6 +1809,7 @@ def apply_two_stage_cross_verify_to_worker_payload(
     memory_db: str = "",
     threads: int = 8,
     server_session: Optional[LlamaServerSession] = None,
+    mmproj_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run compact Stage-2 Qwen3-1.7B AI cross-check on a worker output payload in-place."""
     xv = cross_verify_with_text_ai(
@@ -1775,6 +1825,7 @@ def apply_two_stage_cross_verify_to_worker_payload(
         memory_db=memory_db,
         threads=threads,
         server_session=server_session,
+        mmproj_path=mmproj_path,
     )
     wo["canonical"] = xv["canonical"]
     wo["audit"] = xv["audit"]
