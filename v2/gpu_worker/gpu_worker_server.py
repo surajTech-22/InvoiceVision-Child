@@ -28,6 +28,9 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
+WORKER_VERSION = "2.9.5"
+
+
 def _probe_machine_specs() -> Dict[str, Any]:
     """Capture local CPU, RAM, and GPU/VRAM specs once at startup for /health telemetry."""
     specs: Dict[str, Any] = {
@@ -287,6 +290,7 @@ class SingleSlotGpuSupervisor:
             alive = bool(self.active_proc is not None and self.active_proc.poll() is None)
             snap = {
                 "ok": True,
+                "workerVersion": WORKER_VERSION,
                 "activeRole": self.active_role if alive else "",
                 "activePid": self.active_proc.pid if (alive and self.active_proc) else None,
                 "busyRequests": self.busy_requests,
