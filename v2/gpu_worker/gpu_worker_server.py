@@ -335,6 +335,7 @@ def main() -> int:
                 return
             if not self._check_auth():
                 return
+            headers_sent = False
             try:
                 length = int(self.headers.get("Content-Length") or "0")
                 raw = self.rfile.read(length) if length > 0 else b"{}"
@@ -355,23 +356,30 @@ def main() -> int:
                                 headers={"Content-Type": "application/json"},
                             )
                             resp = conn.getresponse()
-                            self.send_response(resp.status)
-                            ctype = resp.getheader("Content-Type") or ("text/event-stream" if is_stream else "application/json")
-                            self.send_header("Content-Type", ctype)
-                            if is_stream:
-                                self.send_header("Cache-Control", "no-cache")
-                                self.end_headers()
-                                while True:
-                                    chunk = resp.read(4096)
-                                    if not chunk:
-                                        break
-                                    self.wfile.write(chunk)
-                                    self.wfile.flush()
-                            else:
-                                data = resp.read()
-                                self.send_header("Content-Length", str(len(data)))
-                                self.end_headers()
-                                self.wfile.write(data)
+                            try:
+                                ctype = resp.getheader("Content-Type") or ("text/event-stream" if is_stream else "application/json")
+                                if is_stream:
+                                    self.send_response(resp.status)
+                                    self.send_header("Content-Type", ctype)
+                                    self.send_header("Cache-Control", "no-cache")
+                                    self.end_headers()
+                                    headers_sent = True
+                                    while True:
+                                        chunk = resp.read(4096)
+                                        if not chunk:
+                                            break
+                                        self.wfile.write(chunk)
+                                        self.wfile.flush()
+                                else:
+                                    data = resp.read()
+                                    self.send_response(resp.status)
+                                    self.send_header("Content-Type", ctype)
+                                    self.send_header("Content-Length", str(len(data)))
+                                    self.end_headers()
+                                    headers_sent = True
+                                    self.wfile.write(data)
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                                return
                         finally:
                             conn.close()
                     finally:
@@ -379,12 +387,18 @@ def main() -> int:
                             sup.busy_requests = max(0, sup.busy_requests - 1)
                             sup.last_used = time.monotonic()
             except Exception as ex:
-                err_b = json.dumps({"ok": False, "error": str(ex)}).encode("utf-8")
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err_b)))
-                self.end_headers()
-                self.wfile.write(err_b)
+                if headers_sent:
+                    print(f"[GPU Worker] Client stream closed mid-response: {ex}", flush=True)
+                    return
+                try:
+                    err_b = json.dumps({"ok": False, "error": str(ex)}).encode("utf-8")
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_b)))
+                    self.end_headers()
+                    self.wfile.write(err_b)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
 
     srv = ThreadingHTTPServer((args.host, int(args.port)), Handler)
     print(f"[GPU Worker] Listening on http://{args.host}:{args.port} (single-GPU-slot mode, idle unload={args.idle_unload_sec}s)", flush=True)
