@@ -7,6 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Write-Host "=== InvoiceVision-Child Suraj GPU Worker Setup ===" -ForegroundColor Cyan
 
@@ -26,27 +27,58 @@ $LlamaBinDir = Join-Path $RuntimeRoot "llama_bin"
 $LlamaServer = Join-Path $LlamaBinDir "llama-server.exe"
 New-Item -ItemType Directory -Force -Path $LlamaBinDir | Out-Null
 
-$HasCuda = (Test-Path $LlamaServer) -and ((Get-ChildItem -Path $LlamaBinDir -Filter "*ggml-cuda*.dll" -ErrorAction SilentlyContinue).Count -gt 0)
+$HasCuda = (Test-Path $LlamaServer) -and ((Get-ChildItem -Path $LlamaBinDir -Filter "*ggml-cuda*.dll" -ErrorAction SilentlyContinue).Count -gt 0) -and ((Get-ChildItem -Path $LlamaBinDir -Filter "*cudart64*.dll" -ErrorAction SilentlyContinue).Count -gt 0)
 if (-not $HasCuda) {
-    Write-Host "CUDA llama-server.exe not detected in $LlamaBinDir. Fetching latest Windows CUDA release from ggml-org/llama.cpp..." -ForegroundColor Yellow
+    Write-Host "CUDA llama-server.exe not detected in $LlamaBinDir. Scanning recent ggml-org/llama.cpp releases for Windows x64 CUDA..." -ForegroundColor Yellow
     $Headers = @{ "User-Agent" = "InvoiceVisionChild-Setup" }
-    $Rel = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" -Headers $Headers
-    $CudaAsset = $Rel.assets | Where-Object { $_.name -match "bin-win-cuda.*-x64\.zip$" -and $_.name -notmatch "cudart" } | Select-Object -First 1
-    $CudartAsset = $Rel.assets | Where-Object { $_.name -match "cudart-llama-bin-win-cuda.*-x64\.zip$" } | Select-Object -First 1
-    if (-not $CudaAsset) {
-        throw "Could not locate Windows CUDA zip asset in latest llama.cpp release."
+    $Rels = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" -Headers $Headers
+    $Rel = $null
+    $CudaAsset = $null
+    $CudartAsset = $null
+    foreach ($r in $Rels) {
+        $cand = $r.assets | Where-Object { $_.name -match "bin-win-cuda-12\.4-x64\.zip$" -and $_.name -notmatch "cudart" } | Select-Object -First 1
+        if (-not $cand) {
+            $cand = $r.assets | Where-Object { $_.name -match "bin-win-cuda-12\.\d+-x64\.zip$" -and $_.name -notmatch "cudart" } | Select-Object -First 1
+        }
+        if (-not $cand) {
+            $cand = $r.assets | Where-Object { $_.name -match "bin-win-cuda-.*-x64\.zip$" -and $_.name -notmatch "cudart" } | Select-Object -First 1
+        }
+        if ($cand) {
+            $Rel = $r
+            $CudaAsset = $cand
+            if ($cand.name -match "win-cuda-([0-9]+\.[0-9]+)-x64\.zip$") {
+                $CudaVer = [regex]::Escape($Matches[1])
+                $CudartAsset = $r.assets | Where-Object { $_.name -match "cudart-llama-bin-win-cuda-$CudaVer-x64\.zip$" } | Select-Object -First 1
+            }
+            if (-not $CudartAsset) {
+                $CudartAsset = $r.assets | Where-Object { $_.name -match "cudart-llama-bin-win-cuda.*-x64\.zip$" } | Select-Object -First 1
+            }
+            break
+        }
     }
-    $TmpZip = Join-Path $env:TEMP $CudaAsset.name
-    Write-Host "Downloading $($CudaAsset.name)..."
-    Invoke-WebRequest -Uri $CudaAsset.browser_download_url -OutFile $TmpZip -UseBasicParsing
-    Expand-Archive -Path $TmpZip -DestinationPath $LlamaBinDir -Force
-    Remove-Item -Force $TmpZip -ErrorAction SilentlyContinue
-    if ($CudartAsset) {
-        $TmpCudart = Join-Path $env:TEMP $CudartAsset.name
-        Write-Host "Downloading $($CudartAsset.name)..."
-        Invoke-WebRequest -Uri $CudartAsset.browser_download_url -OutFile $TmpCudart -UseBasicParsing
-        Expand-Archive -Path $TmpCudart -DestinationPath $LlamaBinDir -Force
-        Remove-Item -Force $TmpCudart -ErrorAction SilentlyContinue
+    if (-not $CudaAsset) {
+        throw "Could not locate Windows x64 CUDA zip asset in recent llama.cpp releases."
+    }
+    Write-Host ("Selected llama.cpp release {0}: {1} + {2}" -f $Rel.tag_name, $CudaAsset.name, $(if ($CudartAsset) { $CudartAsset.name } else { "none" })) -ForegroundColor Green
+    $curlExe = Get-Command curl.exe -ErrorAction SilentlyContinue
+    foreach ($Asset in (@($CudaAsset, $CudartAsset) | Where-Object { $_ })) {
+        $TmpZip = Join-Path $env:TEMP $Asset.name
+        Write-Host "Downloading $($Asset.name)..."
+        Remove-Item -Force $TmpZip -ErrorAction SilentlyContinue
+        $dlOk = $false
+        if ($curlExe) {
+            & $curlExe.Source -L --fail --retry 3 -o "$TmpZip" "$($Asset.browser_download_url)"
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $TmpZip) -and ((Get-Item $TmpZip).Length -gt 1MB)) {
+                $dlOk = $true
+            } else {
+                Remove-Item -Force $TmpZip -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not $dlOk) {
+            Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $TmpZip -UseBasicParsing
+        }
+        Expand-Archive -Path $TmpZip -DestinationPath $LlamaBinDir -Force
+        Remove-Item -Force $TmpZip -ErrorAction SilentlyContinue
     }
     # Flatten nested bin folder if zip extracted a subfolder
     $NestedExe = Get-ChildItem -Path $LlamaBinDir -Recurse -Filter "llama-server.exe" | Select-Object -First 1
