@@ -288,6 +288,16 @@ def main() -> int:
     p.add_argument("--log-dir", default=str(d["log_dir"]))
     args = p.parse_args()
 
+    log_dir = Path(args.log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stdio_log_file = None
+    if sys.stdout is None or sys.stderr is None:
+        stdio_log_file = open(log_dir / "gpu_worker_server.log", "a", encoding="utf-8", errors="replace", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = stdio_log_file
+        if sys.stderr is None:
+            sys.stderr = stdio_log_file
+
     sup = SingleSlotGpuSupervisor(args)
     api_key = str(args.api_key or "").strip()
     stop_ev = threading.Event()
@@ -400,7 +410,23 @@ def main() -> int:
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
 
-    srv = ThreadingHTTPServer((args.host, int(args.port)), Handler)
+    try:
+        srv = ThreadingHTTPServer((args.host, int(args.port)), Handler)
+    except OSError:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{int(args.port)}/health", timeout=2) as resp:
+                if resp.status == 200:
+                    print(f"[GPU Worker] Already running on port {args.port}; exiting duplicate instance.", flush=True)
+                    stop_ev.set()
+                    if stdio_log_file is not None:
+                        try:
+                            stdio_log_file.close()
+                        except Exception:
+                            pass
+                    return 0
+        except Exception:
+            pass
+        raise
     print(f"[GPU Worker] Listening on http://{args.host}:{args.port} (single-GPU-slot mode, idle unload={args.idle_unload_sec}s)", flush=True)
     print(f"[GPU Worker] OCR model : {args.lighton_model}", flush=True)
     print(f"[GPU Worker] Qwen model: {args.qwen_model}", flush=True)
@@ -412,6 +438,11 @@ def main() -> int:
         stop_ev.set()
         srv.server_close()
         sup.shutdown()
+        if stdio_log_file is not None:
+            try:
+                stdio_log_file.close()
+            except Exception:
+                pass
     return 0
 
 
