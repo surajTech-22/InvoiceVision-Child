@@ -658,15 +658,18 @@ class ManagerAgent:
                     and pkt.get("p2_paths")
                     and not pkt.get("cache_hit")
                 ):
-                    footer_txt = self.repair_footer_strip(job.invoice_id, Path(pkt["p2_paths"][-1]), Path(job.work_dir))
+                    footer_txt = self.repair_footer_strip(job.invoice_id, Path(pkt["p2_paths"][-1]), Path(job.work_dir), max_tokens=1800)
                     if footer_txt.strip():
+                        clean_ft = re.sub(r"<(?:/?t[rdh]|/?tbody|/?thead|/?table)[^>]*$", "", footer_txt.strip(), flags=re.IGNORECASE).strip()
+                        if clean_ft.lower().count("<table") > clean_ft.lower().count("</table>"):
+                            clean_ft += "</table>"
                         # Close unclosed partial table if needed and append recovered footer block
                         base_txt = ctx.raw_ocr_text or ""
                         if base_txt.lower().count("<table") > base_txt.lower().count("</table>"):
                             base_txt += "</table>\n\n"
-                        ctx.raw_ocr_text = base_txt + "\n\n" + footer_txt.strip()
+                        ctx.raw_ocr_text = base_txt + "\n\n" + clean_ft
                         if ctx.page_texts:
-                            ctx.page_texts[-1] = (ctx.page_texts[-1] or "") + "\n\n" + footer_txt.strip()
+                            ctx.page_texts[-1] = (ctx.page_texts[-1] or "") + "\n\n" + clean_ft
                         pkt["ocr_truncated"] = False
                         is_trunc = False
                         initialize_base_parse(ctx)

@@ -770,6 +770,8 @@ def _parse_item_rows_from_matrix(
             col_map.setdefault("rate", []).append(c)
         elif ("price" in t or "pcsrate" in t or "pcs rate" in t or "brate" in t) and not any(k in t for k in ("mrp", "s price", "s.price", "sale price", "selling price", "gst", "net price")):
             col_map.setdefault("alt_price", []).append(c)
+        elif "net price" in t or "net rate" in t:
+            col_map.setdefault("net_price", []).append(c)
         elif ("cgst" in t or "sgst" in t or "utgst" in t or re.search(r"(?:c\s*/\s*i|s\s*/\s*ut)\s*gst", t)) and ("%" in t or "rate" in t) and "amt" not in t and "amount" not in t:
             col_map.setdefault("half_gstrate", []).append(c)
         elif ("cgst" in t or "igst/ cgst" in t or re.search(r"c\s*/\s*i\s*gst", t)) and "rate" not in t2 and "%" not in t:
@@ -791,6 +793,8 @@ def _parse_item_rows_from_matrix(
         col_map["rate"] = col_map["pref_rate"] + col_map.get("rate", [])
     if "rate" not in col_map and "alt_price" in col_map:
         col_map["rate"] = col_map["alt_price"]
+    if "net_price" in col_map:
+        col_map["rate"] = col_map.get("rate", []) + col_map["net_price"]
     if "rate" not in col_map and "incl_rate" in col_map:
         col_map["rate"] = col_map["incl_rate"]
 
@@ -1079,6 +1083,18 @@ def _parse_item_rows_from_matrix(
             sgst = half
             tax_from_combined = True
         line_total = pick_num("total")
+        # Recover total when "<int> case <suffix>" corrupts leading digits (e.g. "100 case 500.00" vs 150*50=7500.00, "02 case 42.24" vs 12*103.52=1242.24)
+        tot_cols_meta = [_row_idx(i) for i in col_map.get("total", [])]
+        raw_tot_cell = r[tot_cols_meta[0]] if (tot_cols_meta and tot_cols_meta[0] < len(r)) else ""
+        if qty > 0 and rate_price > 0 and line_total > 0:
+            qr_prod = round2(qty * rate_price)
+            lt_sfx = f"{line_total:.2f}"
+            qr_str = f"{qr_prod:.2f}"
+            if qr_prod > line_total + 1.0 and (
+                (bool(re.search(r"\b\d+\s*case\b", raw_tot_cell, re.IGNORECASE)) and qr_str.endswith(lt_sfx))
+                or (any(idx < len(hdr1_filled) and "incl" in hdr1_filled[idx] for idx in col_map.get("total", [])) and qr_str.endswith(lt_sfx) and len(lt_sfx) >= 5)
+            ):
+                line_total = qr_prod
         if disc == 0.0 and disc_pct_vals and qty > 0 and rate_price > 0:
             dpct = disc_pct_vals[0]
             if 0.0 < dpct < 100.0:
@@ -1132,6 +1148,8 @@ def _parse_item_rows_from_matrix(
                         break
 
         if taxable == 0.0 and line_total == 0.0 and (cgst + sgst + igst) == 0.0:
+            continue
+        if not desc.strip() and qty == 0.0 and rate_price == 0.0 and not hsn and re.search(r"\b(?:total|amount|rupees|words|payable)\b", low):
             continue
 
         raw_amt_only = 0.0
@@ -1676,9 +1694,13 @@ def parse_document_text_to_canonical(
                 ncols_cur = max((len(r) for r in mat), default=0)
                 ncols_prev = max((len(r) for r in last_item_hdr_rows), default=0)
                 joined_mat = " ".join(" ".join(r) for r in mat)
-                if ncols_prev > 0 and abs(ncols_cur - ncols_prev) <= 1 and (
-                    re.search(r"\b\d{4,8}\b", joined_mat) or re.search(r"\b\d+[.,]\d{2}\b", joined_mat)
-                ) and not re.search(r"\b(?:delivery note|dispatch doc|buyer.?s order|terms of delivery)\b", joined_mat, re.IGNORECASE):
+                if (
+                    ncols_prev > 0
+                    and abs(ncols_cur - ncols_prev) <= 1
+                    and (re.search(r"\b\d{4,8}\b", joined_mat) or re.search(r"\b\d+[.,]\d{2}\b", joined_mat))
+                    and not re.search(r"\b(?:delivery note|dispatch doc|buyer.?s order|terms of delivery|total\s*amount|grand\s*total|net\s*payable|amount\s*in\s*words)\b", joined_mat, re.IGNORECASE)
+                    and not (re.search(r"\brupees\b", joined_mat, re.IGNORECASE) and not re.search(r"\b\d{6,8}\b", joined_mat))
+                ):
                     effective_mat = last_item_hdr_rows + mat
                     item_start_indices = [0]
 
@@ -1979,6 +2001,8 @@ def parse_document_text_to_canonical(
                         taxable_col_idx = ci
                 for grp, r_ci in zip(ordered_tax_groups, h1_rate_cols):
                     a_ci = r_ci + 1 if (r_ci + 1 < ncols_ts and any(k in h1[r_ci + 1] for k in ("amt", "amount", "val"))) else -1
+                    if a_ci != -1 and a_ci < len(h0) and "total tax" in h0[a_ci]:
+                        a_ci = -1
                     if grp == "cgst":
                         cg_rate_idx, cg_amt_idx = r_ci, a_ci
                     elif grp == "sgst":
@@ -2124,7 +2148,15 @@ def parse_document_text_to_canonical(
                     if igr > 0:
                         slab_rate = round2(igr)
                     elif (cgr + sgr) > 0:
-                        slab_rate = round2(cgr + sgr)
+                        comb_cs = round2(cgr + sgr)
+                        if comb_cs in (0, 3, 5, 12, 18, 28) and (cgr == 0 or sgr == 0 or abs(cgr - sgr) <= 0.05):
+                            slab_rate = comb_cs
+                        elif cgr in (1.5, 2.5, 6, 9, 14) and round2(cgr * 2.0) in (3, 5, 12, 18, 28):
+                            slab_rate = round2(cgr * 2.0)
+                        elif sgr in (1.5, 2.5, 6, 9, 14) and round2(sgr * 2.0) in (3, 5, 12, 18, 28):
+                            slab_rate = round2(sgr * 2.0)
+                        else:
+                            slab_rate = comb_cs
                     else:
                         has_explicit_zero = True
                 if slab_rate == 0.0 and not has_explicit_zero:
@@ -2143,6 +2175,12 @@ def parse_document_text_to_canonical(
                 row_sg_val = clean_num(tr[sg_amt_idx]) if (0 <= sg_amt_idx < len(tr) and re.search(r"\d", tr[sg_amt_idx])) else 0.0
                 row_ig_val = clean_num(tr[ig_amt_idx]) if (0 <= ig_amt_idx < len(tr) and re.search(r"\d", tr[ig_amt_idx])) else 0.0
                 row_cs_val = clean_num(tr[cs_amt_idx]) if (0 <= cs_amt_idx < len(tr) and re.search(r"\d", tr[cs_amt_idx])) else 0.0
+                if row_tx_val > 0 and slab_rate > 0 and row_ig_val == 0.0:
+                    exp_half_tax = round2(row_tx_val * slab_rate / 200.0)
+                    if row_cg_val > 0 and row_sg_val == 0.0 and abs(row_cg_val - exp_half_tax) <= max(0.25, exp_half_tax * 0.02):
+                        row_sg_val = row_cg_val
+                    elif row_sg_val > 0 and row_cg_val == 0.0 and abs(row_sg_val - exp_half_tax) <= max(0.25, exp_half_tax * 0.02):
+                        row_cg_val = row_sg_val
                 if slab_rate == 0.0 and row_tx_val > 0 and (row_cg_val + row_sg_val + row_ig_val) > 0:
                     est = ((row_cg_val + row_sg_val + row_ig_val) / row_tx_val) * 100.0
                     for std in (3, 5, 12, 18, 28):

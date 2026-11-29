@@ -954,6 +954,43 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertAlmostEqual(canon["invoiceTotal"], 341.78, places=2)
         self.assertTrue(canon["_audit"]["fully_balanced"])
 
+    def test_metro_case_suffix_net_price_corrupted_sgst_and_footer_total_table(self) -> None:
+        raw_metro = f"""
+        METRO Cash and Carry India Limited GSTIN: 29AACCM4684P1ZN
+        Document Number: 29M3100003107252 Date: 23/10/2026
+        Billed To: BALAJI TRADING CO. Bill To GSTIN: {CLIENT_GSTIN}
+        <table>
+          <thead><tr><th>Sr.No.</th><th>HSN/SAC</th><th>Item Name</th><th>MRP (Rs)</th><th>Price (Rs)</th><th>Discount (Rs.)</th><th>Net Price (Rs)</th><th>Qty (PCS) / Weight (Kg)</th><th>Total Value(Incl.Of Tax)(Rs)</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>19053100</td><td>Britannia Cookies</td><td>60.00</td><td>-</td><td>10.00</td><td>50.00</td><td>150.00</td><td>100 case 500.00</td></tr>
+            <tr><td>2</td><td>19053100</td><td>Sunfeast Glucose</td><td>120.00</td><td>-</td><td>16.48</td><td>103.52</td><td>12.00</td><td>02 case 42.24</td></tr>
+            <tr><td>3</td><td>34025000</td><td>Rin Ala Whitener</td><td>170.00</td><td>-</td><td>55.05</td><td>114.95</td><td>12.00</td><td>01 case 1379.40</td></tr>
+          </tbody>
+        </table>
+        Total Amount: 10121.64
+        <table>
+          <thead>
+            <tr><th>HSN Code/SAC</th><th>Taxable Value</th><th colspan="2">CGST</th><th colspan="2">SGST /UTGST</th><th colspan="2">IGST</th><th colspan="2">Cess</th><th>Total Tax Value (Rs.)</th></tr>
+            <tr><th></th><th></th><th>Rate (%)</th><th>Amt (Rs.)</th><th>Rate (%)</th><th>Amt (Rs.)</th><th>Rate (%)</th><th>Amt (Rs.)</th><th>Rate (%)</th><th>Amt (Rs.)</th><th></th></tr>
+          </thead>
+          <tbody>
+            <tr><td>19053100</td><td>8325.94</td><td>2.50</td><td>208.15</td><td>2.50</td><td>208.15</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td><td>416.30</td></tr>
+            <tr><td>34025000</td><td>1168.98</td><td>9.00</td><td>105.21</td><td>PAS 1 AND</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td><td>210.42</td></tr>
+          </tbody>
+        </table>
+        <table>
+          <thead><tr><th></th><th></th><th></th><th></th><th></th><th></th><th></th><th></th><th>10121.64</th></tr></thead>
+          <tbody><tr><td></td><td></td><td></td><td></td><td></td><td></td><td>Total Amount :</td><td>10121.64</td><td></td></tr><tr><td>Rupees Ten Thousand One Hundred Twenty One and Sixty Four Paise</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr></tbody>
+        </table>
+        """
+        canon = gst_parser.parse_document_text_to_canonical(raw_metro, known_client_gstin=CLIENT_GSTIN)
+        self.assertEqual(len(canon["rows"]), 3)
+        self.assertAlmostEqual(canon["rows"][0]["lineTotal"], 7500.00, places=2)
+        self.assertAlmostEqual(canon["rows"][1]["lineTotal"], 1242.24, places=2)
+        self.assertEqual(canon["rows"][2]["gstRate"], 18.0)
+        self.assertAlmostEqual(canon["invoiceTotal"], 10121.64, places=2)
+        self.assertTrue(canon["_audit"]["fully_balanced"], canon["_audit"]["blocking_issues"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

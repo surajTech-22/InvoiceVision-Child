@@ -309,8 +309,15 @@ def _handle_tax_summary_slab(ctx: InvoiceWorkContext, bus: PeerBus, directive: O
     ig_tot = float(ctx.canonical.get("igstTotal") or 0.0)
 
     if directive:
+        inv_tot = float(ctx.canonical.get("invoiceTotal") or 0.0)
+        row_lt_tot = round2(sum(float(x.get("lineTotal") or 0.0) for x in rows))
+        is_incl_doc = (
+            "incl" in (ctx.raw_ocr_text or "").lower()
+            or (inv_tot > 0 and row_lt_tot > 0 and abs(row_lt_tot - inv_tot) <= max(5.0, inv_tot * 0.02) and (cg_tot + sg_tot + ig_tot) > 0)
+        )
         for r in rows:
             tx = float(r.get("taxable") or 0.0)
+            lt = float(r.get("lineTotal") or 0.0)
             rt = float(r.get("gstRate") or 0.0)
             rtax = round2(float(r.get("cgst") or 0.0) + float(r.get("sgst") or 0.0) + float(r.get("igst") or 0.0))
             if rt == 0.0 and tx > 0 and rtax > 0:
@@ -320,7 +327,17 @@ def _handle_tax_summary_slab(ctx: InvoiceWorkContext, bus: PeerBus, directive: O
                         r["gstRate"] = std
                         break
             elif rt > 0 and tx > 0 and rtax == 0.0:
-                if ig_tot > 0 and cg_tot == 0 and sg_tot == 0:
+                if is_incl_doc and lt > 0 and abs(tx - lt) <= 0.02:
+                    raw_tx = round2(lt / (1.0 + rt / 100.0))
+                    if ig_tot > 0 and cg_tot == 0 and sg_tot == 0:
+                        r["taxable"] = raw_tx
+                        r["igst"] = round2(lt - raw_tx)
+                    else:
+                        half = round2((lt - raw_tx) / 2.0)
+                        r["cgst"] = half
+                        r["sgst"] = half
+                        r["taxable"] = round2(lt - 2.0 * half)
+                elif ig_tot > 0 and cg_tot == 0 and sg_tot == 0:
                     r["igst"] = round2(tx * rt / 100.0)
                     r["lineTotal"] = round2(tx + r["igst"])
                 else:
@@ -328,6 +345,19 @@ def _handle_tax_summary_slab(ctx: InvoiceWorkContext, bus: PeerBus, directive: O
                     r["cgst"] = half
                     r["sgst"] = half
                     r["lineTotal"] = round2(tx + 2.0 * half)
+        if rows and inv_tot > 0:
+            row_tx_s = round2(sum(float(x.get("taxable") or 0.0) for x in rows))
+            row_cg_s = round2(sum(float(x.get("cgst") or 0.0) for x in rows))
+            row_sg_s = round2(sum(float(x.get("sgst") or 0.0) for x in rows))
+            row_ig_s = round2(sum(float(x.get("igst") or 0.0) for x in rows))
+            cur_sum = round2(float(ctx.canonical.get("taxableTotal") or 0.0) + cg_tot + sg_tot + ig_tot)
+            new_sum = round2(row_tx_s + row_cg_s + row_sg_s + row_ig_s)
+            if abs(new_sum - inv_tot) <= 1.5 and abs(new_sum - inv_tot) + 0.5 < abs(cur_sum - inv_tot):
+                ctx.canonical["taxableTotal"] = row_tx_s
+                ctx.canonical["cgstTotal"] = row_cg_s
+                ctx.canonical["sgstTotal"] = row_sg_s
+                ctx.canonical["igstTotal"] = row_ig_s
+                cg_tot, sg_tot, ig_tot = row_cg_s, row_sg_s, row_ig_s
 
     slabs = build_gst_slabs(rows)
     ctx.canonical["slabs"] = slabs
