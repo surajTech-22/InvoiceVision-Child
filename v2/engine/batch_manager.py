@@ -42,6 +42,7 @@ from hybrid_merger import (
     apply_two_stage_cross_verify_to_worker_payload,
     img_to_data_url,
     is_partial_continuation_payload,
+    should_attempt_stage25_text_ai,
 )
 from preprocess import configure_isolated_paddlex, crop_footer_strip, orient_image_upright, preprocess_pages_p2, render_input_to_images
 from qr_decode import decode_qr_from_image
@@ -915,7 +916,7 @@ class ManagerAgent:
                         or not cur_audit.get("seller_gstin_valid")
                         or not cur_audit.get("buyer_gstin_valid")
                     )
-                    if job.mode == "hybrid" and need_esc:
+                    if job.mode == "hybrid" and need_esc and should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical")):
                         with self.exclusive_qwen_gate():
                             srv_txt = self._ensure_text_session(eff_text_model, log_dir)
                             apply_text_ai_repair_to_worker_payload(

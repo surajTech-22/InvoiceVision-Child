@@ -795,8 +795,8 @@ def _parse_item_rows_from_matrix(
         col_map["rate"] = col_map["incl_rate"]
 
     if "qty" not in col_map:
-        pcs_cols = [c for c in range(ncols) if "pcs" in hdr1_filled[c] and "sch" not in hdr1_filled[c]]
-        box_cols = [c for c in range(ncols) if hdr1_filled[c].strip() in ("box", "boxes", "cs", "case", "cases")]
+        pcs_cols = [c for c in range(len(hdr1_filled)) if "pcs" in hdr1_filled[c] and "sch" not in hdr1_filled[c]]
+        box_cols = [c for c in range(len(hdr1_filled)) if hdr1_filled[c].strip() in ("box", "boxes", "cs", "case", "cases")]
         if pcs_cols or box_cols:
             col_map["qty"] = pcs_cols + box_cols
         elif "alt_qty" in col_map:

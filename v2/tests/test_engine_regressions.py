@@ -933,6 +933,27 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertTrue(wo["audit"]["two_stage_verification"]["stage2AiCrossChecked"])
         self.assertEqual(wo["audit"]["two_stage_verification"]["stage2Method"], "qwen3_vl_4b_vision_verified")
 
+    def test_wide_data_row_beyond_header_len_does_not_raise_index_error(self) -> None:
+        raw_amazon_like = f"""
+        GSTN: 29AAFCA9197E1Z9
+        REGISTERED NAME: AMAZON DISTRIBUTORS Pvt LTD.
+        Customer Name: Balaji Trading Co.
+        GSTN: {CLIENT_GSTIN}
+        INVOICE NO: ABTMK-26-I033369 Invoice Date: 23-Oct-2026
+        <table>
+          <thead><tr><th>Sl</th><th>Item Description</th><th>HSN</th><th>Cs Pcs</th><th>Rate</th><th>Taxable Amt</th><th>GST %</th><th>CGST Amt</th><th>SGST Amt</th><th>Net Amt</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>GUARD CREAM 125GM</td><td>33071010</td><td>62</td><td>5.25</td><td>325.50</td><td>5.0</td><td>8.14</td><td>8.14</td><td>341.78</td><td>extra_col_1</td><td>extra_col_2</td></tr>
+          </tbody>
+        </table>
+        Net Payable 341.78
+        """
+        canon = gst_parser.parse_document_text_to_canonical(raw_amazon_like, known_client_gstin=CLIENT_GSTIN)
+        self.assertEqual(canon["invoiceNumber"], "ABTMK-26-I033369")
+        self.assertEqual(len(canon["rows"]), 1)
+        self.assertAlmostEqual(canon["invoiceTotal"], 341.78, places=2)
+        self.assertTrue(canon["_audit"]["fully_balanced"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
