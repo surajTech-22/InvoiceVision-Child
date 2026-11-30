@@ -1465,7 +1465,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.9.7")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.9.8")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -1738,6 +1738,48 @@ class EngineRegressionTests(unittest.TestCase):
         snap2 = tracker.snapshot("INV-1")
         self.assertEqual(snap2["stage"], "VISUAL_OCR")
         self.assertLess(snap2["stageElapsedSec"], snap1["stageElapsedSec"])
+
+    def test_v298_e68141_cgt_amt_and_truncated_tax_amt_combo_header(self) -> None:
+        raw_e68141 = f"""
+        <p>Page 1 of 2</p>
+        <p>NANDI MARKETING GSTN NO : 29AAQFM2308H1Z3</p>
+        <p>BALAJI TRADING CO. GSTN NO : {CLIENT_GSTIN}</p>
+        <p>Bill NO : E68141 Bill Date : 09/10/2026 14:55:25</p>
+        <table>
+          <thead>
+            <tr>
+              <th>SL</th><th>HSN No</th><th>Product Name</th><th>UPC</th><th>MRP</th>
+              <th>CS</th><th>Pcs</th><th>Total Units</th><th>PKM</th><th>Base Rate</th>
+              <th>Sch Disc</th><th>RS Disc</th><th>Tax Amt</th><th>GST %</th>
+              <th>CGT Amt</th><th>S/UTGST Amt</th><th>Sch/Pcs</th><th>Net Amt</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>1</td><td>09023020</td><td>3 ROSES DUST [C] 100G (With Free Product)</td><td></td><td></td><td>0+0</td><td>20+20</td><td>40</td><td></td><td></td><td></td><td></td><td>1640.74</td><td></td><td></td><td></td><td>0</td><td></td></tr>
+            <tr><td></td><td>09023020</td><td>3 ROSES DUST [C] 100G CP</td><td>120</td><td>95.00</td><td>0</td><td>20</td><td>20</td><td>0826</td><td>84.56</td><td>33.82</td><td>16.57</td><td>1640.74</td><td>5</td><td>41.02</td><td>41.02</td><td>1.78</td><td>1722.78</td></tr>
+            <tr><td></td><td>19053100</td><td>HLX PLAIN BISCT 35G*120</td><td>120</td><td>5.00</td><td>0</td><td>20</td><td>20</td><td>0926</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td></tr>
+            <tr><td>2</td><td>19019090</td><td>BOOST SE 200G ICON JAF</td><td>48</td><td>110.00</td><td>0</td><td>3</td><td>3</td><td>0926</td><td>97.00</td><td>0.00</td><td>2.91</td><td>288.10</td><td>5</td><td>7.20</td><td>7.20</td><td>0.00</td><td>302.50</td></tr>
+          </tbody>
+        </table>
+        <!-- PAGE BREAK -->
+        <p>Page 2 of 2</p>
+        <p>Invoice NO: E68141</p>
+        <table>
+          <thead><tr><th>Particulars</th><th>Pcs</th><th>Gross Amt</th><th>Sch Amt</th><th>RS Disc Amt</th><th>Taxable Amt</th><th>Tax Amt</th><th>Debit Adj Amt</th><th>Credit Adj/Payout Amt</th><th>TCS</th><th>Net Payable Amt</th></tr></thead>
+          <tbody>
+            <tr><td>CGST 2.5 + SGST 2.5</td><td>43</td><td>1985.38</td><td>33.82</td><td>19.48</td><td>1928.84</td><td>96.44</td><td></td><td></td><td></td><td></td></tr>
+            <tr><td>Total</td><td>43</td><td>1985.38</td><td>33.82</td><td>19.48</td><td>1928.84</td><td>96.44</td><td>0.00</td><td>0.00</td><td>0.00</td><td>2025.00</td></tr>
+          </tbody>
+        </table>
+        """
+        canon = gst_parser.parse_document_text_to_canonical(raw_e68141, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertTrue(all("(with free" not in str(r.get("description") or "").lower() for r in canon["rows"]))
+        self.assertAlmostEqual(canon["taxableTotal"], 1928.84, places=2)
+        self.assertAlmostEqual(canon["cgstTotal"], 48.22, places=2)
+        self.assertAlmostEqual(canon["sgstTotal"], 48.22, places=2)
+        self.assertAlmostEqual(canon["cgstTotal"], canon["sgstTotal"], places=2)
+        self.assertAlmostEqual(canon["invoiceTotal"], 2025.00, places=2)
+        self.assertTrue(canon["_audit"]["fully_balanced"], canon["_audit"]["blocking_issues"])
 
 
 if __name__ == "__main__":

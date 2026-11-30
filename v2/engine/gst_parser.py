@@ -997,9 +997,9 @@ def _parse_item_rows_from_matrix(
             col_map.setdefault("gstrate", []).append(c)
         elif ("cgst" in t or "sgst" in t or "utgst" in t or re.search(r"(?:c\s*/\s*i|s\s*/\s*ut)\s*gst", t)) and ("%" in t or "rate" in t) and "amt" not in t and "amount" not in t:
             col_map.setdefault("half_gstrate", []).append(c)
-        elif ("cgst" in t or "igst/ cgst" in t or re.search(r"c\s*/\s*i\s*gst", t)) and "rate" not in t2 and "%" not in t:
+        elif ("cgst" in t or "igst/ cgst" in t or re.search(r"c\s*/\s*i\s*gst|\bcgt\b", t)) and "rate" not in t2 and "%" not in t:
             col_map.setdefault("cgst", []).append(c)
-        elif ("sgst" in t or "utgst" in t or re.search(r"s\s*/\s*ut\s*gst", t)) and "rate" not in t2 and "%" not in t:
+        elif ("sgst" in t or "utgst" in t or re.search(r"s\s*/\s*ut\s*gst|\bsgt\b", t)) and "rate" not in t2 and "%" not in t:
             col_map.setdefault("sgst", []).append(c)
         elif "igst" in t and "rate" not in t2 and "%" not in t:
             col_map.setdefault("igst", []).append(c)
@@ -1028,6 +1028,13 @@ def _parse_item_rows_from_matrix(
             col_map["qty"] = pcs_cols + box_cols
         elif "alt_qty" in col_map:
             col_map["qty"] = col_map["alt_qty"]
+
+    # OCR sometimes truncates "Taxable Amt" -> "Tax Amt" right before GST%/CGST/SGST columns
+    if "taxable" not in col_map and "tax_amt" in col_map and (col_map.get("cgst") or col_map.get("sgst") or col_map.get("igst")):
+        tax_amt_c = col_map["tax_amt"][0]
+        tax_component_cols = col_map.get("gstrate", []) + col_map.get("cgst", []) + col_map.get("sgst", []) + col_map.get("igst", [])
+        if tax_component_cols and tax_amt_c < min(tax_component_cols):
+            col_map["taxable"] = col_map.pop("tax_amt")
 
     rows: List[Dict[str, Any]] = []
     footer_hints: Dict[str, Any] = {}
