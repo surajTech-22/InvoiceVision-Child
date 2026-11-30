@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 import platform
+import shutil
 import socket
 import subprocess
 import sys
@@ -28,7 +29,9 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-WORKER_VERSION = "2.9.9"
+WORKER_VERSION = "2.10.0"
+GLM_OCR_MODEL_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf"
+GLM_OCR_MMPROJ_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf"
 
 
 def _probe_machine_specs() -> Dict[str, Any]:
@@ -163,6 +166,91 @@ class SingleSlotGpuSupervisor:
         self.log_dir = Path(args.log_dir).resolve()
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.machine_specs: Dict[str, Any] = _probe_machine_specs()
+        self.table_helper_downloading: bool = False
+        self.table_helper_download_error: str = ""
+
+    def table_helper_ready(self) -> bool:
+        try:
+            m = Path(self.args.table_helper_model)
+            mm = Path(self.args.table_helper_mmproj)
+            return m.is_file() and m.stat().st_size >= 10_000_000 and mm.is_file() and mm.stat().st_size >= 10_000_000
+        except Exception:
+            return False
+
+    @staticmethod
+    def _download_file_atomic(url: str, target: Path, stop_ev: threading.Event) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part = target.with_name(target.name + ".part")
+        curl = shutil.which("curl.exe") or shutil.which("curl")
+        curl_ok = False
+        if curl:
+            try:
+                cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.Popen(
+                    [curl, "-L", "--fail", "--retry", "3", "-C", "-", "-sS", "-o", str(part), url],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    creationflags=cflags,
+                )
+                while proc.poll() is None:
+                    if stop_ev.is_set():
+                        proc.terminate()
+                        raise InterruptedError("Worker stopping")
+                    time.sleep(0.5)
+                if proc.returncode == 0 and part.is_file() and part.stat().st_size >= 10_000_000:
+                    curl_ok = True
+                else:
+                    try:
+                        part.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            except Exception:
+                try:
+                    part.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        if not curl_ok:
+            req = urllib.request.Request(url, headers={"User-Agent": f"InvoiceVision-GPUWorker/{WORKER_VERSION}"})
+            with urllib.request.urlopen(req, timeout=120) as resp, part.open("wb") as fp:
+                while True:
+                    if stop_ev.is_set():
+                        raise InterruptedError("Worker stopping")
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    fp.write(chunk)
+        if not part.is_file() or part.stat().st_size < 10_000_000:
+            raise RuntimeError(f"Downloaded file too small: {part}")
+        os.replace(part, target)
+
+    def start_table_helper_download_bg(self, stop_ev: threading.Event) -> None:
+        if not getattr(self.args, "auto_download_table_helper", True) or self.table_helper_ready():
+            return
+
+        def _bg() -> None:
+            self.table_helper_downloading = True
+            self.table_helper_download_error = ""
+            try:
+                for target_str, url in (
+                    (self.args.table_helper_model, GLM_OCR_MODEL_URL),
+                    (self.args.table_helper_mmproj, GLM_OCR_MMPROJ_URL),
+                ):
+                    if stop_ev.is_set():
+                        return
+                    target = Path(target_str)
+                    if target.is_file() and target.stat().st_size >= 10_000_000:
+                        continue
+                    print(f"[GPU Worker] Downloading Table Helper asset {target.name}...", flush=True)
+                    self._download_file_atomic(url, target, stop_ev)
+                    print(f"[GPU Worker] Table Helper asset ready: {target.name}", flush=True)
+            except Exception as ex:
+                self.table_helper_download_error = str(ex)
+                print(f"[GPU Worker] Table Helper background download deferred/failed: {ex}", flush=True)
+            finally:
+                self.table_helper_downloading = False
+
+        threading.Thread(target=_bg, daemon=True, name="table-helper-dl").start()
 
     def _stop_current_locked(self) -> None:
         proc = self.active_proc
@@ -202,6 +290,12 @@ class SingleSlotGpuSupervisor:
             ctx = str(self.args.qwen_ctx)
             rp = "1.05"
             ngl = str(self.args.qwen_ngl)
+        elif role == "table_helper":
+            model = Path(self.args.table_helper_model)
+            mmproj = Path(self.args.table_helper_mmproj)
+            ctx = str(self.args.table_helper_ctx)
+            rp = "1.05"
+            ngl = str(self.args.table_helper_ngl)
         else:
             model = Path(self.args.lighton_model)
             mmproj = Path(self.args.lighton_mmproj)
@@ -226,14 +320,20 @@ class SingleSlotGpuSupervisor:
             "-ctv", "q8_0",
             "--no-warmup",
         ]
-        if role == "qwen":
+        if role in ("qwen", "table_helper"):
             cmd.extend(["--cache-reuse", "256"])
         if mmproj.is_file():
             cmd.extend(["--mmproj", str(mmproj)])
         return cmd, model
 
     def ensure_role(self, role: str) -> int:
-        norm_role = "qwen" if str(role or "").strip().lower() in ("qwen", "vision", "text") else "ocr"
+        r_low = str(role or "").strip().lower()
+        if r_low in ("qwen", "vision", "text"):
+            norm_role = "qwen"
+        elif r_low in ("table_helper", "table-helper", "table", "glm_ocr", "glm-ocr"):
+            norm_role = "table_helper"
+        else:
+            norm_role = "ocr"
         with self.lock:
             with self.state_lock:
                 self.last_used = time.monotonic()
@@ -318,6 +418,10 @@ class SingleSlotGpuSupervisor:
                 "targetRole": self.target_role if self.swapping else "",
                 "ocrModelReady": Path(self.args.lighton_model).is_file(),
                 "qwenModelReady": Path(self.args.qwen_model).is_file() and Path(self.args.qwen_mmproj).is_file(),
+                "tableHelperReady": self.table_helper_ready(),
+                "tableHelperDownloading": bool(self.table_helper_downloading),
+                "tableHelperModel": Path(self.args.table_helper_model).name,
+                "tableHelperDownloadError": str(self.table_helper_download_error or ""),
                 "llamaServerFound": Path(self.args.llama_server).is_file(),
             }
             snap.update(self.machine_specs)
@@ -354,6 +458,8 @@ def resolve_defaults() -> Dict[str, Path]:
         "lighton_mmproj": md_eff / "lightonocr-2-1b" / "mmproj-LightOnOCR-2-1B-f16.gguf",
         "qwen_model": md_eff / "qwen3-vl-4b" / "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
         "qwen_mmproj": md_eff / "qwen3-vl-4b" / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+        "table_helper_model": md_eff / "glm-ocr" / "GLM-OCR-Q8_0.gguf",
+        "table_helper_mmproj": md_eff / "glm-ocr" / "mmproj-GLM-OCR-Q8_0.gguf",
         "log_dir": Path(os.environ.get("LOCALAPPDATA") or script_dir) / "InvoiceVisionChild" / "GpuWorkerLogs",
     }
 
@@ -369,10 +475,16 @@ def main() -> int:
     p.add_argument("--lighton-mmproj", default=str(d["lighton_mmproj"]))
     p.add_argument("--qwen-model", default=str(d["qwen_model"]))
     p.add_argument("--qwen-mmproj", default=str(d["qwen_mmproj"]))
+    p.add_argument("--table-helper-model", default=str(d["table_helper_model"]))
+    p.add_argument("--table-helper-mmproj", default=str(d["table_helper_mmproj"]))
     p.add_argument("--ocr-ctx", type=int, default=12288)
     p.add_argument("--qwen-ctx", type=int, default=8192)
+    p.add_argument("--table-helper-ctx", type=int, default=12288)
     p.add_argument("--ocr-ngl", type=int, default=99)
     p.add_argument("--qwen-ngl", type=int, default=99)
+    p.add_argument("--table-helper-ngl", type=int, default=99)
+    p.add_argument("--auto-download-table-helper", dest="auto_download_table_helper", action="store_true", default=True)
+    p.add_argument("--no-auto-download-table-helper", dest="auto_download_table_helper", action="store_false")
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--idle-unload-sec", type=float, default=180.0)
     p.add_argument("--log-dir", default=str(d["log_dir"]))
@@ -518,8 +630,10 @@ def main() -> int:
             pass
         raise
     print(f"[GPU Worker] Listening on http://{args.host}:{args.port} (single-GPU-slot mode, idle unload={args.idle_unload_sec}s)", flush=True)
-    print(f"[GPU Worker] OCR model : {args.lighton_model}", flush=True)
-    print(f"[GPU Worker] Qwen model: {args.qwen_model}", flush=True)
+    print(f"[GPU Worker] OCR model  : {args.lighton_model}", flush=True)
+    print(f"[GPU Worker] Qwen model : {args.qwen_model}", flush=True)
+    print(f"[GPU Worker] TableHelper: {args.table_helper_model}", flush=True)
+    sup.start_table_helper_download_bg(stop_ev)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

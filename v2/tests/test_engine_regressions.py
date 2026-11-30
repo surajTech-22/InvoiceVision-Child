@@ -13,6 +13,7 @@ sys.path.insert(0, str(ENGINE_DIR))
 import batch_manager  # noqa: E402
 import gst_math  # noqa: E402
 import gst_parser  # noqa: E402
+import hybrid_merger  # noqa: E402
 import supplier_memory  # noqa: E402
 
 
@@ -1465,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.9.9")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.0")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -1474,10 +1475,15 @@ class EngineRegressionTests(unittest.TestCase):
             lighton_mmproj="ocr_mm.gguf",
             qwen_model="qwen.gguf",
             qwen_mmproj="qwen_mm.gguf",
+            table_helper_model="th.gguf",
+            table_helper_mmproj="th_mm.gguf",
             ocr_ctx=12288,
             qwen_ctx=8192,
+            table_helper_ctx=12288,
             ocr_ngl=99,
             qwen_ngl=99,
+            table_helper_ngl=99,
+            auto_download_table_helper=False,
             threads=8,
             idle_unload_sec=180.0,
             log_dir=str(Path(__file__).resolve().parent),
@@ -1492,6 +1498,8 @@ class EngineRegressionTests(unittest.TestCase):
             snap = sup.status_snapshot()
             elapsed = time.perf_counter() - t0
             self.assertLess(elapsed, 0.2)
+            self.assertIn("tableHelperReady", snap)
+            self.assertIn("tableHelperDownloading", snap)
             self.assertTrue(snap["swapping"])
             self.assertEqual(snap["targetRole"], "qwen")
         finally:
@@ -1869,6 +1877,181 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertTrue(canon["_audit"]["fully_balanced"], canon["_audit"]["blocking_issues"])
         self.assertEqual(canon["_audit"]["blocking_issues"], [])
         self.assertTrue(canon["_audit"]["cross_verification"]["stage1Passed"])
+
+    def test_e68141_underwide_17col_rows_recovery(self) -> None:
+        raw = f"""
+        HINDUSTAN UNILEVER LIMITED
+        GSTIN : 29AAACH1004N1ZT
+        Invoice No. : E68141
+        Invoice Date : 16-Nov-26
+        Name: BALAJI TRADING CO.
+        GSTIN : {CLIENT_GSTIN}
+        <table>
+          <tr>
+            <th>Sr</th><th>HSN</th><th>Item Description</th><th>MRP</th><th>Case</th><th>Pcs</th>
+            <th>Qty</th><th>Unit</th><th>Batch</th><th>Rate</th><th>Basic</th>
+            <th>Sch</th><th>Disc</th><th>Taxable</th><th>GST %</th><th>CGST</th><th>SGST</th><th>Cess</th><th>Total</th>
+          </tr>
+          <tr>
+            <td>20</td><td>27121090</td><td>VPJ 40G</td><td>120</td><td>104.00</td><td>0</td>
+            <td>6</td><td>6</td><td>0526</td><td>80.12</td><td>38.46</td>
+            <td>4.42</td><td>437.86</td><td>18</td><td>39.41</td><td>39.41</td><td>516.67</td>
+          </tr>
+          <tr>
+            <td>21</td><td>27121090</td><td>VPJ 5.5G</td><td>768</td><td>5.00</td><td>0</td>
+            <td>96</td><td>96</td><td>0626</td><td>3.85</td><td>18.49</td>
+            <td>3.51</td><td>347.79</td><td>18</td><td>31.30</td><td>31.30</td><td>410.39</td>
+          </tr>
+        </table>
+        Total Taxable Value 785.65
+        Total Tax Value 141.42
+        Net Invoice Value 927.06
+        """
+        canon = gst_parser.parse_document_text_to_canonical(raw, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        rows = canon.get("rows") or []
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["description"], "VPJ 40G")
+        self.assertAlmostEqual(rows[0]["taxable"], 437.86, places=2)
+        self.assertAlmostEqual(rows[0]["gstRate"], 18.0, places=2)
+        self.assertAlmostEqual(rows[0]["cgst"], 39.41, places=2)
+        self.assertAlmostEqual(rows[0]["sgst"], 39.41, places=2)
+        self.assertAlmostEqual(rows[0]["lineTotal"], 516.67, places=2)
+        self.assertEqual(rows[1]["description"], "VPJ 5.5G")
+        self.assertAlmostEqual(rows[1]["taxable"], 347.79, places=2)
+        self.assertAlmostEqual(rows[1]["lineTotal"], 410.39, places=2)
+        self.assertEqual(canon["_audit"]["bad_rows"], [])
+
+    def test_e68141_page2_combined_cs_summary_legal_date_and_buyer_name_guard(self) -> None:
+        raw = f"""
+        Name: BALAJI TRADING CO.
+        GSTIN : {CLIENT_GSTIN}
+        Supplier GSTIN : 29AAACH1004N1ZT
+        Invoice No. : E68141
+        <table>
+          <tr><th>GST Slab</th><th>Taxable Amt</th><th>Tax Amt</th><th>Total Amt</th></tr>
+          <tr><td>CGST 2.5 + SGST 2.5</td><td>14266.04</td><td>713.30</td><td>14979.34</td></tr>
+          <tr><td>CGST 9 + SGST 9</td><td>3426.39</td><td>616.76</td><td>4043.15</td></tr>
+        </table>
+        Round Off (-)0.49
+        Net Payable 19,022.00
+        Note: In accordance with Notification No. 01/2018-Central Tax dated 31-Dec-2018 issued under Food Safety and Standards Act.
+        """
+        canon = gst_parser.parse_document_text_to_canonical(raw, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(canon.get("invoiceDate"), "", "Legal footer date 31-Dec-2018 must never become invoiceDate")
+        self.assertNotIn("BALAJI", (canon.get("seller") or {}).get("name", "").upper())
+        self.assertAlmostEqual(canon.get("taxableTotal", 0.0), 17692.43, places=2)
+        self.assertAlmostEqual(canon.get("cgstTotal", 0.0), 665.03, places=2)
+        self.assertAlmostEqual(canon.get("sgstTotal", 0.0), 665.03, places=2)
+        slabs = canon.get("gstSlabs") or []
+        self.assertEqual(len(slabs), 2)
+        self.assertEqual(sorted(int(round(s["gstRate"])) for s in slabs), [5, 18])
+
+    def test_page1_of_2_with_bad_rows_or_invoice_total_not_skipped_as_partial(self) -> None:
+        raw_p1 = "Tax Invoice\nPage 1 of 2\nSeller GSTIN: 29AAACH1004N1ZT\nInvoice No: E68141\n"
+        wo_bad = {
+            "preprocessedImages": ["p1.png"],
+            "rawOcrText": raw_p1,
+            "canonical": {"invoiceNumber": "E68141", "invoiceTotal": 0.0, "seller": {"gstin": "29AAACH1004N1ZT"}},
+            "audit": {"seller_gstin_valid": True, "row_count": 21, "bad_rows": [{"row": 20}], "fully_balanced": False},
+        }
+        self.assertFalse(hybrid_merger.is_partial_continuation_payload(wo_bad))
+
+        wo_tot = {
+            "preprocessedImages": ["p1.png"],
+            "rawOcrText": raw_p1,
+            "canonical": {"invoiceNumber": "E68141", "invoiceTotal": 19066.00, "seller": {"gstin": "29AAACH1004N1ZT"}},
+            "audit": {"seller_gstin_valid": True, "row_count": 0, "bad_rows": [], "fully_balanced": False},
+        }
+        self.assertFalse(hybrid_merger.is_partial_continuation_payload(wo_tot))
+
+    def test_table_helper_splice_and_strict_math_fitness_gating(self) -> None:
+        base_page = f"""
+        Supplier: ABC DISTRIBUTORS
+        GSTIN: 29AABCA1234D1Z5
+        Invoice No: INV-778
+        Invoice Date: 15-Nov-26
+        Buyer: BALAJI TRADING CO.
+        GSTIN: {CLIENT_GSTIN}
+        <table>
+          <tr><th>Description</th><th>HSN</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST %</th><th>CGST</th><th>SGST</th><th>Total</th></tr>
+          <tr><td>Item One</td><td>1001</td><td>10</td><td>100</td><td>950.00</td><td>5</td><td>25.00</td><td>25.00</td><td>1050.00</td></tr>
+        </table>
+        Net Payable: 1050.00
+        """
+        helper_good_clip = """
+        <table>
+          <tr><th>Description</th><th>HSN</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST %</th><th>CGST</th><th>SGST</th><th>Total</th></tr>
+          <tr><td>Item One</td><td>1001</td><td>10</td><td>100</td><td>1000.00</td><td>5</td><td>25.00</td><td>25.00</td><td>1050.00</
+        """
+        spliced = hybrid_merger.splice_table_helper_html(base_page, helper_good_clip)
+        self.assertIn("29AABCA1234D1Z5", spliced)
+        self.assertIn("INV-778", spliced)
+        self.assertIn("Net Payable: 1050.00", spliced)
+        self.assertIn("1000.00", spliced)
+        self.assertNotIn("950.00", spliced)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            dummy_img = td_path / "p1.png"
+            dummy_img.write_bytes(b"PNG")
+            base_canon = gst_parser.parse_document_text_to_canonical(base_page, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+            base_audit = base_canon.pop("_audit")
+            self.assertFalse(base_audit["fully_balanced"])
+
+            class _FakeSession:
+                def __init__(self, reply_text: str) -> None:
+                    self.reply_text = reply_text
+
+                def chat_image_stream(self, data_url: str, prompt: str, timeout_s: int = 420, max_tokens: int | None = None):
+                    return {"text": self.reply_text, "finish_reason": "stop"}
+
+            wo_good = {
+                "engineUsed": "LightOnOCR-2-1B-P2",
+                "preprocessedImages": [str(dummy_img)],
+                "qrInfo": {},
+                "canonical": base_canon,
+                "audit": base_audit,
+                "rawOcrText": base_page,
+                "agentPipelineTrace": {},
+            }
+            res_ok = hybrid_merger.apply_table_helper_to_worker_payload(
+                wo_good,
+                llama_server=td_path / "llama-server.exe",
+                work_dir=td_path,
+                client_gstin=CLIENT_GSTIN,
+                direction="Purchase",
+                server_session=_FakeSession(helper_good_clip),
+            )
+            self.assertTrue(res_ok["improved"])
+            self.assertTrue(res_ok["fullyBalanced"])
+            self.assertIn("+GLM-TableHelper", wo_good["engineUsed"])
+            self.assertTrue(wo_good["agentPipelineTrace"]["tableHelperAssisted"])
+
+            helper_bad = """
+            <table>
+              <tr><th>Description</th><th>Taxable</th></tr>
+              <tr><td>Broken</td><td>10.00</td></tr>
+            </table>
+            """
+            wo_reject = {
+                "engineUsed": "LightOnOCR-2-1B-P2",
+                "preprocessedImages": [str(dummy_img)],
+                "qrInfo": {},
+                "canonical": base_canon,
+                "audit": base_audit,
+                "rawOcrText": base_page,
+                "agentPipelineTrace": {},
+            }
+            res_rej = hybrid_merger.apply_table_helper_to_worker_payload(
+                wo_reject,
+                llama_server=td_path / "llama-server.exe",
+                work_dir=td_path,
+                client_gstin=CLIENT_GSTIN,
+                direction="Purchase",
+                server_session=_FakeSession(helper_bad),
+            )
+            self.assertFalse(res_rej["improved"])
+            self.assertEqual(wo_reject["engineUsed"], "LightOnOCR-2-1B-P2")
 
 
 if __name__ == "__main__":

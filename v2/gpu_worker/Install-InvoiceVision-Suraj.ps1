@@ -107,7 +107,9 @@ foreach ($rel in @(
     "lightonocr-2-1b\LightOnOCR-2-1B-Q8_0.gguf",
     "lightonocr-2-1b\mmproj-LightOnOCR-2-1B-f16.gguf",
     "qwen3-vl-4b\Qwen3VL-4B-Instruct-Q4_K_M.gguf",
-    "qwen3-vl-4b\mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"
+    "qwen3-vl-4b\mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+    "glm-ocr\GLM-OCR-Q8_0.gguf",
+    "glm-ocr\mmproj-GLM-OCR-Q8_0.gguf"
 )) {
     $mp = Join-Path $ModelsRoot $rel
     if (Test-Path $mp) {

@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Serialization;
 
 namespace InvoiceVisionChild.Contracts;
@@ -177,59 +179,86 @@ public sealed class InvoicePartyInfo
     public string StateName { get; set; } = string.Empty;
 }
 
-public sealed class InvoiceLineItem
+public sealed class InvoiceLineItem : INotifyPropertyChanged
 {
+    private int _lineNumber;
+    private string _description = string.Empty;
+    private string _hsnSac = string.Empty;
+    private decimal _quantity;
+    private string _unit = string.Empty;
+    private decimal _rate;
+    private decimal _discount;
+    private decimal _taxable;
+    private decimal _gstRate;
+    private decimal _cgst;
+    private decimal _sgst;
+    private decimal _igst;
+    private decimal _cess;
+    private decimal _lineTotal;
+    private string _mathStatus = "Incomplete";
+    private string _mathNote = string.Empty;
+    private string _sourceText = string.Empty;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void SetField<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value)) return;
+        field = value;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+    }
+
     [JsonPropertyName("lineNumber")]
-    public int LineNumber { get; set; }
+    public int LineNumber { get => _lineNumber; set => SetField(ref _lineNumber, value); }
 
     [JsonPropertyName("description")]
-    public string Description { get; set; } = string.Empty;
+    public string Description { get => _description; set => SetField(ref _description, value ?? string.Empty); }
 
     [JsonPropertyName("hsnSac")]
-    public string HsnSac { get; set; } = string.Empty;
+    public string HsnSac { get => _hsnSac; set => SetField(ref _hsnSac, value ?? string.Empty); }
 
     [JsonPropertyName("quantity")]
-    public decimal Quantity { get; set; }
+    public decimal Quantity { get => _quantity; set => SetField(ref _quantity, value); }
 
     [JsonPropertyName("unit")]
-    public string Unit { get; set; } = string.Empty;
+    public string Unit { get => _unit; set => SetField(ref _unit, value ?? string.Empty); }
 
     [JsonPropertyName("rate")]
-    public decimal Rate { get; set; }
+    public decimal Rate { get => _rate; set => SetField(ref _rate, value); }
 
     [JsonPropertyName("discount")]
-    public decimal Discount { get; set; }
+    public decimal Discount { get => _discount; set => SetField(ref _discount, value); }
 
     [JsonPropertyName("taxable")]
-    public decimal Taxable { get; set; }
+    public decimal Taxable { get => _taxable; set => SetField(ref _taxable, value); }
 
     [JsonPropertyName("gstRate")]
-    public decimal GstRate { get; set; }
+    public decimal GstRate { get => _gstRate; set => SetField(ref _gstRate, value); }
 
     [JsonPropertyName("cgst")]
-    public decimal Cgst { get; set; }
+    public decimal Cgst { get => _cgst; set => SetField(ref _cgst, value); }
 
     [JsonPropertyName("sgst")]
-    public decimal Sgst { get; set; }
+    public decimal Sgst { get => _sgst; set => SetField(ref _sgst, value); }
 
     [JsonPropertyName("igst")]
-    public decimal Igst { get; set; }
+    public decimal Igst { get => _igst; set => SetField(ref _igst, value); }
 
     [JsonPropertyName("cess")]
-    public decimal Cess { get; set; }
+    public decimal Cess { get => _cess; set => SetField(ref _cess, value); }
 
     [JsonPropertyName("lineTotal")]
-    public decimal LineTotal { get; set; }
+    public decimal LineTotal { get => _lineTotal; set => SetField(ref _lineTotal, value); }
 
     /// <summary>OK | Mismatch | Incomplete</summary>
     [JsonPropertyName("mathStatus")]
-    public string MathStatus { get; set; } = "Incomplete";
+    public string MathStatus { get => _mathStatus; set => SetField(ref _mathStatus, value ?? string.Empty); }
 
     [JsonPropertyName("mathNote")]
-    public string MathNote { get; set; } = string.Empty;
+    public string MathNote { get => _mathNote; set => SetField(ref _mathNote, value ?? string.Empty); }
 
     [JsonPropertyName("sourceText")]
-    public string SourceText { get; set; } = string.Empty;
+    public string SourceText { get => _sourceText; set => SetField(ref _sourceText, value ?? string.Empty); }
 }
 
 public sealed class InvoiceGstSlab

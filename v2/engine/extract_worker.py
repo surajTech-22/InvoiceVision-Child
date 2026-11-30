@@ -246,12 +246,17 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
     def _is_partial_continuation_scan(raw_txt: str, canon_obj: Optional[Dict[str, Any]], aud_obj: Dict[str, Any], pg_cnt: int) -> bool:
         if pg_cnt > 1 or not canon_obj:
             return False
-        if re.search(r"\bpage\s*[1-9]\s*(?:of|/)\s*[2-9]\b", raw_txt, re.IGNORECASE) and (
+        if aud_obj.get("bad_rows"):
+            return False
+        if re.search(r"\bpage\s*[2-9]\s*(?:of|/)\s*[2-9]\b", raw_txt, re.IGNORECASE) and (
             aud_obj.get("row_count", 0) == 0 or not aud_obj.get("fully_balanced")
         ):
             return True
         if aud_obj.get("row_count", 0) <= 0:
-            return False
+            return bool(
+                re.search(r"\bpage\s*1\s*(?:of|/)\s*[2-9]\b", raw_txt, re.IGNORECASE)
+                and float(canon_obj.get("invoiceTotal") or 0.0) <= 0.0
+            )
         inv_tot_v = float(canon_obj.get("invoiceTotal") or 0.0)
         tx_tax_v = float(canon_obj.get("taxableTotal") or 0.0) + float(canon_obj.get("cgstTotal") or 0.0) + float(canon_obj.get("sgstTotal") or 0.0) + float(canon_obj.get("igstTotal") or 0.0)
         blk_s = " ".join(str(b).lower() for b in (aud_obj.get("blocking_issues") or []))
@@ -289,6 +294,56 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
             or bool(audit.get("missing_invoice_date"))
         ):
             need_escalation = True
+
+    if need_escalation and canon_lighton is not None and combined_lighton.strip():
+        try:
+            from hybrid_merger import apply_table_helper_to_worker_payload, should_attempt_table_helper
+
+            base_aud = canon_lighton.get("_audit") or audit_invoice_math(
+                canon_lighton,
+                raw_text=combined_lighton,
+                qr_einvoice=qr_einv,
+                known_client_gstin=args.client_gstin,
+                direction_hint=args.direction,
+            )
+            if mode in ("auto", "hybrid") and should_attempt_table_helper(base_aud, combined_lighton, canon_lighton):
+                emit_progress(args.progress, 60, "Running GLM-OCR Table Helper on unbalanced table...")
+                th_wo = {
+                    "engineUsed": engine_used,
+                    "preprocessedImages": [str(p) for p in p2_paths],
+                    "qrInfo": qr_info,
+                    "canonical": canon_lighton,
+                    "audit": base_aud,
+                    "supplierMemory": memory_meta,
+                    "rawOcrText": combined_lighton,
+                }
+                th_res = apply_table_helper_to_worker_payload(
+                    th_wo,
+                    llama_server=llama_server,
+                    work_dir=work_dir,
+                    client_gstin=args.client_gstin,
+                    direction=args.direction,
+                    memory_db=memory_db,
+                    threads=args.threads,
+                )
+                if th_res.get("improved"):
+                    combined_lighton = str(th_wo["rawOcrText"])
+                    final_raw = combined_lighton
+                    canon_lighton = th_wo["canonical"]
+                    canon_lighton["_audit"] = th_wo["audit"]
+                    final_canon = canon_lighton
+                    engine_used = str(th_wo["engineUsed"])
+                    memory_meta = th_wo.get("supplierMemory") or memory_meta
+                    th_aud = th_wo["audit"]
+                    need_escalation = bool(
+                        not th_aud.get("fully_balanced")
+                        or int(th_aud.get("row_count") or 0) == 0
+                        or not th_aud.get("seller_gstin_valid")
+                        or not th_aud.get("buyer_gstin_valid")
+                        or bool(th_aud.get("missing_invoice_date"))
+                    )
+        except Exception as th_ex:
+            emit_progress(args.progress, 61, f"Table Helper note ({type(th_ex).__name__}); continuing...")
 
     if need_escalation and canon_lighton is not None and combined_lighton.strip():
         text_ai_model = qwen_text_model if qwen_text_model.is_file() else qwen_model

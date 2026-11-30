@@ -239,6 +239,11 @@ def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str
                 cfg_out = dict(cfg)
                 cfg_out["url"] = url
                 cfg_out["apiKey"] = api_key
+                try:
+                    hdata = resp.json()
+                    cfg_out["health"] = hdata if isinstance(hdata, dict) else {}
+                except Exception:
+                    cfg_out["health"] = {}
                 return cfg_out
         except Exception:
             pass
@@ -1705,6 +1710,8 @@ def cross_verify_with_text_ai(
 def is_partial_continuation_payload(payload_dict: Dict[str, Any]) -> bool:
     """Detect mid-invoice continuation pages (e.g. Page 2 of 2 without full summary) that should not trigger full-bill escalation."""
     audit_pl = payload_dict.get("audit") or {}
+    if audit_pl.get("bad_rows"):
+        return False
     raw_pl = payload_dict.get("rawOcrText") or ""
     canon_pl = payload_dict.get("canonical") or {}
     pages_cnt = len(payload_dict.get("renderedPageImages") or [])
@@ -1718,8 +1725,10 @@ def is_partial_continuation_payload(payload_dict: Dict[str, Any]) -> bool:
     blk_pl = " ".join(str(b).lower() for b in (audit_pl.get("blocking_issues") or []))
     m_first_row = re.search(r"<tbody>\s*<tr>\s*<td[^>]*>\s*(\d{1,3})\s*\.?\s*</td>", raw_pl, re.IGNORECASE)
     is_cont_by_rowno = bool(m_first_row and int(m_first_row.group(1)) >= 2 and inv_tot_pl > max(100.0, tx_tax_pl * 1.5))
-    has_multipage_marker = bool(re.search(r"\bpage\s*[1-9]\s*(?:of|/)\s*[2-9]\b", raw_pl, re.IGNORECASE))
-    if pages_cnt <= 1 and has_multipage_marker and (audit_pl.get("row_count", 0) == 0 or not audit_pl.get("fully_balanced")):
+    has_page2plus = bool(re.search(r"\bpage\s*[2-9]\s*(?:of|/)\s*[2-9]\b", raw_pl, re.IGNORECASE))
+    if pages_cnt <= 1 and has_page2plus and (audit_pl.get("row_count", 0) == 0 or not audit_pl.get("fully_balanced")):
+        return True
+    if pages_cnt <= 1 and re.search(r"\bpage\s*1\s*(?:of|/)\s*[2-9]\b", raw_pl, re.IGNORECASE) and inv_tot_pl <= 0.0:
         return True
     return (
         pages_cnt <= 1
@@ -1727,7 +1736,7 @@ def is_partial_continuation_payload(payload_dict: Dict[str, Any]) -> bool:
         and (
             (inv_tot_pl <= 0.0 and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_pl, re.IGNORECASE)))
             or ("printed grand total was not found" in blk_pl and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_pl, re.IGNORECASE)))
-            or (inv_tot_pl > tx_tax_pl + 1.0 and (bool(re.search(r"\bpage\s*[2-9]\s*(?:of|/)\s*[2-9]\b", raw_pl, re.IGNORECASE)) or is_cont_by_rowno))
+            or (inv_tot_pl > tx_tax_pl + 1.0 and (has_page2plus or is_cont_by_rowno))
         )
     )
 
@@ -1849,3 +1858,288 @@ def apply_two_stage_cross_verify_to_worker_payload(
         trace["twoStageVerification"] = xv["twoStageVerification"]
         trace["selfLearnedRuleSaved"] = bool((xv.get("ruleSaved") or {}).get("saved")) or bool(trace.get("selfLearnedRuleSaved"))
     return wo
+
+
+TABLE_HELPER_PROMPT = "Table Recognition:"
+TABLE_HELPER_MAX_TOKENS = 6144
+_ITEM_TABLE_HDR_RE = re.compile(r"\b(?:hsn|sac|qty|quantity|rate|taxable|description|particular|product|item)\b", re.IGNORECASE)
+_TABLE_ASSIST_CUE_RE = re.compile(r"\b(?:hsn|sac|taxable|qty|quantity|rate|amount|cgst|sgst)\b", re.IGNORECASE)
+
+
+def resolve_table_helper_model_paths(llama_server: Optional[Path] = None) -> tuple[Optional[Path], Optional[Path]]:
+    """Locate GLM-OCR table-helper GGUF + mmproj model pair if installed."""
+    candidates: List[Path] = []
+    if llama_server:
+        try:
+            srv_p = Path(llama_server).resolve()
+            candidates.append(srv_p.parent.parent / "models" / "glm-ocr")
+        except Exception:
+            pass
+    here = Path(__file__).resolve()
+    candidates.extend(
+        [
+            here.parent.parent / "Runtime" / "models" / "glm-ocr",
+            Path(r"C:\AccountingAutomationHub\InvoiceVisionChild\Runtime\models\glm-ocr"),
+            Path(r"C:\Users\welcome\.gemini\antigravity\scratch\InvoiceOcrLab\models\glm-ocr"),
+        ]
+    )
+    for d in candidates:
+        m = d / "GLM-OCR-Q8_0.gguf"
+        mm = d / "mmproj-GLM-OCR-Q8_0.gguf"
+        try:
+            if m.is_file() and mm.is_file() and m.stat().st_size >= 10_000_000 and mm.stat().st_size >= 10_000_000:
+                return m, mm
+        except Exception:
+            continue
+    return None, None
+
+
+def should_attempt_table_helper(
+    audit: Optional[Dict[str, Any]],
+    raw_text: str,
+    canonical: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Run auxiliary table helper only when invoice has table structure and math/row discrepancies remain."""
+    aud = audit or {}
+    if aud.get("fully_balanced") and not (aud.get("bad_rows") or []):
+        return False
+    raw_s = str(raw_text or "")
+    has_table_cue = (
+        "<table" in raw_s.lower()
+        or int(aud.get("row_count") or 0) > 0
+        or len((canonical or {}).get("rows") or []) > 0
+        or bool(_TABLE_ASSIST_CUE_RE.search(raw_s))
+    )
+    if not has_table_cue:
+        return False
+    return bool(
+        not aud.get("fully_balanced")
+        or (aud.get("bad_rows") or [])
+        or int(aud.get("row_count") or 0) == 0
+        or not aud.get("grand_balanced")
+        or not aud.get("taxable_match")
+        or not aud.get("tax_match")
+    )
+
+
+def _extract_clean_helper_tables(helper_text: str) -> List[str]:
+    ht = str(helper_text or "").strip()
+    if not ht:
+        return []
+    ht = re.sub(r"^```(?:html|xml)?\s*", "", ht, flags=re.IGNORECASE).strip()
+    ht = re.sub(r"\s*```$", "", ht).strip()
+
+    tables: List[str] = []
+    last_end = 0
+    for m in re.finditer(r"<table\b[^>]*>.*?</table>", ht, flags=re.IGNORECASE | re.DOTALL):
+        tables.append(m.group(0).strip())
+        last_end = m.end()
+
+    tail = ht[last_end:]
+    m_open = re.search(r"<table\b[^>]*>.*", tail, flags=re.IGNORECASE | re.DOTALL)
+    if m_open:
+        frag = m_open.group(0).strip()
+        frag = re.sub(r"<[^>]*$", "", frag).strip()
+        low = frag.lower()
+        last_tr = max(low.rfind("<tr"), low.rfind("</tr>"))
+        if low.rfind("<td") > low.rfind("</td>") and low.rfind("<td") >= last_tr:
+            frag += "</td>"
+        if low.rfind("<tr") > low.rfind("</tr>"):
+            frag += "</tr>"
+        frag += "</table>"
+        if "<tr" in frag.lower():
+            tables.append(frag)
+    return tables
+
+
+def splice_table_helper_html(base_page_text: str, helper_table_text: str) -> str:
+    """Replace only the main item table in Main OCR page text while preserving surrounding headers and footers."""
+    base_s = str(base_page_text or "")
+    helper_tables = _extract_clean_helper_tables(helper_table_text)
+    if not helper_tables:
+        return base_s
+
+    best_helper_tbl = max(
+        helper_tables,
+        key=lambda t: (
+            1 if _ITEM_TABLE_HDR_RE.search(t) else 0,
+            len(re.findall(r"<tr\b", t, flags=re.IGNORECASE)),
+            len(t),
+        ),
+    )
+
+    base_matches = list(re.finditer(r"<table\b[^>]*>.*?(?:</table>|$)", base_s, flags=re.IGNORECASE | re.DOTALL))
+    if not base_matches:
+        joined = "\n\n".join(helper_tables)
+        return f"{base_s.rstrip()}\n\n{joined}".strip() if base_s.strip() else joined
+
+    target_m = max(
+        base_matches,
+        key=lambda m: (
+            1 if _ITEM_TABLE_HDR_RE.search(m.group(0)) else 0,
+            len(re.findall(r"<tr\b", m.group(0), flags=re.IGNORECASE)),
+            len(m.group(0)),
+        ),
+    )
+    replacement_html = "\n\n".join(helper_tables) if len(base_matches) == 1 else best_helper_tbl
+    return f"{base_s[:target_m.start()].rstrip()}\n\n{replacement_html}\n\n{base_s[target_m.end():].lstrip()}".strip()
+
+
+def apply_table_helper_to_worker_payload(
+    wo: Dict[str, Any],
+    *,
+    llama_server: Path,
+    work_dir: Path,
+    client_gstin: str = "",
+    direction: str = "Auto",
+    memory_db: str = "",
+    threads: int = 8,
+    cache_dir: Optional[Path] = None,
+    server_session: Optional[Any] = None,
+    table_helper_model: Optional[Path] = None,
+    table_helper_mmproj: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Run GLM-OCR as an auxiliary table helper, splice clean table HTML back, and adopt strictly on math_fitness gain."""
+    raw_orig = str(wo.get("rawOcrText") or "")
+    base_audit = wo.get("audit") or {}
+    base_canon = wo.get("canonical") or {}
+    if not should_attempt_table_helper(base_audit, raw_orig, base_canon):
+        return {"improved": False, "skipped": True, "reason": "not_needed"}
+
+    p2_paths = [Path(str(p)) for p in (wo.get("preprocessedImages") or []) if str(p).strip() and Path(str(p)).is_file()]
+    if not p2_paths:
+        return {"improved": False, "skipped": True, "reason": "no_preprocessed_images"}
+
+    own_session: Optional[Any] = None
+    sess = server_session
+    if sess is None:
+        rcfg = get_remote_gpu_config(cache_dir)
+        if rcfg:
+            if not bool((rcfg.get("health") or {}).get("tableHelperReady")):
+                return {"improved": False, "skipped": True, "reason": "remote_table_helper_not_ready"}
+            own_session = RemoteLlamaSession(str(rcfg["url"]), role="table_helper", api_key=str(rcfg.get("apiKey") or ""))
+            sess = own_session
+        else:
+            th_m = Path(table_helper_model) if table_helper_model else None
+            th_mm = Path(table_helper_mmproj) if table_helper_mmproj else None
+            if not (th_m and th_m.is_file() and th_mm and th_mm.is_file()):
+                th_m, th_mm = resolve_table_helper_model_paths(llama_server)
+            if th_m is None or th_mm is None:
+                return {"improved": False, "skipped": True, "reason": "local_table_helper_missing"}
+            log_dir = Path(work_dir) / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            own_session = LlamaServerSession(
+                str(llama_server),
+                str(th_m),
+                str(th_mm),
+                log_dir,
+                threads=threads,
+                ctx=12288,
+                parallel=1,
+                repeat_penalty=1.05,
+                flash_attn="on",
+                kv_quant="q8_0",
+                no_warmup=True,
+            )
+            own_session.__enter__()
+            sess = own_session
+
+    try:
+        sep = "\n\n<!-- PAGE BREAK -->\n\n"
+        pages = raw_orig.split(sep) if sep in raw_orig else [raw_orig]
+        if len(pages) < len(p2_paths):
+            pages.extend([""] * (len(p2_paths) - len(pages)))
+
+        target_indices: List[int] = []
+        for idx in range(len(p2_paths)):
+            pg_txt = pages[idx] if idx < len(pages) else ""
+            pg_low = pg_txt.lower()
+            has_item_tbl = "<table" in pg_low and (
+                len(p2_paths) == 1
+                or bool(_ITEM_TABLE_HDR_RE.search(pg_txt))
+                or len(re.findall(r"<tr\b", pg_low)) >= 3
+                or int(base_audit.get("row_count") or 0) == 0
+            )
+            if has_item_tbl:
+                target_indices.append(idx)
+        if not target_indices:
+            target_indices = [0]
+
+        changed_pages = 0
+        for idx in target_indices:
+            res = sess.chat_image_stream(
+                img_to_data_url(str(p2_paths[idx])),
+                TABLE_HELPER_PROMPT,
+                max_tokens=TABLE_HELPER_MAX_TOKENS,
+                timeout_s=420,
+            )
+            helper_txt = str((res or {}).get("text") or "").strip()
+            if not helper_txt:
+                continue
+            orig_pg = pages[idx] if idx < len(pages) else ""
+            spliced_pg = splice_table_helper_html(orig_pg, helper_txt)
+            if spliced_pg != orig_pg:
+                pages[idx] = spliced_pg
+                changed_pages += 1
+
+        if changed_pages == 0:
+            return {"improved": False, "skipped": False, "reason": "no_table_change"}
+
+        new_raw = sep.join(pages)
+        qr_info = wo.get("qrInfo") or {}
+        qr_einv = qr_info.get("einvoice")
+        qr_upi_meta = qr_info.get("upi_meta")
+        cand_canon = parse_document_text_to_canonical(
+            new_raw,
+            qr_einvoice=qr_einv,
+            known_client_gstin=client_gstin,
+            direction_hint=direction,
+            qr_upi_meta=qr_upi_meta,
+            memory_db=memory_db,
+        )
+        cand_mem = apply_supplier_memory(cand_canon, memory_db, client_gstin=client_gstin) if memory_db else wo.get("supplierMemory")
+        cand_raw_tbls = cand_canon.pop("rawTablesHtml", None)
+        cand_audit = cand_canon.pop("_audit", None) or audit_invoice_math(
+            cand_canon,
+            raw_text=new_raw,
+            qr_einvoice=qr_einv,
+            known_client_gstin=client_gstin,
+            direction_hint=direction,
+        )
+
+        # Never accept a candidate that drops valid GSTINs established by Main OCR
+        if base_audit.get("seller_gstin_valid") and not cand_audit.get("seller_gstin_valid"):
+            return {"improved": False, "skipped": False, "reason": "lost_seller_gstin"}
+        if base_audit.get("buyer_gstin_valid") and not cand_audit.get("buyer_gstin_valid"):
+            return {"improved": False, "skipped": False, "reason": "lost_buyer_gstin"}
+
+        base_fit = math_fitness(base_canon)
+        cand_fit = math_fitness(cand_canon)
+        improved = bool(
+            cand_fit > base_fit
+            or (cand_audit.get("fully_balanced") and not base_audit.get("fully_balanced"))
+        )
+        if not improved:
+            return {"improved": False, "skipped": False, "reason": "no_math_gain"}
+
+        wo["rawOcrText"] = new_raw
+        wo["canonical"] = cand_canon
+        wo["audit"] = cand_audit
+        if cand_mem is not None:
+            wo["supplierMemory"] = cand_mem
+        if cand_raw_tbls:
+            wo["rawTablesHtml"] = list(cand_raw_tbls)
+        cur_eng = str(wo.get("engineUsed") or "")
+        if "GLM-TableHelper" not in cur_eng:
+            wo["engineUsed"] = f"{cur_eng}+GLM-TableHelper" if cur_eng else "GLM-TableHelper"
+        trace = wo.get("agentPipelineTrace")
+        if isinstance(trace, dict):
+            trace["tableHelperAssisted"] = True
+            trace["tableHelperModel"] = "GLM-OCR-Q8_0"
+        return {"improved": True, "fullyBalanced": bool(cand_audit.get("fully_balanced")), "skipped": False}
+    finally:
+        if own_session is not None:
+            try:
+                own_session.__exit__(None, None, None)
+            except Exception:
+                pass

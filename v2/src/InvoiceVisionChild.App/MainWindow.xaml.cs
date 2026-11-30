@@ -335,7 +335,6 @@ public partial class MainWindow : Window
         _currentResult.Rows = _rows.ToList();
 
         InvoiceMathVerifier.Verify(_currentResult);
-        RowsGrid.Items.Refresh();
         RefreshComputedDisplays();
     }
 
@@ -347,7 +346,13 @@ public partial class MainWindow : Window
     private void Reaudit_Click(object sender, RoutedEventArgs e) => SyncControlsToResultAndReverify();
 
     private void RowsGrid_CellEditEnding(object? sender, DataGridCellEditEndingEventArgs e) =>
-        Dispatcher.BeginInvoke(SyncControlsToResultAndReverify);
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (RowsGrid.Items is System.ComponentModel.IEditableCollectionView { IsEditingItem: true } ||
+                RowsGrid.Items is System.ComponentModel.IEditableCollectionView { IsAddingNew: true })
+                return;
+            SyncControlsToResultAndReverify();
+        }), System.Windows.Threading.DispatcherPriority.Background);
 
     private void AddRow_Click(object sender, RoutedEventArgs e)
     {
@@ -366,6 +371,8 @@ public partial class MainWindow : Window
 
     private void SaveResult_Click(object sender, RoutedEventArgs e)
     {
+        RowsGrid.CommitEdit(DataGridEditingUnit.Cell, true);
+        RowsGrid.CommitEdit(DataGridEditingUnit.Row, true);
         SyncControlsToResultAndReverify();
         var target = _lastSavedResultPath;
         if (string.IsNullOrWhiteSpace(target))

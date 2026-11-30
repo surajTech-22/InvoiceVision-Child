@@ -20,7 +20,8 @@ internal static class Program
             ("SupplierMemory & Request contracts round-trip cleanly", TestSupplierMemoryAndAnalysisContracts),
             ("InvoiceMathVerifier requires exact CGST == SGST on intra-state invoices", TestCgstSgstEqualityGate),
             ("InvoiceMathVerifier & Orchestrator enforce 0%-tax, row-vs-header tax, inclusive units, and worker blocking issues", TestStrictAuditAndWorkerBlockingGates),
-            ("InvoiceMathVerifier accepts balanced QR total when unpriced free lines account for extra QR item count", TestQrFreeItemCountTolerance)
+            ("InvoiceMathVerifier accepts balanced QR total when unpriced free lines account for extra QR item count", TestQrFreeItemCountTolerance),
+            ("InvoiceLineItem raises INotifyPropertyChanged for UI edits and MathStatus updates", TestInvoiceLineItemNotifyPropertyChanged)
         };
 
         var passed = 0;
@@ -625,5 +626,36 @@ internal static class Program
         Check(res.Verification.IsBalanced && res.Status == "Verified" && res.Verification.Warnings.Count == 0,
             "Balanced invoice with extra zero-value free QR items must verify cleanly: " +
             string.Join("; ", res.Verification.Errors.Concat(res.Verification.Warnings)));
+    }
+
+    private static void TestInvoiceLineItemNotifyPropertyChanged()
+    {
+        var item = new InvoiceLineItem
+        {
+            LineNumber = 1,
+            Description = "Old Item",
+            Taxable = 100m,
+            GstRate = 18m,
+            Cgst = 9m,
+            Sgst = 9m,
+            LineTotal = 118m
+        };
+        var changed = new List<string>();
+        item.PropertyChanged += (_, args) =>
+        {
+            if (!string.IsNullOrEmpty(args.PropertyName))
+                changed.Add(args.PropertyName);
+        };
+        item.Taxable = 200m;
+        item.Cgst = 18m;
+        item.Sgst = 18m;
+        item.LineTotal = 236m;
+        item.MathStatus = "OK";
+        Check(changed.Contains(nameof(InvoiceLineItem.Taxable)) &&
+              changed.Contains(nameof(InvoiceLineItem.Cgst)) &&
+              changed.Contains(nameof(InvoiceLineItem.Sgst)) &&
+              changed.Contains(nameof(InvoiceLineItem.LineTotal)) &&
+              changed.Contains(nameof(InvoiceLineItem.MathStatus)),
+            "Expected INotifyPropertyChanged notifications on editable InvoiceLineItem properties.");
     }
 }

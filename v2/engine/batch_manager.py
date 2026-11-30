@@ -40,12 +40,15 @@ from hybrid_merger import (
     LlamaServerSession,
     RemoteLlamaSession,
     apply_qwen_escalation_to_worker_payload,
+    apply_table_helper_to_worker_payload,
     apply_text_ai_repair_to_worker_payload,
     apply_two_stage_cross_verify_to_worker_payload,
     get_remote_gpu_config,
     img_to_data_url,
     is_partial_continuation_payload,
+    resolve_table_helper_model_paths,
     should_attempt_stage25_text_ai,
+    should_attempt_table_helper,
 )
 from preprocess import configure_isolated_paddlex, crop_footer_strip, crop_vertical_band, orient_image_upright, preprocess_pages_p2, render_input_to_images
 from qr_decode import decode_qr_from_image
@@ -311,6 +314,37 @@ class ManagerAgent:
                 if not (isinstance(srv, RemoteLlamaSession) and _should_fallback_to_local_cpu(ex, self.cache_dir)):
                     raise
                 srv_local = self._ensure_local_text_session(text_model, log_dir, mmproj_path=mmproj_path)
+                return fn(srv_local)
+
+    def _run_table_helper_or_remote(
+        self,
+        log_dir: Path,
+        fn: Callable[[Any], Any],
+    ) -> Any:
+        """Execute table helper strictly inside the single-GPU-slot gate using remote GPU worker when ready or local GGUF."""
+        with self.exclusive_qwen_gate():
+            rcfg = get_remote_gpu_config(self.cache_dir)
+            if rcfg:
+                if not bool((rcfg.get("health") or {}).get("tableHelperReady")):
+                    return {"improved": False, "skipped": True, "reason": "remote_table_helper_not_ready"}
+                srv = RemoteLlamaSession(str(rcfg["url"]), role="table_helper", api_key=str(rcfg.get("apiKey") or ""))
+                return fn(srv)
+            th_m, th_mm = resolve_table_helper_model_paths(self.llama_server)
+            if th_m is None or th_mm is None:
+                return {"improved": False, "skipped": True, "reason": "local_table_helper_missing"}
+            with LlamaServerSession(
+                str(self.llama_server),
+                str(th_m),
+                str(th_mm),
+                log_dir,
+                threads=self.threads,
+                ctx=12288,
+                parallel=1,
+                repeat_penalty=1.05,
+                flash_attn="on",
+                kv_quant="q8_0",
+                no_warmup=True,
+            ) as srv_local:
                 return fn(srv_local)
 
     def _close_text_session(self) -> None:
@@ -762,6 +796,8 @@ class ManagerAgent:
                     len(pkt.get("p2_paths") or []) <= 1
                     and not is_trunc
                     and not audit.get("truncated")
+                    and not audit.get("bad_rows")
+                    and float((ctx.canonical or {}).get("invoiceTotal") or 0.0) <= 0.0
                     and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_low))
                 )
                 has_rep_loop = any("repetition_loop" in str(fr).lower() for fr in (pkt.get("finish_reasons") or []))
@@ -1071,6 +1107,35 @@ class ManagerAgent:
                     "agentPipelineTrace": trace,
                 }
 
+                work_dir = Path(job.work_dir)
+                log_dir = work_dir / "logs"
+                cur_audit = payload.get("audit") or {}
+                if (
+                    job.mode in ("auto", "hybrid")
+                    and str(ctx.raw_ocr_text or "").strip()
+                    and not is_partial_continuation_payload(payload)
+                    and should_attempt_table_helper(cur_audit, str(ctx.raw_ocr_text or ""), payload.get("canonical"))
+                ):
+                    try:
+                        th_res = self._run_table_helper_or_remote(
+                            log_dir,
+                            lambda srv_th: apply_table_helper_to_worker_payload(
+                                payload,
+                                llama_server=self.llama_server,
+                                work_dir=work_dir,
+                                client_gstin=job.client_gstin,
+                                direction=job.direction,
+                                memory_db=str(job.memory_db or ""),
+                                threads=self.threads,
+                                cache_dir=self.cache_dir,
+                                server_session=srv_th,
+                            ),
+                        )
+                        if isinstance(th_res, dict) and th_res.get("improved"):
+                            ctx.raw_ocr_text = str(payload.get("rawOcrText") or ctx.raw_ocr_text)
+                    except Exception as th_ex:
+                        trace["agentWarnings"].append(f"TableHelper skipped: {type(th_ex).__name__}: {th_ex}")
+
                 eff_text_model = job.text_model or self.default_text_model
                 eff_qwen_mmproj = job.qwen_mmproj or self.qwen_mmproj
                 if (
@@ -1079,8 +1144,6 @@ class ManagerAgent:
                     and str(ctx.raw_ocr_text or "").strip()
                     and not is_partial_continuation_payload(payload)
                 ):
-                    work_dir = Path(job.work_dir)
-                    log_dir = work_dir / "logs"
                     cur_audit = payload.get("audit") or {}
                     need_esc = (
                         not cur_audit.get("fully_balanced")

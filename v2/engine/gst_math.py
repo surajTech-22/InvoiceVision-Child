@@ -197,6 +197,7 @@ def clean_party_name_candidate(s: str) -> str:
         s,
         flags=re.IGNORECASE,
     )
+    s = re.sub(r"^(?:buyer(?:'s)?\s+)?name\s*[:\-]\s+", "", s, flags=re.IGNORECASE)
     m_to = re.match(r"^(?:to|from)\.?\s*[:\-]?\s+(.{3,})$", s, re.IGNORECASE)
     if m_to:
         s = m_to.group(1)

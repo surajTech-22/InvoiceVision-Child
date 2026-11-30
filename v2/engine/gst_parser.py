@@ -1255,10 +1255,75 @@ def _parse_item_rows_from_matrix(
             use_right_shift = has_pct_shift or has_tot_shift or bool((learned_rules or {}).get("rightAlignOverwideRows"))
         shift_pivot = max(col_map.get("qty") or col_map.get("desc") or col_map.get("hsn") or [hdr_cols // 2])
 
+        underwide = max(0, hdr_cols - len(r))
+        use_left_shift = False
+        underwide_tax_delta = 0
+        underwide_tot_delta = 0
+        taxable_cols_all = col_map.get("taxable") or []
+        min_taxable_col = min(taxable_cols_all) if taxable_cols_all else (hdr_cols - 4)
+        total_col_set = set(col_map.get("total") or [])
+        if 1 <= underwide <= 2 and hdr_cols >= 8 and r and r[-1].strip() and taxable_cols_all and total_col_set:
+            def _probe_cell_num(col_keys: Tuple[str, ...], delta_tx: int, delta_tot: int) -> float:
+                for ck in col_keys:
+                    for ci in col_map.get(ck, []):
+                        eff_d = delta_tot if ci in total_col_set else (delta_tx if ci >= min_taxable_col else 0)
+                        eff_i = ci + eff_d
+                        if 0 <= eff_i < len(r) and "%" not in r[eff_i] and re.search(r"\d", r[eff_i]):
+                            nums_p = parse_nums_in_cell(r[eff_i])
+                            if nums_p:
+                                return nums_p[-1]
+                return 0.0
+
+            def _probe_rate_num(delta_tx: int) -> float:
+                for ci in col_map.get("gstrate", []):
+                    eff_i = (ci + delta_tx) if ci >= min_taxable_col else ci
+                    if 0 <= eff_i < len(r) and re.search(r"\d", r[eff_i]):
+                        nums_p = parse_nums_in_cell(r[eff_i])
+                        if nums_p and is_supported_gst_rate(nums_p[0]):
+                            return nums_p[0]
+                return 0.0
+
+            u_tx = _probe_cell_num(("taxable",), 0, 0)
+            u_cg = _probe_cell_num(("cgst",), 0, 0)
+            u_sg = _probe_cell_num(("sgst",), 0, 0)
+            u_ig = _probe_cell_num(("igst",), 0, 0)
+            u_lt = _probe_cell_num(("total",), 0, 0)
+            u_tax = round2(u_cg + u_sg + u_ig)
+            u_fault = (u_lt <= 0) or abs(u_cg - u_sg) > 0.10 or (u_tx > 0 and u_tax > u_tx * 0.42)
+
+            delta_candidates = [(-underwide, -underwide)]
+            if underwide == 2:
+                delta_candidates.append((-1, -2))
+
+            if u_fault:
+                for cand_tx_d, cand_tot_d in delta_candidates:
+                    s_tx = _probe_cell_num(("taxable",), cand_tx_d, cand_tot_d)
+                    s_gr = _probe_rate_num(cand_tx_d)
+                    s_cg = _probe_cell_num(("cgst",), cand_tx_d, cand_tot_d)
+                    s_sg = _probe_cell_num(("sgst",), cand_tx_d, cand_tot_d)
+                    s_ig = _probe_cell_num(("igst",), cand_tx_d, cand_tot_d)
+                    s_lt = _probe_cell_num(("total",), cand_tx_d, cand_tot_d)
+                    s_tax = round2(s_cg + s_sg + s_ig)
+                    s_split_ok = (s_ig > 0 and s_cg == 0 and s_sg == 0) or (s_cg == 0 and s_sg == 0) or abs(s_cg - s_sg) <= 0.05
+                    s_rate_ok = (s_gr == 0 and s_tax == 0) or (s_gr > 0 and abs(s_tax - s_tx * s_gr / 100.0) <= max(0.75, s_tx * 0.015))
+                    s_lt_ok = s_lt > 0 and abs((s_tx + s_tax) - s_lt) <= max(1.50, s_tx * 0.02)
+                    if s_tx > 0 and s_split_ok and s_rate_ok and s_lt_ok:
+                        use_left_shift = True
+                        underwide_tax_delta = cand_tx_d
+                        underwide_tot_delta = cand_tot_d
+                        break
+
         def _row_idx(idx: int) -> int:
             if use_right_shift and idx > shift_pivot and (idx + overwide) < len(r):
                 return idx + overwide
+            if use_left_shift and idx >= min_taxable_col:
+                d = underwide_tot_delta if idx in total_col_set else underwide_tax_delta
+                if (idx + d) >= 0:
+                    return idx + d
             return idx
+
+        def _skip_underwide_disc(idx: int) -> bool:
+            return use_left_shift and (min_taxable_col + underwide_tax_delta) <= idx < min_taxable_col
 
         def pick_num(key: str) -> float:
             indices = [_row_idx(i) for i in col_map.get(key, [])]
@@ -1320,6 +1385,8 @@ def _parse_item_rows_from_matrix(
         disc_parts = []
         disc_pct_vals = []
         for raw_d_idx in col_map.get("disc", []):
+            if _skip_underwide_disc(raw_d_idx):
+                continue
             d_idx = _row_idx(raw_d_idx)
             if d_idx < len(r) and re.search(r"\d", r[d_idx]):
                 nums = parse_nums_in_cell(r[d_idx])
@@ -1330,6 +1397,8 @@ def _parse_item_rows_from_matrix(
                 else:
                     disc_parts.append(nums[-1])
         for raw_dp_idx in col_map.get("disc_pct", []):
+            if _skip_underwide_disc(raw_dp_idx):
+                continue
             dp_idx = _row_idx(raw_dp_idx)
             if dp_idx < len(r) and re.search(r"\d", r[dp_idx]):
                 nums = parse_nums_in_cell(r[dp_idx])
@@ -2409,12 +2478,21 @@ def parse_document_text_to_canonical(
                 inv_date = d_rhs
 
     if not inv_date:
+        def _strip_legal_date_noise(txt: str) -> str:
+            kept = []
+            for ln in (txt or "").splitlines():
+                if re.search(r"\b(?:gst\s+notification|notification\s+no\.?|circular\s+no\.?|central\s+tax\s+dated|it\s+act\s+2000|food\s+safety\s+and\s+standards)\b", ln, re.IGNORECASE):
+                    continue
+                kept.append(ln)
+            return "\n".join(kept)
+
         for src_txt in search_scopes:
+            filtered_src = _strip_legal_date_noise(src_txt)
             for pat in [
                 r"\b(?:Bill\s*Date|Invoice\s*Date|Inv\.?\s*Date|Dated|Date)(?=$|[\s:#\-|\n])(?:\s*[:\-]+\s*|\s*\n\s*|\s+)([0-9]{1,2}[./-][A-Za-z0-9]{2,9}[./-][0-9]{2,4})",
                 r"\b([0-3]?\d[./-](?:0?[1-9]|1[0-2]|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[./-](?:19|20)?\d{2})\b",
             ]:
-                m = re.search(pat, src_txt, re.IGNORECASE)
+                m = re.search(pat, filtered_src, re.IGNORECASE)
                 if m:
                     inv_date = normalize_date(m.group(1))
                     if len(inv_date) == 10:
@@ -2599,7 +2677,7 @@ def parse_document_text_to_canonical(
                     c0 = h0_filled[ci] if ci < len(h0_filled) else ""
                     c1 = h1[ci] if ci < len(h1) else ""
                     ch = (c0 + " " + c1).strip()
-                    if tax_desc_col_idx == -1 and any(k in ch for k in ("tax desc", "tax type", "tax name", "particulars")):
+                    if tax_desc_col_idx == -1 and any(k in ch for k in ("tax desc", "gst desc", "tax type", "tax name", "tax slab", "gst slab", "particulars", "slab")):
                         tax_desc_col_idx = ci
                     if taxable_col_idx == -1 and ("taxable" in ch or "taxa." in ch or ("class" in h0 and ("sub total" in ch or "subtotal" in ch or c0.strip() == "total"))):
                         taxable_col_idx = ci
@@ -2630,6 +2708,7 @@ def parse_document_text_to_canonical(
             hdr_cells = h0
             data_row_start = 2 if has_h1 else 1
             comp_cgst = comp_sgst = comp_igst = 0.0
+            comp_from_comb_split = False
             comp_slabs_seen: set = set()
             is_comp_tbl = (tax_desc_col_idx != -1 and generic_tax_amt_idx != -1 and cg_amt_idx == -1 and sg_amt_idx == -1 and ig_amt_idx == -1)
             for tr in mat[data_row_start:]:
@@ -2692,6 +2771,23 @@ def parse_document_text_to_canonical(
                     c_tx = clean_num(tr[taxable_col_idx]) if (0 <= taxable_col_idx < len(tr)) else 0.0
                     c_pct = clean_num(tr[tax_pct_col_idx]) if (0 <= tax_pct_col_idx < len(tr)) else 0.0
                     c_amt = clean_num(tr[generic_tax_amt_idx]) if generic_tax_amt_idx < len(tr) else 0.0
+                    m_comb_cs = re.search(
+                        r"c[\s\-]?gst\s*(\d+(?:\.\d+)?)\s*%?\s*[+&/,]\s*(?:s[\s\-]?gst|utgst)\s*(\d+(?:\.\d+)?)",
+                        td_name,
+                        re.IGNORECASE,
+                    )
+                    if m_comb_cs and c_amt > 0:
+                        full_r = round2(float(m_comb_cs.group(1)) + float(m_comb_cs.group(2)))
+                        half_amt = _equal_local_tax_half(c_tx, full_r, c_amt)
+                        comp_cgst = round2(comp_cgst + half_amt)
+                        comp_sgst = round2(comp_sgst + half_amt)
+                        comp_from_comb_split = True
+                        k_s = (full_r, round2(c_tx))
+                        if c_tx > 0 and k_s not in comp_slabs_seen:
+                            comp_slabs_seen.add(k_s)
+                            summary_slabs[full_r] = round2(summary_slabs.get(full_r, 0.0) + c_tx)
+                            summary_slabs_detail.append({"hsn": "", "rate": full_r, "taxable": round2(c_tx), "cgst": round2(half_amt), "sgst": round2(half_amt), "igst": 0.0, "cess": 0.0, "from_comb_split": True})
+                        continue
                     if re.match(r"^(?:c[\s\-]?gst|central)", td_name):
                         comp_cgst = round2(comp_cgst + c_amt)
                         full_r = round2(c_pct * 2.0) if c_pct > 0 else 0.0
@@ -2802,20 +2898,28 @@ def parse_document_text_to_canonical(
                         "igst": round2(row_ig_val),
                         "cess": round2(row_cs_val),
                     })
-            if comp_cgst > 0 and summary_cgst == 0.0:
-                summary_cgst = comp_cgst
-            if comp_sgst > 0 and summary_sgst == 0.0:
-                summary_sgst = comp_sgst
-            if comp_igst > 0 and summary_igst == 0.0:
-                summary_igst = comp_igst
+            row_tax_total_existing = round2(sum(r["cgst"] + r["sgst"] + r["igst"] for r in rows)) if rows else 0.0
+            skip_comb_override = (
+                comp_from_comb_split
+                and row_tax_total_existing > 0.0
+                and abs(row_tax_total_existing - (comp_cgst + comp_sgst)) <= 0.15
+            )
+            if not skip_comb_override:
+                if comp_cgst > 0 and summary_cgst == 0.0:
+                    summary_cgst = comp_cgst
+                if comp_sgst > 0 and summary_sgst == 0.0:
+                    summary_sgst = comp_sgst
+                if comp_igst > 0 and summary_igst == 0.0:
+                    summary_igst = comp_igst
             if summary_taxable == 0.0 and summary_slabs_detail:
                 summary_taxable = round2(sum(d["taxable"] for d in summary_slabs_detail))
-                if summary_cgst == 0.0:
-                    summary_cgst = round2(sum(d["cgst"] for d in summary_slabs_detail))
-                if summary_sgst == 0.0:
-                    summary_sgst = round2(sum(d["sgst"] for d in summary_slabs_detail))
-                if summary_igst == 0.0:
-                    summary_igst = round2(sum(d["igst"] for d in summary_slabs_detail))
+                if not skip_comb_override:
+                    if summary_cgst == 0.0:
+                        summary_cgst = round2(sum(d["cgst"] for d in summary_slabs_detail))
+                    if summary_sgst == 0.0:
+                        summary_sgst = round2(sum(d["sgst"] for d in summary_slabs_detail))
+                    if summary_igst == 0.0:
+                        summary_igst = round2(sum(d["igst"] for d in summary_slabs_detail))
                 if summary_cess == 0.0:
                     summary_cess = round2(sum(d["cess"] for d in summary_slabs_detail))
 
@@ -3141,6 +3245,8 @@ def parse_document_text_to_canonical(
     # 3) Snap MARG/Tax-Summary per-slab 1-2 paisa rounding differences when rows already carry tax
     if rows and summary_slabs_detail and round2(sum(r["cgst"] + r["sgst"] + r["igst"] for r in rows)) > 0.0:
         for sd in summary_slabs_detail:
+            if sd.get("from_comb_split"):
+                continue
             rt = float(sd["rate"])
             slab_rows = [r for r in rows if abs(r["gstRate"] - rt) <= 0.05]
             if not slab_rows:
@@ -3658,6 +3764,21 @@ def normalize_canonical_dict(
         memory_db=memory_db,
     )
     canon["gstSlabs"] = build_gst_slabs(canon.get("rows") or [])
+    if not canon["gstSlabs"] and raw_meta.get("summary_slabs_detail"):
+        by_rate: Dict[float, Dict[str, float]] = {}
+        for sd in raw_meta["summary_slabs_detail"]:
+            rt = round2(float(sd.get("rate") or 0.0))
+            tx = round2(float(sd.get("taxable") or 0.0))
+            if rt <= 0.0 and tx <= 0.0:
+                continue
+            bucket = by_rate.setdefault(rt, {"gstRate": rt, "taxable": 0.0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "cess": 0.0, "combinedTax": 0.0})
+            bucket["taxable"] = round2(bucket["taxable"] + tx)
+            bucket["cgst"] = round2(bucket["cgst"] + float(sd.get("cgst") or 0.0))
+            bucket["sgst"] = round2(bucket["sgst"] + float(sd.get("sgst") or 0.0))
+            bucket["igst"] = round2(bucket["igst"] + float(sd.get("igst") or 0.0))
+            bucket["cess"] = round2(bucket["cess"] + float(sd.get("cess") or 0.0))
+            bucket["combinedTax"] = round2(bucket["cgst"] + bucket["sgst"] + bucket["igst"] + bucket["cess"])
+        canon["gstSlabs"] = [by_rate[k] for k in sorted(by_rate.keys())]
     canon["_audit"] = audit_invoice_math(
         canon,
         raw_text=eff_raw_text,
