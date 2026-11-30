@@ -1241,9 +1241,11 @@ def serve_warm_daemon(
                 body = json.dumps(
                     {
                         "stage": snap.get("stage", ""),
+                        "stageElapsedSec": snap.get("stageElapsedSec", 0.0),
                         "activeAgents": snap.get("activeAgents", []),
                         "completedAgents": snap.get("completedAgents", []),
                         "dispatchedCategories": snap.get("dispatchedCategories", []),
+                        "stageChildAgents": snap.get("stageChildAgents", {}),
                     }
                 ).encode("utf-8")
                 self.send_response(200)

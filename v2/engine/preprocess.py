@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import threading
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -13,11 +16,15 @@ from PIL import Image, ImageOps
 _PDX_MODEL_LOCK = threading.Lock()
 _PDX_PREDICT_LOCK = threading.Lock()
 _PDX_MODELS: Dict[str, Tuple[object, object]] = {}
+_PADDLEX_PROBE_DONE = False
+_PADDLEX_DISABLED = False
+_PADDLEX_DISABLE_REASON = ""
 
 
 def configure_isolated_paddlex(cache_root: Path) -> None:
+    cache_root = Path(cache_root)
     cache_home = cache_root / "home"
-    cache_paddlex = cache_root / "paddlex"
+    cache_paddlex = cache_root if (cache_root / "official_models").is_dir() else (cache_root / "paddlex")
     cache_xdg = cache_root / "xdg"
     for d in (cache_home, cache_paddlex, cache_xdg):
         d.mkdir(parents=True, exist_ok=True)
@@ -146,16 +153,171 @@ def resize_max_side(img_bgr: np.ndarray, max_side: int) -> np.ndarray:
     return cv2.resize(img_bgr, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
 
 
+def _resolve_official_models_base(paddlex_cache_dir: Optional[Path]) -> Optional[Path]:
+    """Return the PaddleX cache root containing pre-cached PP-LCNet_x1_0_doc_ori and UVDoc weights."""
+    candidates: List[Path] = []
+    if paddlex_cache_dir is not None:
+        base = Path(paddlex_cache_dir)
+        candidates.extend([base, base / "paddlex", base.parent])
+    env_home = os.environ.get("PADDLE_PDX_CACHE_HOME")
+    if env_home:
+        ep = Path(env_home)
+        candidates.extend([ep, ep.parent])
+    seen = set()
+    for root in candidates:
+        key = str(root).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        off = root / "official_models"
+        if (off / "PP-LCNet_x1_0_doc_ori" / "inference.pdiparams").is_file() and (
+            off / "UVDoc" / "inference.pdiparams"
+        ).is_file():
+            return root
+    return None
+
+
+def _install_offline_model_hub_stubs(paddlex_cache_dir: Optional[Path]) -> bool:
+    """Stub unused online model-hub modules when local PaddleX weights exist so AV cannot hang on their .pyc files."""
+    if _resolve_official_models_base(paddlex_cache_dir) is None:
+        return False
+
+    def _offline_download(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("offline stub: local PaddleX official_models already cached")
+
+    if "huggingface_hub" not in sys.modules:
+        hf = types.ModuleType("huggingface_hub")
+        hf.logging = types.SimpleNamespace(set_verbosity_error=lambda: None)
+        hf.snapshot_download = _offline_download
+        sys.modules["huggingface_hub"] = hf
+
+    if "modelscope" not in sys.modules:
+        ms = types.ModuleType("modelscope")
+        ms.snapshot_download = _offline_download
+        sys.modules["modelscope"] = ms
+
+    if "aistudio_sdk" not in sys.modules:
+        ai = types.ModuleType("aistudio_sdk")
+        ai_sd = types.ModuleType("aistudio_sdk.snapshot_download")
+        ai_sd.snapshot_download = _offline_download
+        ai.snapshot_download = ai_sd
+        sys.modules["aistudio_sdk"] = ai
+        sys.modules["aistudio_sdk.snapshot_download"] = ai_sd
+
+    return True
+
+
+def _probe_paddlex_safe(paddlex_cache_dir: Optional[Path], timeout_s: Optional[float] = None) -> bool:
+    """Run an isolated one-time subprocess preflight for PaddleX so kernel/AV hangs fail fast and auto-bypass."""
+    global _PADDLEX_PROBE_DONE, _PADDLEX_DISABLED, _PADDLEX_DISABLE_REASON
+    if os.environ.get("AAH_IVC_SKIP_PADDLEX") == "1":
+        return False
+    with _PDX_MODEL_LOCK:
+        if _PADDLEX_PROBE_DONE:
+            return not _PADDLEX_DISABLED
+        if "paddlex" in sys.modules or os.environ.get("AAH_IVC_SKIP_PADDLEX_PROBE") == "1":
+            _PADDLEX_PROBE_DONE = True
+            _PADDLEX_DISABLED = False
+            return True
+
+        eff_cache = _resolve_official_models_base(paddlex_cache_dir) or paddlex_cache_dir
+        try:
+            probe_timeout = float(
+                timeout_s if timeout_s is not None else (os.environ.get("AAH_IVC_PADDLEX_PROBE_TIMEOUT_S") or 25.0)
+            )
+        except Exception:
+            probe_timeout = 25.0
+        probe_timeout = max(2.0, probe_timeout)
+
+        probe_py = sys.executable
+        if os.name == "nt":
+            con_py = Path(sys.executable).with_name("python.exe")
+            if con_py.is_file():
+                probe_py = str(con_py)
+
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
+        env["AAH_IVC_SKIP_PADDLEX_PROBE"] = "1"
+        env["AAH_IVC_ENGINE_DIR"] = str(Path(__file__).resolve().parent)
+        env["AAH_IVC_PROBE_CACHE_DIR"] = str(eff_cache) if eff_cache is not None else ""
+
+        probe_code = (
+            "import os, sys; from pathlib import Path; "
+            "sys.path.insert(0, os.environ['AAH_IVC_ENGINE_DIR']); "
+            "import preprocess; "
+            "c = os.environ.get('AAH_IVC_PROBE_CACHE_DIR') or ''; "
+            "preprocess._get_paddlex_models(Path(c) if c else None)"
+        )
+
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        si = None
+        if os.name == "nt":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+
+        proc: Optional[subprocess.Popen] = None
+        try:
+            proc = subprocess.Popen(
+                [probe_py, "-B", "-c", probe_code],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                creationflags=cflags,
+                startupinfo=si,
+            )
+            rc = proc.wait(timeout=probe_timeout)
+            if rc == 0:
+                _PADDLEX_PROBE_DONE = True
+                _PADDLEX_DISABLED = False
+                _PADDLEX_DISABLE_REASON = ""
+                return True
+            _PADDLEX_PROBE_DONE = True
+            _PADDLEX_DISABLED = True
+            _PADDLEX_DISABLE_REASON = f"probe_exit_{rc}"
+            return False
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            _PADDLEX_PROBE_DONE = True
+            _PADDLEX_DISABLED = True
+            _PADDLEX_DISABLE_REASON = f"probe_timeout_{probe_timeout:.0f}s"
+            return False
+        except Exception as ex:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            _PADDLEX_PROBE_DONE = True
+            _PADDLEX_DISABLED = True
+            _PADDLEX_DISABLE_REASON = f"probe_err_{type(ex).__name__}"
+            return False
+
+
 def _get_paddlex_models(paddlex_cache_dir: Optional[Path]) -> Tuple[object, object]:
     """Load PP-LCNet_x1_0_doc_ori and UVDoc once per process so warm daemon skips reload overhead."""
-    cache_key = str(paddlex_cache_dir or os.environ.get("PADDLE_PDX_CACHE_HOME") or "default")
+    if os.environ.get("AAH_IVC_SKIP_PADDLEX") == "1":
+        raise RuntimeError("PaddleX disabled via AAH_IVC_SKIP_PADDLEX")
+    eff_cache = _resolve_official_models_base(paddlex_cache_dir) or paddlex_cache_dir
+    cache_key = str(eff_cache or os.environ.get("PADDLE_PDX_CACHE_HOME") or "default")
     with _PDX_MODEL_LOCK:
         if cache_key in _PDX_MODELS:
             return _PDX_MODELS[cache_key]
-        if paddlex_cache_dir is not None:
-            paddlex_cache_dir.mkdir(parents=True, exist_ok=True)
-            os.environ["PADDLE_PDX_CACHE_HOME"] = str(paddlex_cache_dir)
+        if eff_cache is not None:
+            eff_cache.mkdir(parents=True, exist_ok=True)
+            os.environ["PADDLE_PDX_CACHE_HOME"] = str(eff_cache)
         os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
+        _install_offline_model_hub_stubs(eff_cache)
         from paddlex import create_model
 
         ori_model = create_model("PP-LCNet_x1_0_doc_ori")
@@ -169,23 +331,28 @@ def orient_image_upright(img_path: Path, dst_path: Path, paddlex_cache_dir: Opti
     img_path = Path(img_path)
     dst_path = Path(dst_path)
     paddlex_cache_dir = Path(paddlex_cache_dir) if paddlex_cache_dir is not None else None
-    img_bgr = load_exif_bgr(str(img_path))
-    ori_model, _ = _get_paddlex_models(paddlex_cache_dir)
-    rot_map = {
-        "0": None,
-        "90": cv2.ROTATE_90_COUNTERCLOCKWISE,
-        "180": cv2.ROTATE_180,
-        "270": cv2.ROTATE_90_CLOCKWISE,
-    }
-    with _PDX_PREDICT_LOCK:
-        ori_res = list(ori_model.predict(str(img_path)))
-    ori_label = str((ori_res[0].get("label_names") or ["0"])[0]) if ori_res else "0"
-    rot_code = rot_map.get(ori_label)
-    if rot_code is None:
+    if not _probe_paddlex_safe(paddlex_cache_dir):
         return img_path
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(dst_path), cv2.rotate(img_bgr, rot_code))
-    return dst_path
+    try:
+        img_bgr = load_exif_bgr(str(img_path))
+        ori_model, _ = _get_paddlex_models(paddlex_cache_dir)
+        rot_map = {
+            "0": None,
+            "90": cv2.ROTATE_90_COUNTERCLOCKWISE,
+            "180": cv2.ROTATE_180,
+            "270": cv2.ROTATE_90_CLOCKWISE,
+        }
+        with _PDX_PREDICT_LOCK:
+            ori_res = list(ori_model.predict(str(img_path)))
+        ori_label = str((ori_res[0].get("label_names") or ["0"])[0]) if ori_res else "0"
+        rot_code = rot_map.get(ori_label)
+        if rot_code is None:
+            return img_path
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(dst_path), cv2.rotate(img_bgr, rot_code))
+        return dst_path
+    except Exception:
+        return img_path
 
 
 def crop_vertical_band(
@@ -277,6 +444,35 @@ def _preprocess_single_page(
     }
 
 
+def _preprocess_single_page_opencv_fallback(
+    idx: int,
+    total: int,
+    page_path: Path,
+    p2_dir: Path,
+    max_side: int,
+    reason: str = "fallback",
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, object]:
+    """Pure OpenCV/PIL P2 preprocessing fallback when PaddleX is disabled or timed out."""
+    if progress_cb:
+        progress_cb(f"Preprocessing page {idx}/{total} (OpenCV P2 fast fallback: {reason})...")
+    img_p0 = load_exif_bgr(str(page_path))
+    img_p1, crop_info = safe_sheet_crop(img_p0)
+    img_clean = normalize_lighting_gentle(img_p1)
+    img_p2 = resize_max_side(img_clean, max_side)
+    p2_path = p2_dir / f"{page_path.stem}_p2.png"
+    cv2.imwrite(str(p2_path), img_p2)
+    return {
+        "raw_page": str(page_path),
+        "p2_path": str(p2_path),
+        "ori_label": "0",
+        "ori_score": 0.0,
+        "crop_info": f"{crop_info}|opencv_fallback({reason})",
+        "p2_shape": list(img_p2.shape[:2]),
+        "prep_mode": "opencv_fallback",
+    }
+
+
 def preprocess_pages_p2(
     raw_pages: List[Path],
     work_dir: Path,
@@ -285,22 +481,48 @@ def preprocess_pages_p2(
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> List[Dict[str, object]]:
     """Run P2 preprocessing (singleton PP-LCNet_x1_0_doc_ori + safe crop + UVDoc dewarp + gentle LAB) per page."""
-    if progress_cb:
-        progress_cb("Loading document orientation & UVDoc dewarping models...")
-    ori_model, unwarp_model = _get_paddlex_models(paddlex_cache_dir)
-
+    global _PADDLEX_PROBE_DONE, _PADDLEX_DISABLED, _PADDLEX_DISABLE_REASON
     p2_dir = work_dir / "preprocessed"
     p2_dir.mkdir(parents=True, exist_ok=True)
     total = len(raw_pages)
+
+    def _run_opencv_fallback_all(reason: str) -> List[Dict[str, object]]:
+        if total <= 1:
+            return [
+                _preprocess_single_page_opencv_fallback(idx, total, pp, p2_dir, max_side, reason, progress_cb)
+                for idx, pp in enumerate(raw_pages, 1)
+            ]
+        with ThreadPoolExecutor(max_workers=min(4, total), thread_name_prefix="PagePrepFallback") as pool:
+            futs = [
+                pool.submit(_preprocess_single_page_opencv_fallback, idx, total, pp, p2_dir, max_side, reason, progress_cb)
+                for idx, pp in enumerate(raw_pages, 1)
+            ]
+            return [f.result() for f in futs]
+
+    if not _probe_paddlex_safe(paddlex_cache_dir):
+        reason = _PADDLEX_DISABLE_REASON or ("skip_flag" if os.environ.get("AAH_IVC_SKIP_PADDLEX") == "1" else "probe_failed")
+        return _run_opencv_fallback_all(reason)
+
+    if progress_cb:
+        progress_cb("Loading document orientation & UVDoc dewarping models...")
+    try:
+        ori_model, unwarp_model = _get_paddlex_models(paddlex_cache_dir)
+    except Exception as ex:
+        with _PDX_MODEL_LOCK:
+            _PADDLEX_PROBE_DONE = True
+            _PADDLEX_DISABLED = True
+            _PADDLEX_DISABLE_REASON = f"load_{type(ex).__name__}"
+        return _run_opencv_fallback_all(_PADDLEX_DISABLE_REASON)
+
+    def _run_paddlex_page_or_fallback(idx: int, pp: Path) -> Dict[str, object]:
+        try:
+            return _preprocess_single_page(idx, total, pp, p2_dir, max_side, ori_model, unwarp_model, progress_cb)
+        except Exception as ex:
+            return _preprocess_single_page_opencv_fallback(idx, total, pp, p2_dir, max_side, f"predict_{type(ex).__name__}", progress_cb)
+
     if total <= 1:
-        return [
-            _preprocess_single_page(idx, total, pp, p2_dir, max_side, ori_model, unwarp_model, progress_cb)
-            for idx, pp in enumerate(raw_pages, 1)
-        ]
+        return [_run_paddlex_page_or_fallback(idx, pp) for idx, pp in enumerate(raw_pages, 1)]
 
     with ThreadPoolExecutor(max_workers=min(4, total), thread_name_prefix="PagePrepChild") as pool:
-        futs = [
-            pool.submit(_preprocess_single_page, idx, total, pp, p2_dir, max_side, ori_model, unwarp_model, progress_cb)
-            for idx, pp in enumerate(raw_pages, 1)
-        ]
+        futs = [pool.submit(_run_paddlex_page_or_fallback, idx, pp) for idx, pp in enumerate(raw_pages, 1)]
         return [f.result() for f in futs]

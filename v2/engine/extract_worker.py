@@ -743,35 +743,104 @@ def main() -> int:
                 }
             ).encode("utf-8")
 
-            done_flag = threading.Event()
-
-            def _heartbeat_poll() -> None:
-                last_stage = ""
-                stage_pct = {"QUEUED": 10, "PREP_QR": 20, "VISUAL_OCR": 45, "CATEGORY_DISPATCH": 70, "PEER_SUBAGENTS": 78, "AUDIT": 85, "SELF_CORRECT": 90, "FINAL_HANDOFF": 96}
-                while not done_flag.wait(12.0):
-                    try:
-                        with urllib.request.urlopen(f"http://127.0.0.1:{port_num}/progress?invoiceId={job_id_unique}", timeout=2) as pr:
-                            if pr.status == 200:
-                                st = json.loads(pr.read().decode("utf-8"))
-                                sg = str(st.get("stage") or "PROCESSING")
-                                if sg != last_stage or True:
-                                    last_stage = sg
-                                    emit_progress(args.progress, stage_pct.get(sg, 50), f"Warm daemon stage: {sg}")
-                    except Exception:
-                        emit_progress(args.progress, 50, "Warm daemon processing queued invoice...")
-
-            hb_thread = threading.Thread(target=_heartbeat_poll, daemon=True) if args.progress else None
-            if hb_thread is not None:
-                hb_thread.start()
             try:
-                req = urllib.request.Request(f"http://127.0.0.1:{port_num}/extract", data=req_body, headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(req, timeout=1800) as resp:
-                    if resp.status == 200:
-                        dres = json.loads(resp.read().decode("utf-8"))
-                        emit_progress(args.progress, 100, f"Done via warm daemon in {dres.get('elapsedSec', 0)}s ({dres.get('engineUsed', '')})")
-                        return True
-            finally:
-                done_flag.set()
+                prep_stall_sec = max(5.0, float(os.environ.get("AAH_IVC_PREP_STALL_SEC") or 60.0))
+            except Exception:
+                prep_stall_sec = 60.0
+            poll_interval = min(5.0, max(0.25, prep_stall_sec / 3.0))
+
+            http_done = threading.Event()
+            http_result: Dict[str, Any] = {"ok": False, "dres": None, "err": None}
+
+            def _post_extract() -> None:
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port_num}/extract",
+                        data=req_body,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=1800) as resp:
+                        if resp.status == 200:
+                            http_result["dres"] = json.loads(resp.read().decode("utf-8"))
+                            http_result["ok"] = True
+                except Exception as exc:
+                    http_result["err"] = exc
+                finally:
+                    http_done.set()
+
+            post_thread = threading.Thread(target=_post_extract, daemon=True)
+            post_thread.start()
+
+            last_stage = ""
+            prep_qr_since: Optional[float] = None
+            active_stages = {"VISUAL_OCR", "CATEGORY_DISPATCH", "PEER_SUBAGENTS", "AUDIT", "SELF_CORRECT", "FINAL_HANDOFF"}
+            stage_pct = {
+                "QUEUED": 10,
+                "PREP_QR": 20,
+                "VISUAL_OCR": 45,
+                "CATEGORY_DISPATCH": 70,
+                "PEER_SUBAGENTS": 78,
+                "AUDIT": 85,
+                "SELF_CORRECT": 90,
+                "FINAL_HANDOFF": 96,
+            }
+
+            while not http_done.wait(poll_interval):
+                sg = last_stage
+                daemon_stage_sec = 0.0
+                prog_ok = False
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port_num}/progress?invoiceId={job_id_unique}", timeout=2) as pr:
+                        if pr.status == 200:
+                            st = json.loads(pr.read().decode("utf-8"))
+                            sg = str(st.get("stage") or "PROCESSING")
+                            daemon_stage_sec = float(st.get("stageElapsedSec") or 0.0)
+                            prog_ok = True
+                except Exception:
+                    prog_ok = False
+
+                now = time.monotonic()
+                if sg == "PREP_QR":
+                    if prep_qr_since is None:
+                        prep_qr_since = now
+                    local_prep_sec = now - prep_qr_since
+                    if max(local_prep_sec, daemon_stage_sec) >= prep_stall_sec:
+                        emit_progress(args.progress, 24, "Warm daemon stalled in PREP_QR (>60s) — auto-bypassing with OpenCV P2 fast recovery...")
+                        try:
+                            daemon_info_file.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        try:
+                            sreq = urllib.request.Request(f"http://127.0.0.1:{port_num}/shutdown", data=b"{}", method="POST")
+                            with urllib.request.urlopen(sreq, timeout=1.0):
+                                pass
+                        except Exception:
+                            pass
+                        os.environ["AAH_IVC_SKIP_PADDLEX"] = "1"
+                        return False
+                elif prog_ok and sg:
+                    prep_qr_since = None
+
+                if prog_ok:
+                    should_emit = (
+                        sg != last_stage
+                        or sg in active_stages
+                        or prep_qr_since is None
+                        or (now - prep_qr_since) < max(5.0, prep_stall_sec - 5.0)
+                    )
+                    last_stage = sg
+                    if should_emit:
+                        emit_progress(args.progress, stage_pct.get(sg, 50), f"Warm daemon stage: {sg}")
+                elif prep_qr_since is None or (now - prep_qr_since) < max(5.0, prep_stall_sec - 5.0):
+                    emit_progress(args.progress, 50, "Warm daemon processing queued invoice...")
+
+            if http_result["err"] is not None:
+                raise http_result["err"]
+            if http_result["ok"]:
+                dres = http_result["dres"] or {}
+                emit_progress(args.progress, 100, f"Done via warm daemon in {dres.get('elapsedSec', 0)}s ({dres.get('engineUsed', '')})")
+                return True
             return False
 
         def _read_live_port() -> int:
@@ -805,7 +874,7 @@ def main() -> int:
                             if pw.is_file():
                                 daemon_py = str(pw)
                         dcmd = [
-                            daemon_py, str(Path(__file__).resolve()),
+                            daemon_py, "-B", str(Path(__file__).resolve()),
                             "--daemon", "--idle-timeout", str(args.idle_timeout),
                             "--cache-dir", str(cache_dir),
                             "--threads", str(args.threads),
@@ -828,11 +897,14 @@ def main() -> int:
                             si = subprocess.STARTUPINFO()
                             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                             si.wShowWindow = 0  # SW_HIDE
+                        daemon_env = dict(os.environ)
+                        daemon_env["PYTHONDONTWRITEBYTECODE"] = "1"
                         subprocess.Popen(
                             dcmd,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                             stdin=subprocess.DEVNULL,
+                            env=daemon_env,
                             creationflags=cflags,
                             startupinfo=si,
                             close_fds=True,

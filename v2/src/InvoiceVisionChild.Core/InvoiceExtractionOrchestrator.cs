@@ -84,6 +84,8 @@ public static class InvoiceExtractionOrchestrator
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+        psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
+        psi.ArgumentList.Add("-B");
         psi.ArgumentList.Add("-u");
         psi.ArgumentList.Add(runtime.WorkerScript);
         foreach (var file in resolvedFiles)

@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-WORKER_VERSION = "2.9.6"
+WORKER_VERSION = "2.9.7"
 
 
 def _probe_machine_specs() -> Dict[str, Any]:

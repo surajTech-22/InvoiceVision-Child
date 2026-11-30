@@ -142,6 +142,7 @@ class InvoiceStageTracker:
                 "passCount": 1,
                 "cacheHit": False,
                 "startedAt": time.perf_counter(),
+                "stageEnteredAt": time.perf_counter(),
                 "stageHistory": [{"stage": "QUEUED", "ts": round(time.time(), 3)}],
                 "error": "",
             }
@@ -152,6 +153,7 @@ class InvoiceStageTracker:
             if not st:
                 return
             st["stage"] = stage
+            st["stageEnteredAt"] = time.perf_counter()
             entry: Dict[str, Any] = {"stage": stage, "ts": round(time.time(), 3)}
             if detail:
                 entry.update(detail)
@@ -223,8 +225,20 @@ class InvoiceStageTracker:
     def snapshot(self, invoice_id: str) -> Dict[str, Any]:
         with self._lock:
             st = self._states.get(invoice_id)
-            return dict(st) if st else {}
+            if not st:
+                return {}
+            snap = dict(st)
+            entered = float(st.get("stageEnteredAt") or st.get("startedAt") or time.perf_counter())
+            snap["stageElapsedSec"] = round(max(0.0, time.perf_counter() - entered), 2)
+            return snap
 
     def all_snapshots(self) -> Dict[str, Dict[str, Any]]:
         with self._lock:
-            return {k: dict(v) for k, v in self._states.items()}
+            now = time.perf_counter()
+            out: Dict[str, Dict[str, Any]] = {}
+            for k, st in self._states.items():
+                snap = dict(st)
+                entered = float(st.get("stageEnteredAt") or st.get("startedAt") or now)
+                snap["stageElapsedSec"] = round(max(0.0, now - entered), 2)
+                out[k] = snap
+            return out

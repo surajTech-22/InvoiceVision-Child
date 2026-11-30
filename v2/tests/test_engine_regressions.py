@@ -1465,7 +1465,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.9.6")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.9.7")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -1661,6 +1661,83 @@ class EngineRegressionTests(unittest.TestCase):
             "audit": {"row_count": 0, "fully_balanced": False, "blocking_issues": []},
         }
         self.assertFalse(is_partial_continuation_payload(single_page_1of1_pl))
+
+    def test_v297_paddlex_offline_stubs_probe_fallback_and_stage_elapsed(self) -> None:
+        import os
+        import sys
+        import tempfile
+        import time
+        from unittest import mock
+        from PIL import Image
+        import agent_bus
+        import preprocess
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_path = Path(td)
+            pdx_root = td_path / "paddlex"
+            for mname in ("PP-LCNet_x1_0_doc_ori", "UVDoc"):
+                mdir = pdx_root / "official_models" / mname
+                mdir.mkdir(parents=True, exist_ok=True)
+                (mdir / "inference.pdiparams").write_bytes(b"weights")
+
+            # 1. Offline hub stubs install cleanly in memory without touching disk .pyc files
+            saved_mods = {k: sys.modules.get(k) for k in ("huggingface_hub", "modelscope", "aistudio_sdk", "aistudio_sdk.snapshot_download")}
+            try:
+                for k in saved_mods:
+                    sys.modules.pop(k, None)
+                self.assertTrue(preprocess._install_offline_model_hub_stubs(pdx_root))
+                self.assertIn("modelscope", sys.modules)
+                self.assertIn("aistudio_sdk", sys.modules)
+                self.assertIn("huggingface_hub", sys.modules)
+                self.assertIsNone(getattr(sys.modules["modelscope"], "__file__", None))
+                with self.assertRaises(RuntimeError):
+                    sys.modules["modelscope"].snapshot_download("repo")
+            finally:
+                for k, v in saved_mods.items():
+                    if v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = v
+
+            # 2. AAH_IVC_SKIP_PADDLEX=1 and failed preflight probe both fall back cleanly to OpenCV P2 <= 1536px
+            raw_img = td_path / "page_001.png"
+            Image.new("RGB", (1800, 2400), color=(250, 250, 250)).save(raw_img)
+
+            saved_env = os.environ.get("AAH_IVC_SKIP_PADDLEX")
+            saved_probe = (preprocess._PADDLEX_PROBE_DONE, preprocess._PADDLEX_DISABLED, preprocess._PADDLEX_DISABLE_REASON)
+            try:
+                os.environ["AAH_IVC_SKIP_PADDLEX"] = "1"
+                recs_skip = preprocess.preprocess_pages_p2([raw_img], td_path / "work_skip", paddlex_cache_dir=pdx_root, max_side=1536)
+                self.assertEqual(len(recs_skip), 1)
+                self.assertEqual(recs_skip[0]["prep_mode"], "opencv_fallback")
+                self.assertTrue(Path(str(recs_skip[0]["p2_path"])).is_file())
+                self.assertLessEqual(max(recs_skip[0]["p2_shape"]), 1536)
+
+                os.environ.pop("AAH_IVC_SKIP_PADDLEX", None)
+                with mock.patch.object(preprocess, "_probe_paddlex_safe", return_value=False):
+                    recs_probe = preprocess.preprocess_pages_p2([raw_img], td_path / "work_probe", paddlex_cache_dir=pdx_root, max_side=1536)
+                self.assertEqual(len(recs_probe), 1)
+                self.assertEqual(recs_probe[0]["prep_mode"], "opencv_fallback")
+                self.assertTrue(Path(str(recs_probe[0]["p2_path"])).is_file())
+                self.assertLessEqual(max(recs_probe[0]["p2_shape"]), 1536)
+            finally:
+                if saved_env is None:
+                    os.environ.pop("AAH_IVC_SKIP_PADDLEX", None)
+                else:
+                    os.environ["AAH_IVC_SKIP_PADDLEX"] = saved_env
+                preprocess._PADDLEX_PROBE_DONE, preprocess._PADDLEX_DISABLED, preprocess._PADDLEX_DISABLE_REASON = saved_probe
+
+        # 3. Stage tracker tracks stageElapsedSec and resets on transition
+        tracker = agent_bus.InvoiceStageTracker()
+        tracker.register("INV-1", "INV-1", ["page_001.png"])
+        tracker.transition("INV-1", "PREP_QR")
+        time.sleep(0.05)
+        snap1 = tracker.snapshot("INV-1")
+        self.assertGreaterEqual(snap1["stageElapsedSec"], 0.03)
+        tracker.transition("INV-1", "VISUAL_OCR")
+        snap2 = tracker.snapshot("INV-1")
+        self.assertEqual(snap2["stage"], "VISUAL_OCR")
+        self.assertLess(snap2["stageElapsedSec"], snap1["stageElapsedSec"])
 
 
 if __name__ == "__main__":
