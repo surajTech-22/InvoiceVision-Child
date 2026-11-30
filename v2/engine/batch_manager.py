@@ -47,7 +47,7 @@ from hybrid_merger import (
     is_partial_continuation_payload,
     should_attempt_stage25_text_ai,
 )
-from preprocess import configure_isolated_paddlex, crop_footer_strip, orient_image_upright, preprocess_pages_p2, render_input_to_images
+from preprocess import configure_isolated_paddlex, crop_footer_strip, crop_vertical_band, orient_image_upright, preprocess_pages_p2, render_input_to_images
 from qr_decode import decode_qr_from_image
 from supplier_memory import apply_supplier_memory
 
@@ -128,6 +128,7 @@ class ManagerAgent:
         self._prep_job_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="PrepJob")
         self._prep_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="PrepQRChild")
         self._ocr_job_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="OCRJob")
+        self._cache_ocr_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="CacheOCRJob")
         self._ocr_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="VisualOCRChild")
         self.pool = ThreadPoolExecutor(max_workers=max(2, subagent_workers), thread_name_prefix="SubAgent")
         self._audit_pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="AuditChild")
@@ -188,7 +189,7 @@ class ManagerAgent:
             q.put(None)
         for t in self._threads:
             t.join(timeout=15)
-        for p in (self._prep_job_pool, self._prep_pool, self._ocr_job_pool, self._ocr_pool, self.pool, self._audit_pool):
+        for p in (self._prep_job_pool, self._prep_pool, self._ocr_job_pool, self._cache_ocr_pool, self._ocr_pool, self.pool, self._audit_pool):
             p.shutdown(wait=True)
         self._close_ocr_session()
         self._close_text_session()
@@ -435,7 +436,8 @@ class ManagerAgent:
 
             src_meta, page_shas, all_cached = fut_probe.result()
             has_cached_override = bool(job.cached_ocr_json and Path(job.cached_ocr_json).is_file())
-            if all_cached or has_cached_override:
+            all_cached_ready = bool(all_cached or has_cached_override)
+            if all_cached_ready:
                 # Cache hits or explicit cached OCR don't need UVDoc dewarping; keep rendered pages cleanly
                 prep_records = [{"raw_page": str(p), "p2_path": str(p), "skipped_cached": True} for p in raw_pages]
                 p2_paths = list(raw_pages)
@@ -460,6 +462,7 @@ class ManagerAgent:
                     "p2_paths": p2_paths,
                     "page_shas": page_shas,
                     "qr_info": qr_info,
+                    "all_cached_ready": all_cached_ready,
                 }
             )
             self._q_ocr.put(pkt)
@@ -490,8 +493,8 @@ class ManagerAgent:
             srv = self._ensure_ocr_session(log_dir)
             try:
                 res = srv.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
-            except Exception:
-                if not isinstance(srv, RemoteLlamaSession):
+            except Exception as ex:
+                if not (isinstance(srv, RemoteLlamaSession) and _should_fallback_to_local_cpu(ex, self.cache_dir)):
                     raise
                 srv = self._ensure_local_ocr_session(log_dir)
                 res = srv.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
@@ -509,25 +512,30 @@ class ManagerAgent:
         )
         return {"idx": idx, "text": txt, "finish_reason": fr, "truncated": tr, "cached": False}
 
-    def repair_footer_strip(
+    def repair_vertical_band(
         self,
         invoice_id: str,
         p2_img_path: Path,
         work_dir: Path,
         top_ratio: float = 0.48,
+        bottom_ratio: float = 1.0,
         max_tokens: int = 1200,
         prompt: Optional[str] = None,
-        child_name: str = "visual_ocr_footer_strip_child",
+        child_name: str = "visual_ocr_band_child",
     ) -> str:
-        """Spawn a fast targeted Stage-2 child OCR call on a bottom footer strip."""
+        """Spawn a targeted Stage-2 child OCR call on a vertical crop band."""
         t0 = time.perf_counter()
-        tag = f"{int(round(top_ratio * 100))}"
+        tag = f"{int(round(top_ratio * 100))}_{int(round(bottom_ratio * 100))}"
         src_img = p2_img_path
         if src_img.parent.name != "preprocessed":
             up_path = work_dir / "preprocessed" / f"{p2_img_path.stem}_upright.png"
             src_img = orient_image_upright(p2_img_path, up_path, paddlex_cache_dir=self.paddlex_cache)
-        strip_path = work_dir / "preprocessed" / f"{p2_img_path.stem}_footer_strip_{tag}.png"
-        cropped = crop_footer_strip(src_img, strip_path, top_ratio=top_ratio)
+        band_path = work_dir / "preprocessed" / f"{p2_img_path.stem}_band_{tag}.png"
+        cropped = (
+            crop_footer_strip(src_img, band_path, top_ratio=top_ratio)
+            if bottom_ratio >= 0.999
+            else crop_vertical_band(src_img, band_path, top_ratio=top_ratio, bottom_ratio=bottom_ratio)
+        )
         eff_prompt = prompt or "Extract the tax breakdown table, CGST, SGST, IGST, round off, grand total, and amount in words from this invoice bottom section."
         with self._lighton_inference_slot():
             srv = self._ensure_ocr_session(work_dir / "logs")
@@ -538,8 +546,8 @@ class ManagerAgent:
                     max_tokens=max_tokens,
                     timeout_s=180,
                 )
-            except Exception:
-                if not isinstance(srv, RemoteLlamaSession):
+            except Exception as ex:
+                if not (isinstance(srv, RemoteLlamaSession) and _should_fallback_to_local_cpu(ex, self.cache_dir)):
                     raise
                 srv = self._ensure_local_ocr_session(work_dir / "logs")
                 res = srv.chat_image_stream(
@@ -554,14 +562,37 @@ class ManagerAgent:
             "VISUAL_OCR",
             child_name,
             (time.perf_counter() - t0) * 1000.0,
-            detail={"chars": len(txt), "finishReason": res.get("finish_reason", ""), "topRatio": top_ratio},
+            detail={"chars": len(txt), "finishReason": res.get("finish_reason", ""), "topRatio": top_ratio, "bottomRatio": bottom_ratio},
         )
         return txt
 
+    def repair_footer_strip(
+        self,
+        invoice_id: str,
+        p2_img_path: Path,
+        work_dir: Path,
+        top_ratio: float = 0.48,
+        max_tokens: int = 1200,
+        prompt: Optional[str] = None,
+        child_name: str = "visual_ocr_footer_strip_child",
+    ) -> str:
+        """Spawn a fast targeted Stage-2 child OCR call on a bottom footer strip."""
+        return self.repair_vertical_band(
+            invoice_id,
+            p2_img_path,
+            work_dir,
+            top_ratio=top_ratio,
+            bottom_ratio=1.0,
+            max_tokens=max_tokens,
+            prompt=prompt,
+            child_name=child_name,
+        )
+
     def _ocr_one_job(self, pkt: Dict[str, Any]) -> None:
         job: BatchJob = pkt["job"]
-        self._bill_pipeline_sem.acquire()
-        pkt["holds_bill_sem"] = True
+        if not pkt.get("all_cached_ready"):
+            self._bill_pipeline_sem.acquire()
+            pkt["holds_bill_sem"] = True
         try:
             self.tracker.transition(job.invoice_id, "VISUAL_OCR")
             p2_paths: List[Path] = pkt["p2_paths"]
@@ -625,7 +656,8 @@ class ManagerAgent:
             pkt = self._q_ocr.get()
             if pkt is None:
                 break
-            self._ocr_job_pool.submit(self._ocr_one_job, pkt)
+            target_pool = self._cache_ocr_pool if pkt.get("all_cached_ready") else self._ocr_job_pool
+            target_pool.submit(self._ocr_one_job, pkt)
 
     # ---------------- Stage 3: Dynamic Category Dispatcher + Reusable Sub-Agent Pool ----------------
     def _run_category_wave(self, ctx: InvoiceWorkContext, categories: List[str], directives: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
@@ -732,11 +764,13 @@ class ManagerAgent:
                     and not audit.get("truncated")
                     and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_low))
                 )
+                has_rep_loop = any("repetition_loop" in str(fr).lower() for fr in (pkt.get("finish_reasons") or []))
                 if (
                     not audit.get("fully_balanced")
                     and not is_page1_cont
                     and (
                         is_trunc
+                        or has_rep_loop
                         or audit.get("truncated")
                         or "printed grand total" in issues_low
                         or "truncated mid-table" in issues_low
@@ -745,18 +779,50 @@ class ManagerAgent:
                     and pkt.get("p2_paths")
                     and not pkt.get("cache_hit")
                 ):
-                    footer_txt = self.repair_footer_strip(job.invoice_id, Path(pkt["p2_paths"][-1]), Path(job.work_dir), max_tokens=1800)
-                    if footer_txt.strip():
-                        clean_ft = re.sub(r"<(?:/?t[rdh]|/?tbody|/?thead|/?table)[^>]*$", "", footer_txt.strip(), flags=re.IGNORECASE).strip()
+                    target_img = Path(pkt["p2_paths"][-1])
+                    if (is_trunc or has_rep_loop) and len(ctx.canonical.get("rows") or []) <= 1:
+                        recovered_parts = [
+                            self.repair_vertical_band(
+                                job.invoice_id,
+                                target_img,
+                                Path(job.work_dir),
+                                top_ratio=0.20,
+                                bottom_ratio=0.72,
+                                max_tokens=2200,
+                                prompt="Extract all item rows and table columns accurately from this invoice table section.",
+                                child_name="visual_ocr_items_band_child",
+                            ),
+                            self.repair_vertical_band(
+                                job.invoice_id,
+                                target_img,
+                                Path(job.work_dir),
+                                top_ratio=0.56,
+                                bottom_ratio=1.00,
+                                max_tokens=1800,
+                                prompt="Extract the remaining item rows, Gross/GST Totals, tax summary, grand total, and page number from this invoice bottom section.",
+                                child_name="visual_ocr_footer_band_child",
+                            ),
+                        ]
+                    else:
+                        recovered_parts = [self.repair_footer_strip(job.invoice_id, target_img, Path(job.work_dir), max_tokens=1800)]
+
+                    cleaned_parts: List[str] = []
+                    for part_txt in recovered_parts:
+                        if not str(part_txt or "").strip():
+                            continue
+                        clean_ft = re.sub(r"<(?:/?t[rdh]|/?tbody|/?thead|/?table)[^>]*$", "", part_txt.strip(), flags=re.IGNORECASE).strip()
                         if clean_ft.lower().count("<table") > clean_ft.lower().count("</table>"):
                             clean_ft += "</table>"
-                        # Close unclosed partial table if needed and append recovered footer block
+                        cleaned_parts.append(clean_ft)
+
+                    if cleaned_parts:
                         base_txt = ctx.raw_ocr_text or ""
                         if base_txt.lower().count("<table") > base_txt.lower().count("</table>"):
                             base_txt += "</table>\n\n"
-                        ctx.raw_ocr_text = base_txt + "\n\n" + clean_ft
+                        joined_recovery = "\n\n".join(cleaned_parts)
+                        ctx.raw_ocr_text = base_txt + "\n\n" + joined_recovery
                         if ctx.page_texts:
-                            ctx.page_texts[-1] = (ctx.page_texts[-1] or "") + "\n\n" + clean_ft
+                            ctx.page_texts[-1] = (ctx.page_texts[-1] or "") + "\n\n" + joined_recovery
                         pkt["ocr_truncated"] = False
                         is_trunc = False
                         initialize_base_parse(ctx)

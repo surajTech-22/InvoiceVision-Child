@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-WORKER_VERSION = "2.9.5"
+WORKER_VERSION = "2.9.6"
 
 
 def _probe_machine_specs() -> Dict[str, Any]:
@@ -150,6 +150,7 @@ class SingleSlotGpuSupervisor:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.lock = threading.Lock()
+        self.state_lock = threading.Lock()
         self.active_role: str = ""
         self.active_port: int = 0
         self.active_proc: Optional[subprocess.Popen] = None
@@ -157,20 +158,24 @@ class SingleSlotGpuSupervisor:
         self.active_log_file = None
         self.last_used: float = time.monotonic()
         self.busy_requests: int = 0
+        self.swapping: bool = False
+        self.target_role: str = ""
         self.log_dir = Path(args.log_dir).resolve()
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.machine_specs: Dict[str, Any] = _probe_machine_specs()
 
     def _stop_current_locked(self) -> None:
-        if self.active_proc is not None and self.active_proc.poll() is None:
-            print(f"[GPU Worker] Unloading '{self.active_role}' (pid={self.active_proc.pid})...", flush=True)
-            self.active_proc.terminate()
+        proc = self.active_proc
+        role = self.active_role
+        if proc is not None and proc.poll() is None:
+            print(f"[GPU Worker] Unloading '{role}' (pid={proc.pid})...", flush=True)
+            proc.terminate()
             try:
-                self.active_proc.wait(timeout=8)
+                proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
-                self.active_proc.kill()
+                proc.kill()
                 try:
-                    self.active_proc.wait(timeout=4)
+                    proc.wait(timeout=4)
                 except Exception:
                     pass
         if self.active_log_file is not None:
@@ -185,9 +190,10 @@ class SingleSlotGpuSupervisor:
             except Exception:
                 pass
             self.active_job = None
-        self.active_proc = None
-        self.active_role = ""
-        self.active_port = 0
+        with self.state_lock:
+            self.active_proc = None
+            self.active_role = ""
+            self.active_port = 0
 
     def _role_cmd(self, role: str, port: int) -> tuple[list[str], Path]:
         if role == "qwen":
@@ -229,71 +235,87 @@ class SingleSlotGpuSupervisor:
     def ensure_role(self, role: str) -> int:
         norm_role = "qwen" if str(role or "").strip().lower() in ("qwen", "vision", "text") else "ocr"
         with self.lock:
-            self.last_used = time.monotonic()
-            if (
-                self.active_role == norm_role
-                and self.active_proc is not None
-                and self.active_proc.poll() is None
-                and self.active_port > 0
-            ):
-                return self.active_port
-            self._stop_current_locked()
-            port = free_local_port()
-            cmd, model = self._role_cmd(norm_role, port)
-            log_path = self.log_dir / f"gpu_{norm_role}_{model.stem}.log"
-            self.active_log_file = open(log_path, "w", encoding="utf-8", errors="replace")
-            print(f"[GPU Worker] Loading '{norm_role}' ({model.name}) on 127.0.0.1:{port}...", flush=True)
-            cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            self.active_proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=self.active_log_file,
-                stderr=subprocess.STDOUT,
-                creationflags=cflags,
-            )
-            self.active_job = attach_kill_on_close(self.active_proc.pid)
-            self.active_role = norm_role
-            self.active_port = port
+            with self.state_lock:
+                self.last_used = time.monotonic()
+                if (
+                    self.active_role == norm_role
+                    and self.active_proc is not None
+                    and self.active_proc.poll() is None
+                    and self.active_port > 0
+                ):
+                    return self.active_port
+                self.swapping = True
+                self.target_role = norm_role
+            try:
+                self._stop_current_locked()
+                port = free_local_port()
+                cmd, model = self._role_cmd(norm_role, port)
+                log_path = self.log_dir / f"gpu_{norm_role}_{model.stem}.log"
+                self.active_log_file = open(log_path, "w", encoding="utf-8", errors="replace")
+                print(f"[GPU Worker] Loading '{norm_role}' ({model.name}) on 127.0.0.1:{port}...", flush=True)
+                cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=self.active_log_file,
+                    stderr=subprocess.STDOUT,
+                    creationflags=cflags,
+                )
+                self.active_job = attach_kill_on_close(proc.pid)
+                with self.state_lock:
+                    self.active_proc = proc
+                    self.active_role = norm_role
+                    self.active_port = port
 
-            deadline = time.time() + 120
-            while time.time() < deadline:
-                if self.active_proc.poll() is not None:
-                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
-                    rc = self.active_proc.returncode
-                    self._stop_current_locked()
-                    raise RuntimeError(f"GPU llama-server exited early ({rc}):\n{tail}")
-                try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
-                        if resp.status == 200:
-                            self.last_used = time.monotonic()
-                            print(f"[GPU Worker] '{norm_role}' ready on port {port}.", flush=True)
-                            return port
-                except Exception:
-                    pass
-                time.sleep(0.35)
-            self._stop_current_locked()
-            raise TimeoutError(f"GPU llama-server health timeout for role={norm_role}")
+                deadline = time.time() + 120
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                        rc = proc.returncode
+                        self._stop_current_locked()
+                        raise RuntimeError(f"GPU llama-server exited early ({rc}):\n{tail}")
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+                            if resp.status == 200:
+                                with self.state_lock:
+                                    self.last_used = time.monotonic()
+                                print(f"[GPU Worker] '{norm_role}' ready on port {port}.", flush=True)
+                                return port
+                    except Exception:
+                        pass
+                    time.sleep(0.35)
+                self._stop_current_locked()
+                raise TimeoutError(f"GPU llama-server health timeout for role={norm_role}")
+            finally:
+                with self.state_lock:
+                    self.swapping = False
+                    self.target_role = ""
 
     def maybe_unload_idle(self, idle_sec: float) -> None:
         if idle_sec <= 0:
             return
         with self.lock:
-            if (
-                self.active_proc is not None
-                and self.busy_requests == 0
-                and (time.monotonic() - self.last_used) >= idle_sec
-            ):
+            with self.state_lock:
+                should_unload = (
+                    self.active_proc is not None
+                    and self.busy_requests == 0
+                    and (time.monotonic() - self.last_used) >= idle_sec
+                )
+            if should_unload:
                 self._stop_current_locked()
 
     def status_snapshot(self) -> Dict[str, Any]:
-        with self.lock:
-            alive = bool(self.active_proc is not None and self.active_proc.poll() is None)
+        with self.state_lock:
+            proc = self.active_proc
+            alive = bool(proc is not None and proc.poll() is None)
             snap = {
                 "ok": True,
                 "workerVersion": WORKER_VERSION,
                 "activeRole": self.active_role if alive else "",
-                "activePid": self.active_proc.pid if (alive and self.active_proc) else None,
+                "activePid": proc.pid if (alive and proc) else None,
                 "busyRequests": self.busy_requests,
+                "swapping": self.swapping,
+                "targetRole": self.target_role if self.swapping else "",
                 "ocrModelReady": Path(self.args.lighton_model).is_file(),
                 "qwenModelReady": Path(self.args.qwen_model).is_file() and Path(self.args.qwen_mmproj).is_file(),
                 "llamaServerFound": Path(self.args.llama_server).is_file(),
@@ -420,7 +442,7 @@ def main() -> int:
                 req_json = json.loads(raw.decode("utf-8"))
                 role = str(req_json.pop("model_role", "ocr") or "ocr")
                 with infer_serialize:
-                    with sup.lock:
+                    with sup.state_lock:
                         sup.busy_requests += 1
                     try:
                         port = sup.ensure_role(role)
@@ -461,7 +483,7 @@ def main() -> int:
                         finally:
                             conn.close()
                     finally:
-                        with sup.lock:
+                        with sup.state_lock:
                             sup.busy_requests = max(0, sup.busy_requests - 1)
                             sup.last_used = time.monotonic()
             except Exception as ex:

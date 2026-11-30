@@ -831,10 +831,14 @@ def build_few_shot_prompt_hint(
     client_gstin: str = "",
     raw_text: str = "",
 ) -> str:
+    def _scrub_hint_numbers(text_val: str) -> str:
+        s = re.sub(r"\b\d+(?:\.\d{1,2})\b", "<amt>", str(text_val or ""))
+        return re.sub(r"\b[A-Z0-9/-]*\d{3,}[A-Z0-9/-]*\b", "<id>", s)[:140]
+
     lines: List[str] = []
     profile = lookup_supplier_profile(db_path, seller_gstin, seller_name, client_gstin=client_gstin)
     if profile is not None:
-        lines.append("\nLearned Supplier Memory (apply only when consistent with the printed bill):")
+        lines.append("\nLearned Supplier Memory (layout/tax rules ONLY — read ALL invoice numbers, dates, and amounts strictly from the current bill):")
         lines.append(f"- Verified Seller: {profile['canonicalName']} (GSTIN: {profile['gstin']}, confirmed {profile['confirmedCount']}x)")
         if profile.get("taxInclusiveHint"):
             lines.append("- Note: supplier prices are often printed inclusive of GST; back-calculate Taxable before GST.")
@@ -844,8 +848,12 @@ def build_few_shot_prompt_hint(
             lines.append(f"- Verified HSN GST rates: {pairs}")
         ex = profile.get("bestExample") or {}
         if ex.get("rows"):
-            ex_json = json.dumps(ex, ensure_ascii=False, separators=(",", ":"))
-            lines.append(f"- Prior verified JSON pattern: {ex_json[:380]}")
+            row_patterns = []
+            for rx in (ex.get("rows") or [])[:3]:
+                if isinstance(rx, dict):
+                    row_patterns.append({"hsnSac": str(rx.get("hsnSac") or ""), "gstRate": rx.get("gstRate", 0)})
+            if row_patterns:
+                lines.append(f"- Prior HSN/rate structure pattern: {json.dumps({'rowPatterns': row_patterns}, ensure_ascii=False, separators=(',', ':'))[:260]}")
 
     try:
         from ai_self_learning import lookup_layout_rules
@@ -862,18 +870,31 @@ def build_few_shot_prompt_hint(
                 lines.append("\nLearned Layout & Corrections Memory:")
             lines.append(f"- Learned layout rules ({layout_ctx.get('matchType')}): {json.dumps(layout_ctx['rules'], ensure_ascii=False)[:320]}")
         for corr in (layout_ctx.get("recentCorrections") or [])[:3]:
+            fld = str(corr.get("field") or "").strip()
+            if fld.lower() in ("invoicenumber", "invoiceno", "invoicedate", "invoicetotal", "taxabletotal", "cgsttotal", "sgsttotal", "igsttotal", "roundoff"):
+                continue
             if not lines:
                 lines.append("\nLearned Layout & Corrections Memory:")
-            lines.append(f"- Prior user correction ({corr.get('field', '')}): {corr.get('from', '')} -> {corr.get('to', '')}")
+            lines.append(f"- Prior structural correction ({fld}): {_scrub_hint_numbers(corr.get('from', ''))} -> {_scrub_hint_numbers(corr.get('to', ''))}")
         for sim in (layout_ctx.get("similarExamples") or [])[:2]:
+            summary_src = sim.get("resolvedSummary") if isinstance(sim.get("resolvedSummary"), dict) else {}
+            safe_summary = {
+                k: v for k, v in summary_src.items()
+                if k not in ("invoiceNumber", "invoiceNo", "invoiceDate", "invoiceTotal", "taxableTotal", "cgstTotal", "sgstTotal", "igstTotal", "cessTotal", "creditNoteTotal", "roundOff", "rows")
+            }
+            if not safe_summary:
+                continue
             if not lines:
                 lines.append("\nLearned Layout & Corrections Memory:")
             lines.append(
-                f"- Similar resolved invoice ({sim.get('supplierGstin')} inv={sim.get('invoiceNumber')} sim={sim.get('similarity')}): "
-                + json.dumps(sim.get("resolvedSummary") or {}, ensure_ascii=False)[:240]
+                f"- Similar layout profile ({sim.get('supplierGstin')} sim={sim.get('similarity')}): "
+                + json.dumps(safe_summary, ensure_ascii=False)[:240]
             )
     except Exception:
         pass
+
+    if lines:
+        lines.append("- STRICT: NEVER copy any prior invoice number, date, or rupee amounts; read all values only from the current bill.")
 
     text = "\n".join(lines)
     return text[:1600]

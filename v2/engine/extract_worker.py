@@ -244,7 +244,13 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
         final_raw = ""
 
     def _is_partial_continuation_scan(raw_txt: str, canon_obj: Optional[Dict[str, Any]], aud_obj: Dict[str, Any], pg_cnt: int) -> bool:
-        if pg_cnt > 1 or not canon_obj or aud_obj.get("row_count", 0) <= 0:
+        if pg_cnt > 1 or not canon_obj:
+            return False
+        if re.search(r"\bpage\s*[1-9]\s*(?:of|/)\s*[2-9]\b", raw_txt, re.IGNORECASE) and (
+            aud_obj.get("row_count", 0) == 0 or not aud_obj.get("fully_balanced")
+        ):
+            return True
+        if aud_obj.get("row_count", 0) <= 0:
             return False
         inv_tot_v = float(canon_obj.get("invoiceTotal") or 0.0)
         tx_tax_v = float(canon_obj.get("taxableTotal") or 0.0) + float(canon_obj.get("cgstTotal") or 0.0) + float(canon_obj.get("sgstTotal") or 0.0) + float(canon_obj.get("igstTotal") or 0.0)

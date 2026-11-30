@@ -188,19 +188,30 @@ def orient_image_upright(img_path: Path, dst_path: Path, paddlex_cache_dir: Opti
     return dst_path
 
 
-def crop_footer_strip(p2_img_path: Path, dst_path: Path, top_ratio: float = 0.50) -> Path:
-    """Create a zoomed footer crop for fast Stage-2 targeted footer/total recovery."""
+def crop_vertical_band(
+    p2_img_path: Path,
+    dst_path: Path,
+    top_ratio: float = 0.0,
+    bottom_ratio: float = 1.0,
+) -> Path:
+    """Create an oriented vertical band crop between top_ratio and bottom_ratio for targeted OCR recovery."""
     p2_img_path = Path(p2_img_path)
     dst_path = Path(dst_path)
     img = cv2.imread(str(p2_img_path))
     if img is None:
         return p2_img_path
     h, w = img.shape[:2]
-    y0 = max(0, min(h - 120, int(h * top_ratio)))
-    crop = img[y0:h, 0:w]
+    y0 = max(0, min(h - 120, int(h * max(0.0, top_ratio))))
+    y1 = max(y0 + 120, min(h, int(h * min(1.0, bottom_ratio))))
+    crop = img[y0:y1, 0:w]
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(dst_path), crop)
     return dst_path
+
+
+def crop_footer_strip(p2_img_path: Path, dst_path: Path, top_ratio: float = 0.50) -> Path:
+    """Create a zoomed footer crop for fast Stage-2 targeted footer/total recovery."""
+    return crop_vertical_band(p2_img_path, dst_path, top_ratio=top_ratio, bottom_ratio=1.0)
 
 
 def _preprocess_single_page(

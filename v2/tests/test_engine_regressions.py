@@ -1455,6 +1455,9 @@ class EngineRegressionTests(unittest.TestCase):
         if str(gpu_dir) not in sys.path:
             sys.path.insert(0, str(gpu_dir))
         import gpu_worker_server
+        import argparse
+        import threading
+        import time
 
         specs = gpu_worker_server._probe_machine_specs()
         self.assertTrue(bool(specs.get("hostName")))
@@ -1462,6 +1465,202 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.9.6")
+
+        # Verify status_snapshot() never blocks on sup.lock during VRAM swap
+        ns = argparse.Namespace(
+            llama_server="llama-server.exe",
+            lighton_model="ocr.gguf",
+            lighton_mmproj="ocr_mm.gguf",
+            qwen_model="qwen.gguf",
+            qwen_mmproj="qwen_mm.gguf",
+            ocr_ctx=12288,
+            qwen_ctx=8192,
+            ocr_ngl=99,
+            qwen_ngl=99,
+            threads=8,
+            idle_unload_sec=180.0,
+            log_dir=str(Path(__file__).resolve().parent),
+        )
+        sup = gpu_worker_server.SingleSlotGpuSupervisor(ns)
+        sup.lock.acquire()
+        try:
+            with sup.state_lock:
+                sup.swapping = True
+                sup.target_role = "qwen"
+            t0 = time.perf_counter()
+            snap = sup.status_snapshot()
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 0.2)
+            self.assertTrue(snap["swapping"])
+            self.assertEqual(snap["targetRole"], "qwen")
+        finally:
+            sup.lock.release()
+
+    def test_v296_queue_failure_regressions_and_memory_sanitization(self) -> None:
+        import json
+        import tempfile
+        from gst_parser import parse_document_text_to_canonical
+        from hybrid_merger import is_partial_continuation_payload
+        from supplier_memory import build_few_shot_prompt_hint, record_supplier_learning
+
+        # 1. W108613G26006696: stray blank <td> after CGST 2.5 shifts SGST & Total right
+        sk_html = """
+        <p>S K AGENCIES GSTIN: 29ACVPA2511P1Z7</p>
+        <p>BALAJI TRADING CO GSTIN: 29ABZPB5530G1ZE</p>
+        <p>Bill No: W108613G26006696 Bill Date: 16-10-2026</p>
+        <table>
+          <thead><tr><th>S.No</th><th>Item</th><th>HSN</th><th>MRP</th><th>Qty</th><th>UOM</th><th>Rate</th><th>Free</th><th>Psch</th><th>Ssch</th><th>CD</th><th>SalVal</th><th>CGST</th><th>CGSTVal</th><th>SGST</th><th>SGSTVal</th><th>Total</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>STR 100 Rs40 C168</td><td>3401.11.90</td><td>40</td><td>168</td><td>EA</td><td>35 .93</td><td></td><td>459</td><td>0</td><td>0</td><td>5579</td><td>2.5</td><td></td><td>139.5</td><td>2.5</td><td>139.5</td><td>5857.74</td></tr>
+            <tr><td>2</td><td>STR 100 Rs40 C168</td><td>3401.11.90</td><td></td><td></td><td>EA</td><td>0 .</td><td>1</td><td>0</td><td>0</td><td>0</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+            <tr><td colspan="7">TOTAL</td><td>459</td><td>0</td><td>0</td><td>55791</td><td></td><td>139.5</td><td></td><td>139.5</td><td>5858.00</td></tr>
+          </tbody>
+        </table>
+        <p>Five Thousand Eight Hundred Fifty-Eight Rupees and Zero Paise</p>
+        """
+        c_sk = parse_document_text_to_canonical(sk_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(len(c_sk["rows"]), 2)
+        self.assertAlmostEqual(c_sk["rows"][0]["taxable"], 5579.0, places=2)
+        self.assertAlmostEqual(c_sk["rows"][0]["cgst"], 139.5, places=2)
+        self.assertAlmostEqual(c_sk["rows"][0]["sgst"], 139.5, places=2)
+        self.assertTrue(c_sk["_audit"]["fully_balanced"], c_sk["_audit"]["blocking_issues"])
+
+        # 2. 29M3100003107255: 9 balanced item rows vs incomplete 5-HSN Tax Summary
+        metro_html = """
+        <p>Reliance Cash and Carry Limited GSTIN: 29AACCM4684P1ZN</p>
+        <p>BALAJI TRADING CO GSTIN: 29ABZPB5530G1ZE</p>
+        <p>Document Number: 29M3100003107255 Date: 23/10/2026</p>
+        <table>
+          <thead><tr><th>Sr.No.</th><th>HSN/SAC</th><th>Item Name</th><th>Qty</th><th>Taxable</th><th>GST %</th><th>CGST</th><th>SGST</th><th>Total Value(Incl.of Tax)(Rs)</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>19053100</td><td>Cookies</td><td>150</td><td>7142.86</td><td>5</td><td>178.57</td><td>178.57</td><td>7500.00</td></tr>
+            <tr><td>2</td><td>19053100</td><td>Glucose</td><td>12</td><td>1183.09</td><td>5</td><td>29.58</td><td>29.58</td><td>1242.24</td></tr>
+            <tr><td>3</td><td>34025000</td><td>Rin Ala</td><td>12</td><td>1168.98</td><td>18</td><td>105.21</td><td>105.21</td><td>1379.40</td></tr>
+            <tr><td>4</td><td>19021100</td><td>Maggi</td><td>3</td><td>3579.06</td><td>5</td><td>89.48</td><td>89.48</td><td>3758.01</td></tr>
+            <tr><td>5</td><td>38089199</td><td>Hit</td><td>3</td><td>454.70</td><td>18</td><td>40.92</td><td>40.92</td><td>536.55</td></tr>
+            <tr><td>6</td><td>19053100</td><td>Marie</td><td>60</td><td>2866.86</td><td>5</td><td>71.67</td><td>71.67</td><td>3010.20</td></tr>
+            <tr><td>7</td><td>34025000</td><td>Ariel</td><td>2</td><td>1457.12</td><td>18</td><td>131.14</td><td>131.14</td><td>1719.40</td></tr>
+            <tr><td>8</td><td>09023030</td><td>Tea</td><td>4</td><td>2066.13</td><td>5</td><td>51.65</td><td>51.65</td><td>2169.44</td></tr>
+            <tr><td>9</td><td>21011120</td><td>Bru Coffee</td><td>6</td><td>1176.29</td><td>5</td><td>29.41</td><td>29.41</td><td>1235.10</td></tr>
+          </tbody>
+        </table>
+        <p>Net Amount: 22550.34</p>
+        <p>Rupees Twenty Two Thousand Five Hundred Fifty and Thirty Four Paise</p>
+        <table>
+          <thead><tr><th>HSN Code/SAC</th><th>Taxable Value</th><th>CGST</th><th>SGST / UTGST</th><th>Total Tax Value (Rs.)</th></tr></thead>
+          <tbody>
+            <tr><td></td><td></td><td>Rate (%) Amt (Rs.)</td><td>Rate (%) Amt (Rs.)</td><td></td></tr>
+            <tr><td>19021100</td><td>3579.05</td><td>2.50 89.48</td><td>2.50 89.48</td><td>178.96</td></tr>
+            <tr><td>19053100</td><td>11192.78</td><td>2.50 279.83</td><td>2.50 279.83</td><td>559.66</td></tr>
+            <tr><td>38089199</td><td>454.71</td><td>9.00 40.92</td><td>9.00 40.92</td><td>81.84</td></tr>
+            <tr><td>34025000</td><td>2626.10</td><td>9.00 236.35</td><td>PAS 1 24.10</td><td>472.70</td></tr>
+            <tr><td>09023030</td><td>2066.14</td><td>2.50 51.65</td><td>2.50 51.65</td><td>103.30</td></tr>
+          </tbody>
+        </table>
+        """
+        c_met = parse_document_text_to_canonical(metro_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertAlmostEqual(c_met["taxableTotal"], 21095.09, places=2)
+        self.assertAlmostEqual(c_met["cgstTotal"], 727.63, places=2)
+        self.assertAlmostEqual(c_met["sgstTotal"], 727.63, places=2)
+        self.assertAlmostEqual(c_met["roundOff"], -0.01, places=2)
+        self.assertTrue(c_met["_audit"]["fully_balanced"], c_met["_audit"]["blocking_issues"])
+
+        # 3. E72032: --Adjustments- Ushop Rebate rows skipped + Page 2 Credit Adj/Payout Amt extracted
+        nandi_html = """
+        <p>Page 1 of 2</p>
+        <p>NANDI MARKETING GSTN NO : 29AAQFM2308H1Z3</p>
+        <p>BALAJI TRADING CO. GSTN NO : 29ABZPB5530G1ZE</p>
+        <p>Bill NO : E72032 Bill Date : 19/10/2026</p>
+        <table>
+          <thead><tr><th>SL</th><th>HSN No</th><th>Product Name</th><th>Total Units</th><th>Base Rate</th><th>Taxable Amt</th><th>GST %</th><th>CGST Amt</th><th>SGST Amt</th><th>Net Amt</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>34025000</td><td>COMFORT BLUE</td><td>100</td><td>200.00</td><td>19282.15</td><td>18</td><td>1735.40</td><td>1735.40</td><td>22752.95</td></tr>
+            <tr><td>2</td><td>34011190</td><td>LB NEEM SOAP</td><td>100</td><td>45.00</td><td>4425.66</td><td>5</td><td>110.64</td><td>110.64</td><td>4646.94</td></tr>
+            <tr><td colspan="10">--Adjustments-</td></tr>
+            <tr><td>19</td><td colspan="9">Ushop Rebate-SALES-2026-10-19-Shikhar Ushop Nutrition MOC 10 2026 45183890</td></tr>
+            <tr><td>20</td><td colspan="9">Ushop Rebate-SALES-2026-10-19-Ushop Sales based payout M9 26 45192609</td></tr>
+            <tr><td></td><td>Total</td><td></td><td>200</td><td></td><td>23707.81</td><td></td><td>1846.04</td><td>1846.04</td><td>26096.90</td></tr>
+          </tbody>
+        </table>
+        <!-- PAGE BREAK -->
+        <p>Page 2 of 2</p>
+        <p>Invoice NO: E72032</p>
+        <table>
+          <thead><tr><th>Particulars</th><th>Pcs</th><th>Gross Amt</th><th>Sch Amt</th><th>RS Disc Amt</th><th>Taxable Amt</th><th>Tax Amt</th><th>Debit Adj Amt</th><th>Credit Adj/Payout Amt</th><th>TCS</th><th>Net Payable Amt</th></tr></thead>
+          <tbody>
+            <tr><td>CGST 2.5 + SGST 2.5</td><td>127</td><td>4703.70</td><td>233.33</td><td>44.70</td><td>4425.66</td><td>221.28</td><td></td><td></td><td></td><td></td></tr>
+            <tr><td>CGST 9 + SGST 9</td><td>2370</td><td>19815.42</td><td>338.49</td><td>194.77</td><td>19282.16</td><td>3470.79</td><td></td><td></td><td></td><td></td></tr>
+            <tr><td>Total</td><td>2497</td><td>24519.12</td><td>571.82</td><td>239.47</td><td>23707.82</td><td>3692.07</td><td>0.00</td><td>-1303.00</td><td>0.00</td><td>26097.00</td></tr>
+          </tbody>
+        </table>
+        <p>Rupees: Twenty Six Thousand Ninety Seven Only.</p>
+        """
+        c_nand = parse_document_text_to_canonical(nandi_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(len(c_nand["rows"]), 2)
+        self.assertAlmostEqual(c_nand["creditNoteTotal"], 1303.0, places=2)
+        self.assertAlmostEqual(c_nand["roundOff"], 0.11, places=2)
+        self.assertAlmostEqual(c_nand["invoiceTotal"], 26097.0, places=2)
+        self.assertTrue(c_nand["_audit"]["fully_balanced"], c_nand["_audit"]["blocking_issues"])
+
+        # 4. Few-shot prompt hint must NEVER leak old invoiceNumber / invoiceTotal into new bills
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            dbp = str(Path(td) / "mem.db")
+            record_supplier_learning(
+                dbp,
+                gstin="29AAQFM2308H1Z3",
+                canonical_name="NANDI MARKETING",
+                hsn_rates=[{"hsn": "34025000", "gstRate": 18.0, "description": "COMFORT"}],
+                example_canonical={
+                    "invoiceNumber": "E73552",
+                    "taxableTotal": 18893.0,
+                    "invoiceTotal": 18893.0,
+                    "rows": [{"description": "COMFORT", "hsnSac": "34025000", "taxable": 1000.0, "gstRate": 18.0, "cgst": 90.0, "sgst": 90.0, "igst": 0.0}],
+                },
+                invoice_number="E73552",
+                client_gstin=CLIENT_GSTIN,
+            )
+            hint = build_few_shot_prompt_hint(dbp, "29AAQFM2308H1Z3", "NANDI MARKETING", client_gstin=CLIENT_GSTIN)
+            self.assertNotIn("E73552", hint)
+            self.assertNotIn("18893", hint)
+            self.assertIn("34025000->18%", hint)
+
+        # 5. Qwen double-GST repair (CGST=5%, SGST=5% on 5% item) -> halved cleanly to 2.5% + 2.5%
+        dbl_qwen = json.dumps({
+            "seller": {"name": "ANVI MARKETING", "gstin": "29COJPP4766B1ZL"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+            "invoiceNumber": "SR4A511568",
+            "invoiceDate": "2026-10-08",
+            "taxableTotal": 1000.0,
+            "cgstTotal": 25.0,
+            "sgstTotal": 25.0,
+            "igstTotal": 0.0,
+            "invoiceTotal": 1050.0,
+            "rows": [
+                {"description": "CDC 100 NF", "hsnSac": "33061020", "quantity": 1, "rate": 1000.0, "taxable": 1000.0, "gstRate": 5.0, "cgst": 50.0, "sgst": 50.0, "igst": 0.0, "lineTotal": 1100.0}
+            ],
+        })
+        c_dbl = parse_document_text_to_canonical(dbl_qwen, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertAlmostEqual(c_dbl["rows"][0]["cgst"], 25.0, places=2)
+        self.assertAlmostEqual(c_dbl["rows"][0]["sgst"], 25.0, places=2)
+        self.assertAlmostEqual(c_dbl["rows"][0]["lineTotal"], 1050.0, places=2)
+        self.assertTrue(c_dbl["_audit"]["fully_balanced"], c_dbl["_audit"]["blocking_issues"])
+
+        # 6. Multi-page partial scan skips premature Qwen escalation before auto-merge
+        partial_scheme_pl = {
+            "renderedPageImages": ["p1.png"],
+            "rawOcrText": "ANVI MARKETING Page 2 of 8\nTotal Scheme Discount -456.84",
+            "canonical": {"invoiceTotal": 7189.41, "taxableTotal": 0.0, "cgstTotal": 0.0, "sgstTotal": 0.0, "igstTotal": 0.0},
+            "audit": {"row_count": 0, "fully_balanced": False, "blocking_issues": []},
+        }
+        self.assertTrue(is_partial_continuation_payload(partial_scheme_pl))
+        single_page_1of1_pl = {
+            "renderedPageImages": ["p1.png"],
+            "rawOcrText": "ANVI MARKETING Page 1 of 1\nTotal 1050.00",
+            "canonical": {"invoiceTotal": 1050.0, "taxableTotal": 0.0, "cgstTotal": 0.0, "sgstTotal": 0.0, "igstTotal": 0.0},
+            "audit": {"row_count": 0, "fully_balanced": False, "blocking_issues": []},
+        }
+        self.assertFalse(is_partial_continuation_payload(single_page_1of1_pl))
 
 
 if __name__ == "__main__":

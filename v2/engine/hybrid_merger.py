@@ -226,12 +226,12 @@ def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str
     dead_until = _REMOTE_GPU_NEGATIVE_CACHE.get(url, 0.0)
     if dead_until > now:
         return None
-    timeout_h = min(5.0, max(2.0, float(cfg.get("healthTimeoutSec") or 1.5)))
+    timeout_h = min(6.0, max(3.0, float(cfg.get("healthTimeoutSec") or 2.0)))
     hdrs: Dict[str, str] = {}
     api_key = str(cfg.get("apiKey") or "").strip()
     if api_key:
         hdrs["X-API-Key"] = api_key
-    for attempt in range(2):
+    for attempt in range(3):
         try:
             resp = requests.get(f"{url}/health", headers=hdrs, timeout=timeout_h)
             if resp.status_code == 200:
@@ -242,9 +242,9 @@ def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str
                 return cfg_out
         except Exception:
             pass
-        if attempt == 0:
-            time.sleep(0.3)
-    _REMOTE_GPU_NEGATIVE_CACHE[url] = now + 4.0
+        if attempt < 2:
+            time.sleep(0.4)
+    _REMOTE_GPU_NEGATIVE_CACHE[url] = now + 3.0
     return None
 
 
@@ -270,12 +270,17 @@ class RemoteLlamaSession:
         return None
 
     def is_alive(self) -> bool:
-        try:
-            hdrs = {"X-API-Key": self.api_key} if self.api_key else {}
-            r = requests.get(f"{self.base_url}/health", headers=hdrs, timeout=1.5)
-            return r.status_code == 200
-        except Exception:
-            return False
+        hdrs = {"X-API-Key": self.api_key} if self.api_key else {}
+        for attempt in range(2):
+            try:
+                r = requests.get(f"{self.base_url}/health", headers=hdrs, timeout=3.0)
+                if r.status_code == 200:
+                    return True
+            except Exception:
+                pass
+            if attempt == 0:
+                time.sleep(0.35)
+        return False
 
     def _headers(self) -> Dict[str, str]:
         return {"X-API-Key": self.api_key} if self.api_key else {}
@@ -1713,6 +1718,9 @@ def is_partial_continuation_payload(payload_dict: Dict[str, Any]) -> bool:
     blk_pl = " ".join(str(b).lower() for b in (audit_pl.get("blocking_issues") or []))
     m_first_row = re.search(r"<tbody>\s*<tr>\s*<td[^>]*>\s*(\d{1,3})\s*\.?\s*</td>", raw_pl, re.IGNORECASE)
     is_cont_by_rowno = bool(m_first_row and int(m_first_row.group(1)) >= 2 and inv_tot_pl > max(100.0, tx_tax_pl * 1.5))
+    has_multipage_marker = bool(re.search(r"\bpage\s*[1-9]\s*(?:of|/)\s*[2-9]\b", raw_pl, re.IGNORECASE))
+    if pages_cnt <= 1 and has_multipage_marker and (audit_pl.get("row_count", 0) == 0 or not audit_pl.get("fully_balanced")):
+        return True
     return (
         pages_cnt <= 1
         and audit_pl.get("row_count", 0) > 0

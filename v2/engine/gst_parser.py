@@ -1034,11 +1034,15 @@ def _parse_item_rows_from_matrix(
     if any(idx < len(hdr1_filled) and "incl" in hdr1_filled[idx] for idx in col_map.get("total", [])):
         footer_hints["_table_is_incl"] = True
     current_hsn = ""
+    in_adjustments_section = False
 
     for r in mat_norm[data_start:]:
         row_text = " ".join(r).strip()
         low = row_text.lower()
         if not row_text:
+            continue
+        if re.fullmatch(r"[\-\s]*adjustments?[\-\s]*", low):
+            in_adjustments_section = True
             continue
         has_hsn_col_val = any(
             idx < len(r) and bool(re.search(r"(?<!\.)\b\d{4,8}\b(?![.,]\d)", r[idx]))
@@ -1145,6 +1149,23 @@ def _parse_item_rows_from_matrix(
                 desc = max(cands, key=len)
 
         overwide = max(0, len(r) - hdr_cols)
+        if overwide > 0 and hdr_cols >= 6 and r[-1].strip():
+            # Collapse stray blank <td> cells inserted in the numeric tax/total tail (e.g. SK Agencies CGST% 2.5 | '' | 139.5 | 2.5 | 139.5 | 5857.74)
+            tail_anchor_cands = col_map.get("taxable") or col_map.get("cgst") or col_map.get("gstrate") or col_map.get("half_gstrate") or []
+            tail_start = min(tail_anchor_cands) if tail_anchor_cands else (hdr_cols // 2)
+            empty_tail_idxs = [ci for ci in range(tail_start + 1, len(r) - 1) if not str(r[ci] or "").strip()]
+            if len(empty_tail_idxs) >= overwide:
+                drop_set = set(empty_tail_idxs[:overwide])
+                r_compact = [cell for ci, cell in enumerate(r) if ci not in drop_set]
+                if len(r_compact) == hdr_cols:
+                    tx_cands = [clean_num(r_compact[i]) for i in col_map.get("taxable", []) if i < len(r_compact) and re.search(r"\d", r_compact[i])]
+                    tot_cands = [clean_num(r_compact[i]) for i in col_map.get("total", []) if i < len(r_compact) and re.search(r"\d", r_compact[i])]
+                    tail_num = tot_cands[-1] if tot_cands else clean_num(r_compact[-1])
+                    base_tx = tx_cands[-1] if tx_cands else 0.0
+                    if tail_num > 0 and (base_tx <= 0.0 or tail_num >= base_tx * 0.99):
+                        r = r_compact
+                        overwide = 0
+
         use_right_shift = False
         if overwide > 0 and hdr_cols >= 6 and r[-1].strip():
             tot_cols = col_map.get("total", [])
@@ -1154,7 +1175,7 @@ def _parse_item_rows_from_matrix(
                 for idx in gr_cols
             )
             has_tot_shift = bool(tot_cols) and any(
-                idx < len(r) and (not r[idx].strip() or clean_num(r[idx]) <= 100.0) and (idx + overwide) == len(r) - 1
+                idx < len(r) and (not r[idx].strip() or clean_num(r[idx]) <= 100.0 or clean_num(r[-1]) > clean_num(r[idx]) * 1.5) and (idx + overwide) == len(r) - 1
                 for idx in tot_cols
             )
             use_right_shift = has_pct_shift or has_tot_shift or bool((learned_rules or {}).get("rightAlignOverwideRows"))
@@ -1420,6 +1441,12 @@ def _parse_item_rows_from_matrix(
             si < len(r) and re.fullmatch(r"\s*[1-9]\d{0,2}\s*", str(r[si] or ""))
             for si in (0, 1)
         )
+        is_adj_or_rebate = (
+            (in_adjustments_section and (taxable <= 0.0 and (cgst + sgst + igst) <= 0.0))
+            or bool(re.search(r"\b(?:ushop\s+rebate|sales\s+based\s+payout|credit\s+adj(?:ustment)?)\b", low))
+        ) and taxable == 0.0 and cgst == 0.0 and sgst == 0.0 and igst == 0.0 and qty == 0.0 and free_qty == 0.0
+        if is_adj_or_rebate:
+            continue
         is_free_promo_row = (
             bool(desc.strip())
             and not re.match(r"^(?:hsn|sac|total|sub\s*total|grand\s*total|net\s*amt|rupees|amount)\b", desc.strip(), re.IGNORECASE)
@@ -2516,13 +2543,13 @@ def parse_document_text_to_canonical(
                                     half_s = _equal_local_tax_half(summary_taxable, 0.0, m_nums[5])
                                     summary_cgst = half_s
                                     summary_sgst = half_s
-                    if len(tr) == len(hdr_cells) and any("net payable" in h or "credit note" in h or "taxable" in h for h in hdr_cells):
+                    if len(tr) == len(hdr_cells) and any(k in h for h in hdr_cells for k in ("net payable", "credit note", "credit adj", "payout", "taxable")):
                         for h, val in zip(hdr_cells, tr):
                             if not re.search(r"\d", val):
                                 continue
                             v = clean_num(val)
-                            if "credit note" in h and v > 0:
-                                summary_credit_note = v
+                            if any(k in h for k in ("credit note", "credit adj", "payout")) and abs(v) > 0:
+                                summary_credit_note = round2(abs(v))
                             elif "net payable" in h and v > 0:
                                 summary_net_payable = v
                             elif "taxable" in h and v > 0:
@@ -3261,6 +3288,22 @@ def normalize_canonical_dict(
                     lt = round2(taxable + cgst + sgst + igst + cess)
         if lt == 0.0 and taxable > 0:
             lt = round2(taxable + cgst + sgst + igst + cess)
+        if (
+            igst == 0.0
+            and taxable > 0
+            and gst_rate in (3, 5, 12, 18, 28)
+            and cgst > 0
+            and sgst > 0
+            and abs(cgst - sgst) <= 0.15
+            and abs(cgst - round2(taxable * gst_rate / 100.0)) <= max(0.35, taxable * 0.005)
+            and (gst_rate * 2) not in (0, 3, 5, 12, 18, 28)
+        ):
+            half = round2(taxable * gst_rate / 200.0)
+            old_cg, old_sg = cgst, sgst
+            cgst = half
+            sgst = half
+            if lt > 0.0 and (abs((taxable + old_cg + old_sg + cess) - lt) <= 0.50 or abs((taxable + old_cg + cess) - lt) <= 0.50):
+                lt = round2(taxable + 2.0 * half + cess)
         if taxable > 0 and (cgst + sgst + igst) > 0:
             row_tax_v = round2(cgst + sgst + igst)
             est = (row_tax_v / taxable) * 100.0
@@ -3335,6 +3378,31 @@ def normalize_canonical_dict(
         avg_half = round2((cgst_total + sgst_total) / 2.0)
         cgst_total = avg_half
         sgst_total = avg_half
+    # Prefer verified item-row totals when an incomplete HSN Tax Summary omitted one or more items/HSNs
+    if norm_rows and inv_total > 0.0:
+        r_tx = round2(sum(r["taxable"] for r in norm_rows))
+        r_cg = round2(sum(r["cgst"] for r in norm_rows))
+        r_sg = round2(sum(r["sgst"] for r in norm_rows))
+        r_ig = round2(sum(r["igst"] for r in norm_rows))
+        r_cs = round2(sum(r["cess"] for r in norm_rows))
+        all_rows_math_ok = all(
+            r["taxable"] == 0.0
+            or (
+                r["gstRate"] >= 0.0
+                and abs(round2(r["taxable"] * r["gstRate"] / 100.0) - round2(r["cgst"] + r["sgst"] + r["igst"])) <= max(0.50, r["taxable"] * 0.006)
+            )
+            for r in norm_rows
+        )
+        if (
+            all_rows_math_ok
+            and (r_cg + r_sg + r_ig) > (cgst_total + sgst_total + igst_total) + 0.50
+            and abs(round2(r_tx + r_cg + r_sg + r_ig + r_cs - credit_note) - inv_total) <= 1.00
+        ):
+            taxable_total = r_tx
+            cgst_total = r_cg
+            sgst_total = r_sg
+            igst_total = r_ig
+            cess_total = r_cs
     if inv_total > 0.0 and taxable_total > 0.0:
         computed_no_ro = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total - credit_note)
         if abs((computed_no_ro + round_off) - inv_total) > 0.005:
