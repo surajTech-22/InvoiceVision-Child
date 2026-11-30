@@ -1465,7 +1465,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.9.8")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.9.9")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -1780,6 +1780,95 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertAlmostEqual(canon["cgstTotal"], canon["sgstTotal"], places=2)
         self.assertAlmostEqual(canon["invoiceTotal"], 2025.00, places=2)
         self.assertTrue(canon["_audit"]["fully_balanced"], canon["_audit"]["blocking_issues"])
+
+    def test_v299_036_handwritten_rs_ps_unicode_digits_and_footer_decimal_drop(self) -> None:
+        raw_036 = """
+        GSTIN: 29APKPS5781F1Z8
+
+        Mob: 9449810566
+
+        **সংগমেষহরা টেক্সিল & AGENCY**
+
+        কুপত মৈলার এদু, ভক্কপেট রঙ্গ, মনিপেটে, তুমকুড়.
+
+        **SANGAMESHWARA TEXTILES & AGENCY**
+
+        Opp. Kavitha Metals, Chikkpet Road, Mandipete, TUMKUR.
+
+        ---
+
+        No. 036
+
+        TAX INVOICE
+
+        Date: 12/10/26
+
+        To: Balavi Tredig Co-
+
+        HSN Code: 3401
+
+        Party's GSTIN: 99ABZPB5530G17E
+
+        <table>
+          <tr>
+            <th>Qty.</th>
+            <th>Particulars</th>
+            <th>Rate</th>
+            <th colspan="2">Rs. Value Ps.</th>
+          </tr>
+          <tr>
+            <td>30</td>
+            <td>Hand Made Soap<br><br>Cartons of Washing Soap<br><br>E & O.E.</td>
+            <td></td>
+            <td>20085</td>
+            <td>০০</td>
+          </tr>
+          <tr>
+            <td colspan="2">Rs. ………………………………</td>
+            <td>CGST 9%</td>
+            <td>18075</td>
+            <td></td>
+          </tr>
+          <tr>
+            <td colspan="2"></td>
+            <td>SGST 9%</td>
+            <td>18075</td>
+            <td></td>
+          </tr>
+          <tr>
+            <td colspan="2"></td>
+            <td>TOTAL</td>
+            <td>২৩৭০০</td>
+            <td>০১</td>
+          </tr>
+          <tr>
+            <td colspan="5">For SANGAMESHWARA TEXTILES & AGENCY<br><br>Proprietor</td>
+          </tr>
+        </table>
+        """
+        canon = gst_parser.parse_document_text_to_canonical(raw_036, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(canon["seller"]["name"], "SANGAMESHWARA TEXTILES & AGENCY")
+        self.assertEqual(canon["seller"]["gstin"], "29APKPS5781F1Z8")
+        self.assertEqual(canon["buyer"]["gstin"], CLIENT_GSTIN)
+        self.assertEqual(canon["invoiceNumber"], "036")
+        self.assertEqual(canon["invoiceDate"], "2026-10-12")
+        self.assertEqual(len(canon["rows"]), 1)
+        row0 = canon["rows"][0]
+        self.assertEqual(row0["hsnSac"], "3401")
+        self.assertEqual(row0["quantity"], 30.0)
+        self.assertAlmostEqual(row0["taxable"], 20085.0, places=2)
+        self.assertAlmostEqual(row0["gstRate"], 18.0, places=2)
+        self.assertAlmostEqual(row0["cgst"], 1807.5, places=2)
+        self.assertAlmostEqual(row0["sgst"], 1807.5, places=2)
+        self.assertAlmostEqual(row0["lineTotal"], 23700.0, places=2)
+        self.assertAlmostEqual(canon["taxableTotal"], 20085.0, places=2)
+        self.assertAlmostEqual(canon["cgstTotal"], 1807.5, places=2)
+        self.assertAlmostEqual(canon["sgstTotal"], 1807.5, places=2)
+        self.assertAlmostEqual(canon["roundOff"], 0.0, places=2)
+        self.assertAlmostEqual(canon["invoiceTotal"], 23700.0, places=2)
+        self.assertTrue(canon["_audit"]["fully_balanced"], canon["_audit"]["blocking_issues"])
+        self.assertEqual(canon["_audit"]["blocking_issues"], [])
+        self.assertTrue(canon["_audit"]["cross_verification"]["stage1Passed"])
 
 
 if __name__ == "__main__":

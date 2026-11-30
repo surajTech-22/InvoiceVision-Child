@@ -170,7 +170,7 @@ ADDRESS_HINT_RE = re.compile(
 )
 
 BUSINESS_KEYWORD_RE = re.compile(
-    r"\b(?:enterprises?|traders|treding|trading|marketing|distributors|agencies|agro|foods|pvt\s+ltd|private\s+limited|llp|limited|ltd\.?|inc\.?|corp\.?|company|wholesale|retail|cash\s+and\s+carry|stores|industries)\b",
+    r"\b(?:enterprises?|traders|treding|trading|marketing|distributors|agenc(?:y|ies)|textiles?|agro|foods|pvt\s+ltd|private\s+limited|llp|limited|ltd\.?|inc\.?|corp\.?|company|wholesale|retail|cash\s+and\s+carry|stores|industries)\b",
     re.IGNORECASE,
 )
 
@@ -206,6 +206,8 @@ def clean_party_name_candidate(s: str) -> str:
     s = s.strip(" :-|,'\"")
     if len(s) < 3 or s.startswith("&") or s.lower() in ("address", "name & address", "invoice details", "billing address", "shipping address"):
         return ""
+    if re.fullmatch(r"(?:rate|mrp|unit|units|uom|taxable|discount|cgst|sgst|igst|utgst|cess|total|value|amount|price|qty|quantity|hsn|sac)", s, re.IGNORECASE):
+        return ""
     if PARTY_NOISE_PREFIX_RE.match(s):
         return ""
     if re.match(r"^(?:ka|mh|tn|ap|kl|ts|dl)-\d{2}(?:\b|[\-\s])", s, re.IGNORECASE):
@@ -216,7 +218,9 @@ def clean_party_name_candidate(s: str) -> str:
         return ""
     if re.fullmatch(r"[\d\W]+", s) or re.match(r"^[0-9]{6,}", s):
         return ""
-    if len(re.findall(r"[A-Za-z]", s)) < 3:
+    ascii_letters = sum(1 for ch in s if ch.isascii() and ch.isalpha())
+    non_ascii_letters = sum(1 for ch in s if not ch.isascii() and ch.isalpha())
+    if ascii_letters < 3 or non_ascii_letters > ascii_letters:
         return ""
     return s[:120]
 
@@ -238,10 +242,16 @@ def is_suspicious_party_name(s: str) -> Tuple[bool, str]:
         return True, "address_or_city_only"
     if re.fullmatch(r"[\d\W]+", raw) or re.match(r"^[0-9]{6,}", raw):
         return True, "numeric_noise"
-    if len(re.findall(r"[A-Za-z]", raw)) < 3:
+    ascii_letters = sum(1 for ch in raw if ch.isascii() and ch.isalpha())
+    non_ascii_letters = sum(1 for ch in raw if not ch.isascii() and ch.isalpha())
+    if ascii_letters < 3:
         return True, "insufficient_letters"
+    if non_ascii_letters > ascii_letters:
+        return True, "non_latin_script_majority"
     if re.fullmatch(r"(?:unknown|n/?a|nil|none|cash|self)", raw, re.IGNORECASE):
         return True, "placeholder"
+    if re.fullmatch(r"(?:rate|mrp|unit|units|uom|taxable|discount|cgst|sgst|igst|utgst|cess|total|value|amount|price|qty|quantity|hsn|sac)", raw, re.IGNORECASE):
+        return True, "table_column_header"
     return False, ""
 
 
