@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.1")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.2")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -2052,6 +2052,155 @@ class EngineRegressionTests(unittest.TestCase):
             )
             self.assertFalse(res_rej["improved"])
             self.assertEqual(wo_reject["engineUsed"], "LightOnOCR-2-1B-P2")
+
+    def test_v2102_e65438_words_metro_netprice_slns_inclusive_and_region_reocr(self) -> None:
+        import json
+        import numpy as np
+        import cv2
+        import preprocess
+
+        # 1. E65438: "Ten Thousand Five Hundred and Six Three Only" -> 10563.00 and TableHelper skips words-only mismatch
+        wval = gst_parser.extract_amount_in_words("Rupees : Ten Thousand Five Hundred and Six Three Only.")
+        self.assertEqual(wval, 10563.0)
+        words_only_audit = {
+            "row_count": 15,
+            "bad_rows": [],
+            "taxable_match": True,
+            "tax_match": True,
+            "grand_balanced": True,
+            "slab_match": True,
+            "words_match": False,
+            "seller_gstin_valid": True,
+            "buyer_gstin_valid": True,
+            "missing_invoice_date": False,
+            "needs_ai_crosscheck": True,
+            "fully_balanced": False,
+            "blocking_issues": ["Printed Amount-in-Words (10509.00) mismatches extracted Invoice Total (10563.00)."],
+        }
+        reg_w = hybrid_merger.classify_disagreement_regions(words_only_audit, {"invoiceNumber": "E65438", "buyer": {"gstin": CLIENT_GSTIN}}, "<table><tr><td>1</td></tr></table>")
+        self.assertFalse(reg_w["header"])
+        self.assertFalse(reg_w["table"])
+        self.assertTrue(reg_w["footer"])
+        self.assertFalse(hybrid_merger.should_attempt_table_helper(words_only_audit, "<table><tr><td>1</td></tr></table>", {"rows": [{}]}))
+
+        # 2. Metro 29M3100002980090: Net Price * Qty recovers "₹ 799.52" -> 4799.52 and total balances 16798.32
+        metro_html = f"""
+        METRO CASH AND CARRY INDIA LTD
+        GSTIN: 29AACCM4684P1ZN
+        Document Number: 29M3100002980090 Date: 03/10/2026
+        Bill To: BALAJI TRADING CO. Bill To GSTIN: {CLIENT_GSTIN}
+        <table>
+          <thead><tr><th>Sr.No.</th><th>HSN/SAC</th><th>Item Name</th><th>MRP (Rs)</th><th>Price (Rs)</th><th>Discount (Rs.)</th><th>Net Price (Rs)</th><th>Qty (Kg)</th><th>Total Value(Incl.of Tax)(Rs)</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>15121910</td><td>Sunpure Refined Sunflower Oil Tin (15L)</td><td>-</td><td>3300.00</td><td>900.24</td><td>2399.76</td><td>2.00</td><td>₹ 799.52</td></tr>
+            <tr><td>2</td><td>15121910</td><td>Freedom Refined Sunflower Oil Tin(15L)</td><td>-</td><td>3550.00</td><td>1150.24</td><td>2399.76</td><td>5.00</td><td>₹ 11998.80</td></tr>
+          </tbody>
+        </table>
+        Total Amount : 16798.32
+        Net Amount : 16798.32
+        Rupees Sixteen Thousand Seven Hundred Ninety Eight and Thirty Two Paise
+        <table>
+          <thead>
+            <tr><th>HSN Code/SAC</th><th>Taxable Value</th><th colspan="2">CGST</th><th colspan="2">SGST / UTGST</th><th>Total Tax Value (Rs.)</th></tr>
+            <tr><th></th><th></th><th>Rate (%)</th><th>Amt (Rs.)</th><th>Rate (%)</th><th>Amt (Rs.)</th><th></th></tr>
+          </thead>
+          <tbody><tr><td>15121910</td><td>15998.40</td><td>2.50</td><td>399.96</td><td>2.50</td><td>399.96</td><td>799.92</td></tr></tbody>
+        </table>
+        """
+        c_metro = gst_parser.parse_document_text_to_canonical(metro_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertAlmostEqual(c_metro["rows"][0]["lineTotal"], 4799.52, places=2)
+        self.assertAlmostEqual(c_metro["invoiceTotal"], 16798.32, places=2)
+        self.assertTrue(c_metro["_audit"]["fully_balanced"], c_metro["_audit"]["blocking_issues"])
+
+        # 3. SLNS 2873/2026-27: inclusive taxable==lineTotal with half-rate gstRate=2.5 normalizes cleanly to 5.0%
+        slns_payload = json.dumps({
+            "seller": {"name": "SLNS DISTRIBUTORS", "gstin": "29DFMPP8346J1ZJ"},
+            "buyer": {"name": "BALAJI TRADING CO.", "gstin": CLIENT_GSTIN},
+            "invoiceNumber": "2873/2026-27",
+            "invoiceDate": "2026-09-30",
+            "taxableTotal": 18657.14,
+            "cgstTotal": 466.43,
+            "sgstTotal": 466.43,
+            "igstTotal": 0.0,
+            "roundOff": 0.0,
+            "invoiceTotal": 19590.0,
+            "rows": [
+                {"description": "FREEDOM RSF 1LTR POUCH", "hsnSac": "15121910", "quantity": 5.0, "unit": "BOX", "rate": 1670.0, "taxable": 8350.0, "gstRate": 2.5, "cgst": 198.81, "sgst": 198.81, "igst": 0.0, "lineTotal": 8350.0},
+                {"description": "FREEDOM RSF 5 LTR", "hsnSac": "15121910", "quantity": 2.0, "unit": "BOX", "rate": 3400.0, "taxable": 6800.0, "gstRate": 2.5, "cgst": 161.90, "sgst": 161.90, "igst": 0.0, "lineTotal": 6800.0},
+                {"description": "FREEDOM RSF 2LTR PET", "hsnSac": "15121910", "quantity": 1.0, "unit": "BOX", "rate": 2028.0, "taxable": 2028.0, "gstRate": 2.5, "cgst": 48.29, "sgst": 48.29, "igst": 0.0, "lineTotal": 2028.0},
+                {"description": "SURYA SPECIAL 425ML 12PCS", "hsnSac": "15119020", "quantity": 3.0, "unit": "BOX", "rate": 804.0, "taxable": 2412.0, "gstRate": 2.5, "cgst": 57.43, "sgst": 57.43, "igst": 0.0, "lineTotal": 2412.0},
+            ],
+        })
+        c_slns = gst_parser.parse_document_text_to_canonical(slns_payload, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(c_slns["rows"][0]["gstRate"], 5.0)
+        self.assertAlmostEqual(c_slns["rows"][0]["taxable"], 7952.38, places=2)
+        self.assertAlmostEqual(c_slns["taxableTotal"], 18657.14, places=2)
+        self.assertTrue(c_slns["_audit"]["fully_balanced"], c_slns["_audit"]["blocking_issues"])
+
+        # 4. Targeted region crop & Re-OCR (header-only and footer-only crops preserve valid item rows)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            img = np.full((1000, 800, 3), 255, dtype=np.uint8)
+            cv2.line(img, (40, 250), (760, 250), (0, 0, 0), 2)
+            cv2.line(img, (40, 750), (760, 750), (0, 0, 0), 2)
+            full_png = td_p / "page1_p2.png"
+            cv2.imwrite(str(full_png), img)
+            t_crop = preprocess.crop_table_region(full_png, td_p / "t_crop.png")
+            c_arr = cv2.imread(str(t_crop))
+            self.assertLess(c_arr.shape[0], 700)
+            self.assertGreater(c_arr.shape[0], 500)
+
+            broken_hdr_html = f"""
+            Invoice Date:
+            Invoice No: INV-88
+            <table><tr><th>Item</th><th>HSN</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST %</th><th>CGST</th><th>SGST</th><th>Total</th></tr>
+            <tr><td>Soap</td><td>3401</td><td>10</td><td>100</td><td>1000.00</td><td>5</td><td>25.00</td><td>25.00</td><td>1050.00</td></tr></table>
+            Grand Total 1050.00
+            """
+            canon_h = gst_parser.parse_document_text_to_canonical(broken_hdr_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+            aud_h = canon_h.pop("_audit")
+            self.assertFalse(aud_h["seller_gstin_valid"])
+            self.assertTrue(aud_h["missing_invoice_date"])
+
+            class _FakeRegionSession:
+                def chat_image_stream(self, data_url: str, prompt: str, timeout_s: int = 180, max_tokens: int = 384, json_schema=None):
+                    return {
+                        "text": json.dumps({
+                            "sellerName": "SRI AGENCIES",
+                            "sellerGstin": "29DFMPP8346J1ZJ",
+                            "buyerName": "BALAJI TRADING CO.",
+                            "buyerGstin": CLIENT_GSTIN,
+                            "invoiceNumber": "INV-88",
+                            "invoiceDate": "2026-11-29",
+                            "placeOfSupply": "Karnataka (29)",
+                        })
+                    }
+
+            wo_h = {
+                "engineUsed": "LightOnOCR-2-1B-P2",
+                "preprocessedImages": [str(full_png)],
+                "qrInfo": {},
+                "canonical": canon_h,
+                "audit": aud_h,
+                "rawOcrText": broken_hdr_html,
+                "agentPipelineTrace": {},
+            }
+            res_h = hybrid_merger.apply_targeted_region_reocr_to_worker_payload(
+                wo_h,
+                llama_server=td_p / "llama-server.exe",
+                qwen_model=td_p / "Qwen3VL.gguf",
+                qwen_mmproj=None,
+                work_dir=td_p,
+                client_gstin=CLIENT_GSTIN,
+                direction="Purchase",
+                server_session=_FakeRegionSession(),
+            )
+            self.assertTrue(res_h["improved"])
+            self.assertEqual(res_h["regionsRun"], ["header"])
+            self.assertEqual(wo_h["canonical"]["seller"]["gstin"], "29DFMPP8346J1ZJ")
+            self.assertEqual(wo_h["canonical"]["invoiceDate"], "2026-11-29")
+            self.assertTrue(wo_h["audit"]["fully_balanced"], wo_h["audit"]["blocking_issues"])
+            self.assertIn("+RegionReOCR", wo_h["engineUsed"])
 
 
 if __name__ == "__main__":

@@ -104,23 +104,36 @@ def _words_to_int(phrase: str) -> Optional[int]:
     total = 0
     cur = 0
     seen = False
+    prev_unit: Optional[int] = None
     for tok in toks:
         if tok in ("and", "rs", "rupee", "rupees", "inr", "only", "paise", "paisa"):
+            prev_unit = None
             continue
         if tok in _WORD_ONES:
-            cur += _WORD_ONES[tok]
+            v = _WORD_ONES[tok]
+            if prev_unit is not None and 2 <= prev_unit <= 9 and 1 <= v <= 9:
+                # Recover OCR "-ty" suffix drops like "Six Three" -> 63 instead of 6+3=9
+                cur += prev_unit * 9 + v
+                prev_unit = None
+            else:
+                cur += v
+                prev_unit = v if 2 <= v <= 9 else None
             seen = True
         elif tok in _WORD_TENS:
             cur += _WORD_TENS[tok]
+            prev_unit = None
             seen = True
         elif tok == "hundred":
             cur = (cur or 1) * 100
+            prev_unit = None
             seen = True
         elif tok in _WORD_SCALES:
             total += (cur or 1) * _WORD_SCALES[tok]
             cur = 0
+            prev_unit = None
             seen = True
         else:
+            prev_unit = None
             # Unknown noise word breaks cleanly if we already parsed something
             if seen:
                 continue
@@ -1497,21 +1510,27 @@ def _parse_item_rows_from_matrix(
             sgst = half
             tax_from_combined = True
         line_total = pick_num("total")
-        # Recover total when "<int> case <suffix>" corrupts leading digits (e.g. "100 case 500.00" vs 150*50=7500.00, "02 Case 24.24" vs 12*103.52=1242.24)
+        net_unit_price = pick_num("net_price")
+        # Recover total when "<int> case <suffix>" or leading-digit drop corrupts total (e.g. "100 case 500.00" vs 150*50=7500.00, "₹ 799.52" vs 2*2399.76=4799.52)
         tot_cols_meta = [_row_idx(i) for i in col_map.get("total", [])]
         raw_tot_cell = r[tot_cols_meta[0]] if (tot_cols_meta and tot_cols_meta[0] < len(r)) else ""
         is_incl_col = any(idx < len(hdr1_filled) and "incl" in hdr1_filled[idx] for idx in col_map.get("total", []))
-        if qty > 0 and rate_price > 0 and line_total > 0:
-            qr_prod = round2(qty * rate_price)
+        if qty > 0 and line_total > 0:
             lt_sfx = f"{line_total:.2f}"
-            qr_str = f"{qr_prod:.2f}"
             has_case_noise = bool(re.search(r"\b\d+\s*case\b", raw_tot_cell, re.IGNORECASE))
-            if qr_prod > line_total + 1.0 and (
-                (has_case_noise and qr_str.endswith(lt_sfx))
-                or (is_incl_col and qr_str.endswith(lt_sfx) and len(lt_sfx) >= 5)
-                or (has_case_noise and is_incl_col and qr_prod > line_total * 2.0)
-            ):
-                line_total = qr_prod
+            unit_candidates = [net_unit_price, (round2(rate_price - disc) if rate_price > disc > 0 else 0.0), rate_price]
+            for unit_cand in unit_candidates:
+                if unit_cand <= 0:
+                    continue
+                qr_prod = round2(qty * unit_cand)
+                qr_str = f"{qr_prod:.2f}"
+                if qr_prod > line_total + 1.0 and (
+                    (has_case_noise and qr_str.endswith(lt_sfx))
+                    or (is_incl_col and qr_str.endswith(lt_sfx) and len(lt_sfx) >= 5)
+                    or (has_case_noise and is_incl_col and qr_prod > line_total * 2.0)
+                ):
+                    line_total = qr_prod
+                    break
         if disc == 0.0 and disc_pct_vals and qty > 0 and rate_price > 0:
             dpct = disc_pct_vals[0]
             if 0.0 < dpct < 100.0:
@@ -3524,10 +3543,21 @@ def normalize_canonical_dict(
             if (taxable + row_tax_chk) > lt + 0.50:
                 cand_net_tx = round2(lt - row_tax_chk)
                 net_tax_only = round2(cgst + sgst + igst)
-                if 0.0 < cand_net_tx < taxable and (gst_rate == 0.0 or abs(cand_net_tx * (gst_rate / 100.0) - net_tax_only) <= max(0.30, cand_net_tx * 0.005)):
-                    if disc == 0.0:
+                full_rate_match = (gst_rate == 0.0 or abs(cand_net_tx * (gst_rate / 100.0) - net_tax_only) <= max(0.30, cand_net_tx * 0.005))
+                half_rate_match = (
+                    gst_rate > 0.0
+                    and igst == 0.0
+                    and cgst > 0.0
+                    and sgst > 0.0
+                    and abs(cgst - sgst) <= 0.15
+                    and abs(cand_net_tx * (gst_rate * 2.0 / 100.0) - net_tax_only) <= max(0.30, cand_net_tx * 0.005)
+                )
+                if 0.0 < cand_net_tx < taxable and (full_rate_match or half_rate_match):
+                    if disc == 0.0 and abs(taxable - lt) > 0.15:
                         disc = round2(taxable - cand_net_tx)
                     taxable = cand_net_tx
+                    if half_rate_match and not full_rate_match:
+                        gst_rate = round2(gst_rate * 2.0)
         qty = _repair_single_digit_qty_slip(qty, rate_price, disc, taxable)
         if taxable > 0 and gst_rate > 0 and (cgst + sgst + igst) == 0.0:
             half = round2(taxable * gst_rate / 200.0)

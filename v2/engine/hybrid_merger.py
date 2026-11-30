@@ -81,8 +81,15 @@ from gst_math import (
     repair_gstin,
     round2,
 )
-from gst_parser import _clean_party_name, normalize_canonical_dict, parse_document_text_to_canonical
-from preprocess import resize_max_side
+from gst_parser import (
+    _clean_party_name,
+    clean_num,
+    extract_amount_in_words,
+    normalize_canonical_dict,
+    normalize_date,
+    parse_document_text_to_canonical,
+)
+from preprocess import crop_footer_strip, crop_header_strip, crop_table_region, resize_max_side
 from supplier_memory import apply_supplier_memory, build_few_shot_prompt_hint
 
 QWEN_INVOICE_JSON_PROMPT = """Extract all fields from this Indian GST Tax Invoice accurately as a single valid JSON object ONLY (no markdown explanation).
@@ -1894,14 +1901,75 @@ def resolve_table_helper_model_paths(llama_server: Optional[Path] = None) -> tup
     return None, None
 
 
+def classify_disagreement_regions(
+    audit: Optional[Dict[str, Any]],
+    canonical: Optional[Dict[str, Any]],
+    raw_text: str = "",
+) -> Dict[str, bool]:
+    """Identify which page region(s) — header, table, and/or footer — actually have errors or disagreements."""
+    aud = audit or {}
+    canon = canonical or {}
+    if aud.get("fully_balanced") and not aud.get("needs_ai_crosscheck") and not (aud.get("bad_rows") or []):
+        return {"header": False, "table": False, "footer": False}
+
+    xv = aud.get("cross_verification") or {}
+    suspects = [str(s).lower() for s in (xv.get("suspectFields") or [])]
+    blocking = " ".join(str(b).lower() for b in (aud.get("blocking_issues") or []))
+    row_cnt = int(aud.get("row_count") or 0)
+    bad_rows = aud.get("bad_rows") or []
+    tx_ok = bool(aud.get("taxable_match", True))
+    tax_ok = bool(aud.get("tax_match", True))
+    grand_ok = bool(aud.get("grand_balanced", True))
+    slab_ok = bool(aud.get("slab_match", True))
+    words_ok = bool(aud.get("words_match", True))
+
+    buyer_gstin = str((canon.get("buyer") or {}).get("gstin") or "").strip()
+    header_needed = bool(
+        not aud.get("seller_gstin_valid")
+        or (buyer_gstin and not aud.get("buyer_gstin_valid"))
+        or aud.get("missing_invoice_date")
+        or not str(canon.get("invoiceNumber") or "").strip()
+        or any(k in sf for sf in suspects for k in ("seller", "buyer", "invoicenumber", "invoicedate", "gstin", "party"))
+        or any(k in blocking for k in ("seller gstin", "client gstin", "counterparty name"))
+    )
+
+    grand_missing_only = (
+        not grand_ok
+        and row_cnt > 0
+        and not bad_rows
+        and tx_ok
+        and tax_ok
+        and ("printed grand total was not found" in blocking or float(canon.get("invoiceTotal") or 0.0) <= 0.0)
+    )
+    table_needed = bool(
+        row_cnt == 0
+        or bad_rows
+        or not tx_ok
+        or not tax_ok
+        or (not grand_ok and not grand_missing_only and words_ok)
+    )
+
+    footer_needed = bool(
+        not words_ok
+        or "printed grand total" in blocking
+        or "amount-in-words" in blocking
+        or (not slab_ok and row_cnt > 0 and not bad_rows)
+        or (not grand_ok and row_cnt > 0 and not bad_rows and tx_ok and tax_ok)
+    )
+    return {"header": header_needed, "table": table_needed, "footer": footer_needed}
+
+
 def should_attempt_table_helper(
     audit: Optional[Dict[str, Any]],
     raw_text: str,
     canonical: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Run auxiliary table helper only when invoice has table structure and math/row discrepancies remain."""
+    """Run auxiliary table helper only when the bill has table cues and an actual table/row/tax discrepancy."""
     aud = audit or {}
     if aud.get("fully_balanced") and not (aud.get("bad_rows") or []):
+        return False
+    regions = classify_disagreement_regions(aud, canonical, raw_text)
+    if not regions.get("table"):
         return False
     raw_s = str(raw_text or "")
     has_table_cue = (
@@ -1910,16 +1978,7 @@ def should_attempt_table_helper(
         or len((canonical or {}).get("rows") or []) > 0
         or bool(_TABLE_ASSIST_CUE_RE.search(raw_s))
     )
-    if not has_table_cue:
-        return False
-    return bool(
-        not aud.get("fully_balanced")
-        or (aud.get("bad_rows") or [])
-        or int(aud.get("row_count") or 0) == 0
-        or not aud.get("grand_balanced")
-        or not aud.get("taxable_match")
-        or not aud.get("tax_match")
-    )
+    return has_table_cue
 
 
 def _extract_clean_helper_tables(helper_text: str) -> List[str]:
@@ -2066,9 +2125,12 @@ def apply_table_helper_to_worker_payload(
             target_indices = [0]
 
         changed_pages = 0
+        prep_dir = Path(work_dir) / "preprocessed"
         for idx in target_indices:
+            crop_dst = prep_dir / f"{p2_paths[idx].stem}_table_crop.png"
+            tbl_img = crop_table_region(p2_paths[idx], crop_dst)
             res = sess.chat_image_stream(
-                img_to_data_url(str(p2_paths[idx])),
+                img_to_data_url(str(tbl_img)),
                 TABLE_HELPER_PROMPT,
                 max_tokens=TABLE_HELPER_MAX_TOKENS,
                 timeout_s=420,
@@ -2137,6 +2199,340 @@ def apply_table_helper_to_worker_payload(
             trace["tableHelperAssisted"] = True
             trace["tableHelperModel"] = "GLM-OCR-Q8_0"
         return {"improved": True, "fullyBalanced": bool(cand_audit.get("fully_balanced")), "skipped": False}
+    finally:
+        if own_session is not None:
+            try:
+                own_session.__exit__(None, None, None)
+            except Exception:
+                pass
+
+
+TARGETED_HEADER_PROMPT = (
+    "Read ONLY the invoice header image carefully and return a JSON object with the exact "
+    "Seller legal name, 15-character Seller GSTIN, Buyer legal name, Buyer GSTIN, Invoice Number, "
+    "Invoice Date (YYYY-MM-DD), and Place of Supply printed in this top section."
+)
+TARGETED_HEADER_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "required": ["sellerName", "sellerGstin", "buyerName", "buyerGstin", "invoiceNumber", "invoiceDate", "placeOfSupply"],
+    "properties": {
+        "sellerName": {"type": "string"},
+        "sellerGstin": {"type": "string"},
+        "buyerName": {"type": "string"},
+        "buyerGstin": {"type": "string"},
+        "invoiceNumber": {"type": "string"},
+        "invoiceDate": {"type": "string"},
+        "placeOfSupply": {"type": "string"},
+    },
+}
+
+TARGETED_FOOTER_PROMPT = (
+    "Read ONLY the bottom totals / amount-in-words section of this Indian GST invoice carefully and return JSON with "
+    "exact printed invoiceTotal (Net Payable / Grand Total number), roundOff (signed number), creditNoteTotal (0 if none), "
+    "and exact verbatim amountInWordsText (e.g. 'Ten Thousand Five Hundred and Sixty Three Only')."
+)
+TARGETED_FOOTER_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "required": ["invoiceTotal", "roundOff", "creditNoteTotal", "amountInWordsText"],
+    "properties": {
+        "invoiceTotal": {"type": "number"},
+        "roundOff": {"type": "number"},
+        "creditNoteTotal": {"type": "number"},
+        "amountInWordsText": {"type": "string"},
+    },
+}
+
+
+def _parse_json_object_reply(text: str) -> Optional[Dict[str, Any]]:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    m = re.search(r"\{.*\}", raw, re.DOTALL)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return None
+
+
+def apply_targeted_region_reocr_to_worker_payload(
+    wo: Dict[str, Any],
+    *,
+    llama_server: Path,
+    qwen_model: Path,
+    qwen_mmproj: Optional[Path],
+    work_dir: Path,
+    client_gstin: str = "",
+    direction: str = "Auto",
+    memory_db: str = "",
+    threads: int = 8,
+    cache_dir: Optional[Path] = None,
+    server_session: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Re-OCR only the disagreeing/broken cropped region(s) (header and/or footer) instead of the whole invoice."""
+    t0 = time.perf_counter()
+    raw_orig = str(wo.get("rawOcrText") or "")
+    base_audit = wo.get("audit") or {}
+    base_canon = wo.get("canonical") or {}
+    regions = classify_disagreement_regions(base_audit, base_canon, raw_orig)
+    if not (regions.get("header") or regions.get("footer")):
+        return {"improved": False, "skipped": True, "reason": "no_header_or_footer_issue"}
+
+    p2_paths = [Path(str(p)) for p in (wo.get("preprocessedImages") or []) if str(p).strip() and Path(str(p)).is_file()]
+    if not p2_paths:
+        return {"improved": False, "skipped": True, "reason": "no_preprocessed_images"}
+
+    own_session: Optional[Any] = None
+    sess = server_session
+    if sess is None:
+        rcfg = get_remote_gpu_config(cache_dir)
+        if rcfg:
+            own_session = RemoteLlamaSession(str(rcfg["url"]), role="qwen", api_key=str(rcfg.get("apiKey") or ""))
+            sess = own_session
+        else:
+            if not (qwen_model and Path(qwen_model).is_file()):
+                return {"improved": False, "skipped": True, "reason": "missing_qwen_model"}
+            log_dir = Path(work_dir) / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            own_session = LlamaServerSession(
+                str(llama_server),
+                str(qwen_model),
+                str(qwen_mmproj) if (qwen_mmproj and Path(qwen_mmproj).is_file()) else None,
+                log_dir,
+                threads=threads,
+                ctx=8192,
+                parallel=1,
+                flash_attn="on",
+                kv_quant="q8_0",
+                no_warmup=True,
+            )
+            own_session.__enter__()
+            sess = own_session
+
+    try:
+        cand_canon = json.loads(json.dumps(base_canon))
+        cand_canon.setdefault("seller", {"name": "", "gstin": ""})
+        cand_canon.setdefault("buyer", {"name": "", "gstin": ""})
+        new_raw = raw_orig
+        corrections: List[str] = []
+        regions_ran: List[str] = []
+        prep_dir = Path(work_dir) / "preprocessed"
+        xv_s1 = base_audit.get("cross_verification") or {}
+        suspect_low = {str(s).lower() for s in (xv_s1.get("suspectFields") or [])}
+        cg_norm = re.sub(r"[^A-Z0-9]", "", (client_gstin or "").upper())
+        is_sales = (direction or "Auto").strip().lower() == "sales"
+
+        if regions.get("header"):
+            hdr_img = crop_header_strip(p2_paths[0], prep_dir / f"{p2_paths[0].stem}_hdr_crop.png", bottom_ratio=0.38)
+            h_res = sess.chat_image_stream(
+                img_to_data_url(str(hdr_img)),
+                TARGETED_HEADER_PROMPT,
+                max_tokens=384,
+                timeout_s=180,
+                json_schema=TARGETED_HEADER_SCHEMA,
+            )
+            regions_ran.append("header")
+            h_obj = _parse_json_object_reply(str((h_res or {}).get("text") or ""))
+            if h_obj:
+                h_sg, sg_ok, _ = repair_gstin(str(h_obj.get("sellerGstin") or ""))
+                h_bg, bg_ok, _ = repair_gstin(str(h_obj.get("buyerGstin") or ""))
+                h_sname = clean_party_name_candidate(str(h_obj.get("sellerName") or ""))
+                h_bname = clean_party_name_candidate(str(h_obj.get("buyerName") or ""))
+                h_inv = str(h_obj.get("invoiceNumber") or "").strip()
+                h_dt = normalize_date(str(h_obj.get("invoiceDate") or ""))
+                h_pos = str(h_obj.get("placeOfSupply") or "").strip()
+
+                cur_bg = re.sub(r"[^A-Z0-9]", "", str((cand_canon.get("buyer") or {}).get("gstin") or "").upper())
+                if sg_ok and (not base_audit.get("seller_gstin_valid") or "seller.gstin" in suspect_low):
+                    if not (cg_norm and not is_sales and h_sg == cg_norm) and h_sg != cur_bg:
+                        if cand_canon["seller"].get("gstin") != h_sg:
+                            corrections.append(f"seller.gstin -> {h_sg} (header region re-OCR)")
+                        cand_canon["seller"]["gstin"] = h_sg
+
+                cur_sg = re.sub(r"[^A-Z0-9]", "", str((cand_canon.get("seller") or {}).get("gstin") or "").upper())
+                if bg_ok and (not base_audit.get("buyer_gstin_valid") or not cur_bg or "buyer.gstin" in suspect_low):
+                    if h_bg != cur_sg:
+                        if cand_canon["buyer"].get("gstin") != h_bg:
+                            corrections.append(f"buyer.gstin -> {h_bg} (header region re-OCR)")
+                        cand_canon["buyer"]["gstin"] = h_bg
+
+                cur_sname = str(cand_canon["seller"].get("name") or "").strip()
+                if h_sname and not is_suspicious_party_name(h_sname) and (not cur_sname or is_suspicious_party_name(cur_sname) or "seller.name" in suspect_low):
+                    if cur_sname != h_sname:
+                        corrections.append(f"seller.name -> {h_sname} (header region re-OCR)")
+                    cand_canon["seller"]["name"] = h_sname
+
+                cur_bname = str(cand_canon["buyer"].get("name") or "").strip()
+                if h_bname and not is_suspicious_party_name(h_bname) and (not cur_bname or is_suspicious_party_name(cur_bname) or "buyer.name" in suspect_low):
+                    if cur_bname != h_bname:
+                        corrections.append(f"buyer.name -> {h_bname} (header region re-OCR)")
+                    cand_canon["buyer"]["name"] = h_bname
+
+                if h_inv and (not str(cand_canon.get("invoiceNumber") or "").strip() or "invoicenumber" in suspect_low):
+                    if cand_canon.get("invoiceNumber") != h_inv:
+                        corrections.append(f"invoiceNumber -> {h_inv} (header region re-OCR)")
+                    cand_canon["invoiceNumber"] = h_inv
+
+                if h_dt and (base_audit.get("missing_invoice_date") or not str(cand_canon.get("invoiceDate") or "").strip() or "invoicedate" in suspect_low):
+                    if cand_canon.get("invoiceDate") != h_dt:
+                        corrections.append(f"invoiceDate -> {h_dt} (header region re-OCR)")
+                    cand_canon["invoiceDate"] = h_dt
+
+                if h_pos and not str(cand_canon.get("placeOfSupply") or "").strip():
+                    cand_canon["placeOfSupply"] = h_pos
+
+        amt_words_override: Optional[float] = None
+        printed_total_override: Optional[bool] = None
+        if regions.get("footer"):
+            ftr_img = crop_footer_strip(p2_paths[-1], prep_dir / f"{p2_paths[-1].stem}_ftr_crop.png", top_ratio=0.62)
+            f_res = sess.chat_image_stream(
+                img_to_data_url(str(ftr_img)),
+                TARGETED_FOOTER_PROMPT,
+                max_tokens=512,
+                timeout_s=180,
+                json_schema=TARGETED_FOOTER_SCHEMA,
+            )
+            regions_ran.append("footer")
+            f_obj = _parse_json_object_reply(str((f_res or {}).get("text") or ""))
+            if f_obj:
+                f_inv = round2(clean_num(f_obj.get("invoiceTotal")))
+                f_ro = round2(clean_num(f_obj.get("roundOff")))
+                f_cn = round2(abs(clean_num(f_obj.get("creditNoteTotal"))))
+                f_words_txt = str(f_obj.get("amountInWordsText") or "").strip()
+
+                rows_l = cand_canon.get("rows") or []
+                tx_v = round2(sum(float(r.get("taxable") or 0.0) for r in rows_l)) if rows_l else round2(float(cand_canon.get("taxableTotal") or 0.0))
+                tax_v = round2(
+                    (sum(float(r.get("cgst") or 0.0) + float(r.get("sgst") or 0.0) + float(r.get("igst") or 0.0) + float(r.get("cess") or 0.0) for r in rows_l))
+                    if rows_l
+                    else (float(cand_canon.get("cgstTotal") or 0.0) + float(cand_canon.get("sgstTotal") or 0.0) + float(cand_canon.get("igstTotal") or 0.0) + float(cand_canon.get("cessTotal") or 0.0))
+                )
+                cur_exp = round2(tx_v + tax_v - float(cand_canon.get("creditNoteTotal") or 0.0) + float(cand_canon.get("roundOff") or 0.0))
+                new_exp = round2(tx_v + tax_v - f_cn + f_ro)
+                if f_inv > 0.0 and (not base_audit.get("grand_balanced") or abs(new_exp - f_inv) < abs(cur_exp - float(cand_canon.get("invoiceTotal") or 0.0))):
+                    cand_canon["invoiceTotal"] = f_inv
+                    cand_canon["roundOff"] = f_ro
+                    cand_canon["creditNoteTotal"] = f_cn
+                    printed_total_override = True
+                    corrections.append(f"invoiceTotal -> {f_inv:.2f} (footer region re-OCR)")
+
+                if f_words_txt:
+                    phrase = f_words_txt if re.search(r"\b(?:rupees|inr|rs\.?)\b", f_words_txt, re.I) else f"Rupees {f_words_txt} Only"
+                    w_val = extract_amount_in_words(phrase)
+                    if w_val and w_val > 0.0:
+                        amt_words_override = round2(w_val)
+                        # Replace broken Rupees line in raw text so downstream checks also stay consistent
+                        if re.search(r"^\s*(?:Rupees|INR|Rs\.?)\s*[:\-].*$", new_raw, re.MULTILINE | re.IGNORECASE):
+                            new_raw = re.sub(
+                                r"^\s*(?:Rupees|INR|Rs\.?)\s*[:\-].*$",
+                                phrase,
+                                new_raw,
+                                count=1,
+                                flags=re.MULTILINE | re.IGNORECASE,
+                            )
+                        else:
+                            new_raw = new_raw.rstrip() + f"\n{phrase}\n"
+                        if not base_audit.get("words_match") and abs(amt_words_override - float(cand_canon.get("invoiceTotal") or 0.0)) <= 1.05:
+                            corrections.append(f"amountInWords -> {amt_words_override:.2f} (footer region re-OCR)")
+
+        if not regions_ran:
+            return {"improved": False, "skipped": True, "reason": "no_regions_run"}
+
+        qr_info = wo.get("qrInfo") or {}
+        qr_einv = qr_info.get("einvoice")
+        enforce_post_extraction_ground_rules(
+            cand_canon,
+            raw_text=new_raw,
+            known_client_gstin=client_gstin,
+            direction_hint=direction,
+            memory_db=memory_db,
+        )
+        cand_mem = apply_supplier_memory(cand_canon, memory_db, client_gstin=client_gstin) if memory_db else wo.get("supplierMemory")
+        cand_audit = audit_invoice_math(
+            cand_canon,
+            raw_text=new_raw,
+            amount_in_words=amt_words_override,
+            qr_einvoice=qr_einv,
+            printed_total_found=printed_total_override,
+            known_client_gstin=client_gstin,
+            direction_hint=direction,
+        )
+
+        if base_audit.get("seller_gstin_valid") and not cand_audit.get("seller_gstin_valid"):
+            return {"improved": False, "skipped": False, "reason": "lost_seller_gstin"}
+        if base_audit.get("buyer_gstin_valid") and not cand_audit.get("buyer_gstin_valid"):
+            return {"improved": False, "skipped": False, "reason": "lost_buyer_gstin"}
+
+        base_fit = math_fitness(base_canon)
+        cand_fit = math_fitness(cand_canon)
+        if cand_fit < base_fit:
+            return {"improved": False, "skipped": False, "reason": "fitness_regressed"}
+
+        base_blk_cnt = len(base_audit.get("blocking_issues") or [])
+        cand_blk_cnt = len(cand_audit.get("blocking_issues") or [])
+        cand_xv = cand_audit.get("cross_verification") or {}
+        header_improved = bool(
+            (base_audit.get("missing_invoice_date") and not cand_audit.get("missing_invoice_date"))
+            or (not base_audit.get("seller_gstin_valid") and cand_audit.get("seller_gstin_valid"))
+            or (not base_audit.get("buyer_gstin_valid") and cand_audit.get("buyer_gstin_valid"))
+            or (not str(base_canon.get("invoiceNumber") or "").strip() and str(cand_canon.get("invoiceNumber") or "").strip())
+            or (len(cand_xv.get("suspectFields") or []) < len(xv_s1.get("suspectFields") or []))
+        )
+        improved = bool(
+            (cand_audit.get("fully_balanced") and not base_audit.get("fully_balanced"))
+            or (cand_blk_cnt < base_blk_cnt)
+            or (cand_fit > base_fit)
+            or header_improved
+        )
+        if not improved:
+            return {"improved": False, "skipped": False, "reason": "no_gain", "regionsRun": regions_ran}
+
+        wo["rawOcrText"] = new_raw
+        wo["canonical"] = cand_canon
+        wo["audit"] = cand_audit
+        if cand_mem is not None:
+            wo["supplierMemory"] = cand_mem
+        cur_eng = str(wo.get("engineUsed") or "")
+        if "RegionReOCR" not in cur_eng:
+            wo["engineUsed"] = f"{cur_eng}+RegionReOCR" if cur_eng else "RegionReOCR"
+
+        model_name = Path(qwen_model).name if qwen_model else "Qwen3VL-4B"
+        trace = wo.get("agentPipelineTrace")
+        if isinstance(trace, dict):
+            trace["targetedRegionReocr"] = regions_ran
+        if cand_audit.get("fully_balanced") and not cand_audit.get("needs_ai_crosscheck"):
+            s2_meta = {
+                "enabled": True,
+                "stage1AuditCrossVerified": True,
+                "stage1Passed": bool(cand_xv.get("stage1Passed", True)),
+                "stage2AiCrossChecked": True,
+                "stage2Model": model_name,
+                "stage2Method": "targeted_region_reocr",
+                "agreed": True,
+                "correctionsApplied": corrections,
+                "aiNotes": f"Targeted region re-OCR repaired: {', '.join(regions_ran)}",
+                "suspectFieldsRemaining": list(cand_xv.get("suspectFields") or []),
+                "elapsedSec": round(time.perf_counter() - t0, 2),
+            }
+            cand_audit["two_stage_verification"] = s2_meta
+            if isinstance(trace, dict):
+                trace["twoStageVerification"] = s2_meta
+        return {
+            "improved": True,
+            "fullyBalanced": bool(cand_audit.get("fully_balanced")),
+            "skipped": False,
+            "regionsRun": regions_ran,
+            "corrections": corrections,
+        }
     finally:
         if own_session is not None:
             try:

@@ -381,6 +381,50 @@ def crop_footer_strip(p2_img_path: Path, dst_path: Path, top_ratio: float = 0.50
     return crop_vertical_band(p2_img_path, dst_path, top_ratio=top_ratio, bottom_ratio=1.0)
 
 
+def crop_header_strip(p2_img_path: Path, dst_path: Path, bottom_ratio: float = 0.38) -> Path:
+    """Create a top header crop for fast targeted seller/buyer/invoice/date recovery."""
+    return crop_vertical_band(p2_img_path, dst_path, top_ratio=0.0, bottom_ratio=bottom_ratio)
+
+
+def crop_table_region(
+    p2_img_path: Path,
+    dst_path: Path,
+    min_top: float = 0.14,
+    max_bottom: float = 0.88,
+) -> Path:
+    """Detect item-table bounds via horizontal rule lines and crop only the table band as lossless PNG."""
+    p2_img_path = Path(p2_img_path)
+    dst_path = Path(dst_path)
+    img = cv2.imread(str(p2_img_path))
+    if img is None:
+        return p2_img_path
+    h, w = img.shape[:2]
+    if h < 400 or h < w:
+        return p2_img_path
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    bw = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 25, 15)
+    horiz_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, w // 5), 1))
+    horiz = cv2.morphologyEx(bw, cv2.MORPH_OPEN, horiz_k)
+    row_cov = np.count_nonzero(horiz, axis=1)
+    line_ys = np.where(row_cov >= int(0.40 * w))[0]
+
+    if len(line_ys) >= 2 and (int(line_ys[-1]) - int(line_ys[0])) >= int(0.18 * h):
+        y0 = max(0, int(line_ys[0]) - int(0.05 * h))
+        y1 = min(h, int(line_ys[-1]) + int(0.05 * h))
+    else:
+        y0 = int(h * min_top)
+        y1 = int(h * max_bottom)
+
+    if (y1 - y0) >= int(0.92 * h) or (y1 - y0) < 160:
+        return p2_img_path
+
+    crop = img[y0:y1, 0:w]
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(dst_path), crop)
+    return dst_path
+
+
 def _preprocess_single_page(
     idx: int,
     total: int,

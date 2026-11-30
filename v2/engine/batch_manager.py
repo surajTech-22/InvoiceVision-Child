@@ -41,8 +41,10 @@ from hybrid_merger import (
     RemoteLlamaSession,
     apply_qwen_escalation_to_worker_payload,
     apply_table_helper_to_worker_payload,
+    apply_targeted_region_reocr_to_worker_payload,
     apply_text_ai_repair_to_worker_payload,
     apply_two_stage_cross_verify_to_worker_payload,
+    classify_disagreement_regions,
     get_remote_gpu_config,
     img_to_data_url,
     is_partial_continuation_payload,
@@ -856,9 +858,20 @@ class ManagerAgent:
                         if base_txt.lower().count("<table") > base_txt.lower().count("</table>"):
                             base_txt += "</table>\n\n"
                         joined_recovery = "\n\n".join(cleaned_parts)
-                        ctx.raw_ocr_text = base_txt + "\n\n" + joined_recovery
-                        if ctx.page_texts:
-                            ctx.page_texts[-1] = (ctx.page_texts[-1] or "") + "\n\n" + joined_recovery
+                        # On non-truncated bills, drop any duplicate item table re-read by the footer crop
+                        # so only footer summary totals/tax summary/words append.
+                        if not (is_trunc or has_rep_loop) and "<table" in base_txt.lower():
+                            def _strip_dup_item_tbl(m_tbl: re.Match[str]) -> str:
+                                tbl_html = m_tbl.group(0)
+                                low_t = tbl_html.lower()
+                                is_item = bool(re.search(r"\b(?:item\s*name|description\s*of\s*goods|net\s*price|mrp|sr\.?\s*no|qty)\b", low_t))
+                                is_tax_sum = bool(re.search(r"\b(?:tax\s*summary|hsn\s*(?:code)?/sac)\b", low_t))
+                                return "" if (is_item and not is_tax_sum) else tbl_html
+                            joined_recovery = re.sub(r"<table\b[^>]*>.*?</table>", _strip_dup_item_tbl, joined_recovery, flags=re.IGNORECASE | re.DOTALL).strip()
+                        if joined_recovery:
+                            ctx.raw_ocr_text = base_txt + "\n\n" + joined_recovery
+                            if ctx.page_texts:
+                                ctx.page_texts[-1] = (ctx.page_texts[-1] or "") + "\n\n" + joined_recovery
                         pkt["ocr_truncated"] = False
                         is_trunc = False
                         initialize_base_parse(ctx)
@@ -1145,6 +1158,33 @@ class ManagerAgent:
                     and not is_partial_continuation_payload(payload)
                 ):
                     cur_audit = payload.get("audit") or {}
+                    reg = classify_disagreement_regions(cur_audit, payload.get("canonical"), str(ctx.raw_ocr_text or ""))
+                    if job.mode in ("auto", "hybrid") and (reg.get("header") or reg.get("footer")):
+                        try:
+                            reg_res = self._run_text_or_remote(
+                                eff_text_model,
+                                log_dir,
+                                lambda srv_reg: apply_targeted_region_reocr_to_worker_payload(
+                                    payload,
+                                    llama_server=self.llama_server,
+                                    qwen_model=eff_text_model,
+                                    qwen_mmproj=eff_qwen_mmproj,
+                                    work_dir=work_dir,
+                                    client_gstin=job.client_gstin,
+                                    direction=job.direction,
+                                    memory_db=str(job.memory_db or ""),
+                                    threads=self.threads,
+                                    cache_dir=self.cache_dir,
+                                    server_session=srv_reg,
+                                ),
+                                mmproj_path=eff_qwen_mmproj,
+                            )
+                            if isinstance(reg_res, dict) and reg_res.get("improved"):
+                                ctx.raw_ocr_text = str(payload.get("rawOcrText") or ctx.raw_ocr_text)
+                        except Exception as reg_ex:
+                            trace["agentWarnings"].append(f"Targeted RegionReOCR skipped: {type(reg_ex).__name__}: {reg_ex}")
+
+                    cur_audit = payload.get("audit") or {}
                     need_esc = (
                         not cur_audit.get("fully_balanced")
                         or int(cur_audit.get("row_count") or 0) == 0
@@ -1182,12 +1222,12 @@ class ManagerAgent:
                             or bool(cur_audit.get("missing_invoice_date"))
                         )
 
-                    # Run warm Stage-2 Cross-Check inside the serialized per-bill turn unless full Qwen3-VL-4B escalation is needed.
+                    # Skip redundant GPU swap on 100% Stage-1-agreed balanced bills; only swap when needs_ai_crosscheck is True.
                     two_stg = cur_audit.get("two_stage_verification") or {}
                     if (
                         not two_stg.get("stage2AiCrossChecked")
                         and not (job.mode == "hybrid" and need_esc)
-                        and (job.mode in ("hybrid", "qwen") or bool(cur_audit.get("needs_ai_crosscheck")))
+                        and (job.mode == "qwen" or bool(cur_audit.get("needs_ai_crosscheck")))
                     ):
                         try:
                             self._run_text_or_remote(
@@ -1209,6 +1249,23 @@ class ManagerAgent:
                             )
                         except Exception as s2_ex:
                             trace["agentWarnings"].append(f"Stage2 CrossVerify skipped: {type(s2_ex).__name__}: {s2_ex}")
+                    elif not two_stg.get("stage2AiCrossChecked") and cur_audit.get("fully_balanced") and not cur_audit.get("needs_ai_crosscheck"):
+                        fast_s2 = {
+                            "enabled": True,
+                            "stage1AuditCrossVerified": True,
+                            "stage1Passed": True,
+                            "stage2AiCrossChecked": False,
+                            "stage2Model": eff_text_model.name,
+                            "stage2Method": "stage1_unanimous_fast_pass",
+                            "agreed": True,
+                            "correctionsApplied": [],
+                            "aiNotes": "Stage 1 Audit and LightOnOCR 100% balanced and agreed; skipped redundant GPU swap.",
+                            "suspectFieldsRemaining": [],
+                            "elapsedSec": 0.0,
+                        }
+                        cur_audit["two_stage_verification"] = fast_s2
+                        if isinstance(trace, dict):
+                            trace["twoStageVerification"] = fast_s2
 
                 payload["elapsedSec"] = round(time.perf_counter() - float(pkt["started"]), 2)
                 out_path = Path(job.output_path).resolve()

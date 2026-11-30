@@ -345,6 +345,61 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
         except Exception as th_ex:
             emit_progress(args.progress, 61, f"Table Helper note ({type(th_ex).__name__}); continuing...")
 
+    if canon_lighton is not None and combined_lighton.strip() and mode in ("auto", "hybrid") and not is_partial_continuation:
+        try:
+            from hybrid_merger import apply_targeted_region_reocr_to_worker_payload, classify_disagreement_regions
+
+            reg_aud = canon_lighton.get("_audit") or audit_invoice_math(
+                canon_lighton,
+                raw_text=combined_lighton,
+                qr_einvoice=qr_einv,
+                known_client_gstin=args.client_gstin,
+                direction_hint=args.direction,
+            )
+            reg_flags = classify_disagreement_regions(reg_aud, canon_lighton, combined_lighton)
+            q_vis_m = qwen_model if qwen_model.is_file() else qwen_text_model
+            q_vis_mm = qwen_mmproj if qwen_mmproj.is_file() else None
+            if (reg_flags.get("header") or reg_flags.get("footer")) and (q_vis_m.is_file() or get_remote_gpu_config()):
+                emit_progress(args.progress, 61, "Re-reading cropped disagreeing header/footer region...")
+                reg_wo = {
+                    "engineUsed": engine_used,
+                    "preprocessedImages": [str(p) for p in p2_paths],
+                    "qrInfo": qr_info,
+                    "canonical": canon_lighton,
+                    "audit": reg_aud,
+                    "supplierMemory": memory_meta,
+                    "rawOcrText": combined_lighton,
+                }
+                reg_res = apply_targeted_region_reocr_to_worker_payload(
+                    reg_wo,
+                    llama_server=llama_server,
+                    qwen_model=q_vis_m,
+                    qwen_mmproj=q_vis_mm,
+                    work_dir=work_dir,
+                    client_gstin=args.client_gstin,
+                    direction=args.direction,
+                    memory_db=memory_db,
+                    threads=args.threads,
+                )
+                if reg_res.get("improved"):
+                    combined_lighton = str(reg_wo["rawOcrText"])
+                    final_raw = combined_lighton
+                    canon_lighton = reg_wo["canonical"]
+                    canon_lighton["_audit"] = reg_wo["audit"]
+                    final_canon = canon_lighton
+                    engine_used = str(reg_wo["engineUsed"])
+                    memory_meta = reg_wo.get("supplierMemory") or memory_meta
+                    r_aud = reg_wo["audit"]
+                    need_escalation = bool(
+                        not r_aud.get("fully_balanced")
+                        or int(r_aud.get("row_count") or 0) == 0
+                        or not r_aud.get("seller_gstin_valid")
+                        or not r_aud.get("buyer_gstin_valid")
+                        or bool(r_aud.get("missing_invoice_date"))
+                    )
+        except Exception as reg_ex:
+            emit_progress(args.progress, 61, f"Region Re-OCR note ({type(reg_ex).__name__}); continuing...")
+
     if need_escalation and canon_lighton is not None and combined_lighton.strip():
         text_ai_model = qwen_text_model if qwen_text_model.is_file() else qwen_model
         if text_ai_model.is_file() and should_attempt_stage25_text_ai(canon_lighton.get("_audit") or {}, combined_lighton, canon_lighton):
@@ -425,7 +480,7 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
         "agentPipelineTrace": {},
     }
 
-    if not is_partial_continuation and (mode in ("hybrid", "qwen") or bool(audit.get("needs_ai_crosscheck"))):
+    if not is_partial_continuation and (mode == "qwen" or bool(audit.get("needs_ai_crosscheck"))):
         two_stg = (audit.get("two_stage_verification") or {}) if isinstance(audit, dict) else {}
         if not two_stg.get("stage2AiCrossChecked"):
             x_model = qwen_text_model if qwen_text_model.is_file() else qwen_model
@@ -446,6 +501,23 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
                     )
                 except Exception:
                     pass
+    elif not is_partial_continuation and audit.get("fully_balanced") and not audit.get("needs_ai_crosscheck"):
+        two_stg = (audit.get("two_stage_verification") or {}) if isinstance(audit, dict) else {}
+        if not two_stg.get("stage2AiCrossChecked"):
+            x_model = qwen_text_model if qwen_text_model.is_file() else qwen_model
+            audit["two_stage_verification"] = {
+                "enabled": True,
+                "stage1AuditCrossVerified": True,
+                "stage1Passed": True,
+                "stage2AiCrossChecked": False,
+                "stage2Model": x_model.name if x_model else "",
+                "stage2Method": "stage1_unanimous_fast_pass",
+                "agreed": True,
+                "correctionsApplied": [],
+                "aiNotes": "Stage 1 Audit and LightOnOCR 100% balanced and agreed; skipped redundant GPU swap.",
+                "suspectFieldsRemaining": [],
+                "elapsedSec": 0.0,
+            }
     payload["elapsedSec"] = round(time.perf_counter() - t_start, 2)
     return payload
 
@@ -687,7 +759,7 @@ def main() -> int:
         if is_partial_continuation_payload(payload_dict):
             return False
         audit_pl = payload_dict.get("audit") or {}
-        if mode not in ("hybrid", "qwen") and not audit_pl.get("needs_ai_crosscheck"):
+        if mode != "qwen" and not audit_pl.get("needs_ai_crosscheck"):
             return False
         two_stg = audit_pl.get("two_stage_verification") or {}
         if two_stg.get("stage2AiCrossChecked"):
