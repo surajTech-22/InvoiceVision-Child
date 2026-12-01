@@ -2822,7 +2822,8 @@ def run_user_region_reocr(
                 continue
             agent_name = _AGENT_NAME_ALIASES.get(raw_agent_name, raw_agent_name)
             page_idx = max(0, min(len(img_candidates) - 1, int(item.get("pageIndex") or 0)))
-            src_img = img_candidates[page_idx]
+            explicit_img = str(item.get("imagePath") or "").strip()
+            src_img = Path(explicit_img) if (explicit_img and Path(explicit_img).is_file()) else img_candidates[page_idx]
             crop_png = _crop_normalized_region_png(
                 src_img,
                 prep_dir / f"{src_img.stem}_{agent_name}_{idx}.png",
@@ -3092,6 +3093,9 @@ def run_user_region_reocr(
                 qr_info=qr_info,
                 cache_dir=cache_dir,
                 audit_child_agents=trace.get("auditChildAgents") if isinstance(trace, dict) else None,
+                engine_used=str(wo.get("engineUsed") or ""),
+                pipeline_trace=trace,
+                supplier_memory=wo.get("supplierMemory"),
             )
             by_name = {str(r.get("agentName") or ""): r for r in located}
             for item in region_items:
@@ -3102,12 +3106,20 @@ def run_user_region_reocr(
                     rev_hits = [k for k in by_name if _AGENT_NAME_ALIASES.get(k, k) == _AGENT_NAME_ALIASES.get(an_raw, an_raw)]
                     an = rev_hits[0] if rev_hits else ""
                 if an and an in by_name:
-                    by_name[an]["x1"] = float(item.get("x1") or by_name[an]["x1"])
-                    by_name[an]["y1"] = float(item.get("y1") or by_name[an]["y1"])
-                    by_name[an]["x2"] = float(item.get("x2") or by_name[an]["x2"])
-                    by_name[an]["y2"] = float(item.get("y2") or by_name[an]["y2"])
-                    by_name[an]["userHint"] = str(item.get("userHint") or "")
-                    by_name[an]["isModified"] = False
+                    target = by_name[an]
+                    target["x1"] = float(item.get("x1") or target["x1"])
+                    target["y1"] = float(item.get("y1") or target["y1"])
+                    target["x2"] = float(item.get("x2") or target["x2"])
+                    target["y2"] = float(item.get("y2") or target["y2"])
+                    target["hasRegion"] = True
+                    target["isUserDrawn"] = True
+                    target["extractedBy"] = "User Region Re-OCR"
+                    target["sourceEngine"] = "User Region Re-OCR"
+                    sub_a = str(target.get("subAgent") or an)
+                    ch_a = str(target.get("childAgent") or f"audit_{an}")
+                    target["provenanceChain"] = f"Engine: User Region Re-OCR -> Sub-Agent: {sub_a} -> Child Audit: {ch_a}"
+                    target["userHint"] = str(item.get("userHint") or "")
+                    target["isModified"] = False
             wo["agentRegions"] = located
         except Exception:
             pass

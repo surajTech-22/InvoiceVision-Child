@@ -519,15 +519,60 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
                 "elapsedSec": 0.0,
             }
     try:
+        from concurrent.futures import ThreadPoolExecutor
+        from category_agents import InvoiceWorkContext, discover_bill_categories
+        from gst_math import run_parallel_category_audits
+
+        inv_id = Path(args.output).stem if getattr(args, "output", None) else work_dir.name
+        tmp_ctx = InvoiceWorkContext(
+            invoice_id=inv_id,
+            raw_ocr_text=str(payload.get("rawOcrText") or ""),
+            page_texts=[p.strip() for p in re.split(r"<!--\s*PAGE\s+BREAK\s*-->", str(payload.get("rawOcrText") or ""), flags=re.IGNORECASE) if p.strip()] or [str(payload.get("rawOcrText") or "")],
+            qr_info=payload.get("qrInfo") or {},
+            client_gstin=args.client_gstin,
+            direction=args.direction,
+            memory_db=Path(memory_db) if memory_db else None,
+            canonical=dict(payload.get("canonical") or {}),
+        )
+        dispatched_cats = discover_bill_categories(tmp_ctx)
+        canon_for_audit = dict(payload.get("canonical") or {})
+        canon_for_audit["_meta"] = {"raw_text": str(payload.get("rawOcrText") or "")}
+        with ThreadPoolExecutor(max_workers=4) as _ap:
+            _, child_res = run_parallel_category_audits(
+                canon_for_audit,
+                dispatched_cats,
+                _ap,
+                qr_einvoice=(payload.get("qrInfo") or {}).get("einvoice"),
+            )
+        payload["agentPipelineTrace"] = {
+            "invoiceId": inv_id,
+            "dispatchedCategories": dispatched_cats,
+            "categoryAgentCount": len(dispatched_cats),
+            "auditAgentCount": len(child_res),
+            "auditChildAgents": child_res,
+            "tableHelperAssisted": "GLM-TableHelper" in str(payload.get("engineUsed") or ""),
+            "tableHelperModel": "GLM-OCR-Q8_0" if "GLM-TableHelper" in str(payload.get("engineUsed") or "") else "",
+            "qwenEscalated": "Qwen3-VL" in str(payload.get("engineUsed") or ""),
+            "twoStageVerification": (payload.get("audit") or {}).get("two_stage_verification") or {},
+        }
+    except Exception:
+        pass
+    try:
         from region_locator import locate_agent_regions
 
         cache_p = Path(args.cache_dir) if getattr(args, "cache_dir", None) else (Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "aah_ivc_cache")
+        tr = payload.get("agentPipelineTrace") if isinstance(payload.get("agentPipelineTrace"), dict) else {}
         payload["agentRegions"] = locate_agent_regions(
             [str(p) for p in (p2_paths or raw_pages)],
             payload.get("canonical") or {},
             audit=payload.get("audit") or {},
+            agent_notes=tr.get("agentNotes") if isinstance(tr, dict) else None,
             qr_info=payload.get("qrInfo") or {},
             cache_dir=cache_p,
+            audit_child_agents=tr.get("auditChildAgents") if isinstance(tr, dict) else None,
+            engine_used=str(payload.get("engineUsed") or ""),
+            pipeline_trace=tr,
+            supplier_memory=payload.get("supplierMemory"),
         )
     except Exception:
         payload.setdefault("agentRegions", [])
@@ -748,6 +793,9 @@ def main() -> int:
                 qr_info=payload_dict.get("qrInfo") or {},
                 cache_dir=cache_dir,
                 audit_child_agents=tr.get("auditChildAgents") if isinstance(tr, dict) else None,
+                engine_used=str(payload_dict.get("engineUsed") or ""),
+                pipeline_trace=tr,
+                supplier_memory=payload_dict.get("supplierMemory"),
             )
         except Exception:
             payload_dict.setdefault("agentRegions", [])

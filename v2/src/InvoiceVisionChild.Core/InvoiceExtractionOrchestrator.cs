@@ -412,20 +412,37 @@ public static class InvoiceExtractionOrchestrator
             foreach (var regEl in regArr.EnumerateArray())
             {
                 if (regEl.ValueKind != JsonValueKind.Object) continue;
+                var x1 = ReadDouble(regEl, "x1");
+                var y1 = ReadDouble(regEl, "y1");
+                var x2 = ReadDouble(regEl, "x2");
+                var y2 = ReadDouble(regEl, "y2");
+                var hasReg = regEl.TryGetProperty("hasRegion", out var hrEl) &&
+                             (hrEl.ValueKind == JsonValueKind.True || hrEl.ValueKind == JsonValueKind.False)
+                    ? hrEl.ValueKind == JsonValueKind.True
+                    : (x2 - x1 > 0.01 && y2 - y1 > 0.01);
+                var srcEng = ReadStr(regEl, "sourceEngine", "Auto");
+                var extBy = ReadStr(regEl, "extractedBy");
+                if (string.IsNullOrWhiteSpace(extBy)) extBy = srcEng;
                 var box = new AgentRegionBox
                 {
                     AgentName = ReadStr(regEl, "agentName"),
                     DisplayName = ReadStr(regEl, "displayName"),
                     PageIndex = regEl.TryGetProperty("pageIndex", out var pi) && pi.TryGetInt32(out var piVal) ? piVal : 0,
-                    X1 = ReadDouble(regEl, "x1"),
-                    Y1 = ReadDouble(regEl, "y1"),
-                    X2 = ReadDouble(regEl, "x2"),
-                    Y2 = ReadDouble(regEl, "y2"),
+                    X1 = x1,
+                    Y1 = y1,
+                    X2 = x2,
+                    Y2 = y2,
+                    HasRegion = hasReg,
+                    IsUserDrawn = ReadBool(regEl, "isUserDrawn"),
                     Passed = !regEl.TryGetProperty("passed", out var pEl) || pEl.ValueKind == JsonValueKind.True,
                     Summary = ReadStr(regEl, "summary"),
                     IssueText = ReadStr(regEl, "issueText"),
                     FormulaText = ReadStr(regEl, "formulaText"),
-                    SourceEngine = ReadStr(regEl, "sourceEngine", "Auto"),
+                    SourceEngine = srcEng,
+                    ExtractedBy = extBy,
+                    SubAgent = ReadStr(regEl, "subAgent"),
+                    ChildAgent = ReadStr(regEl, "childAgent"),
+                    ProvenanceChain = ReadStr(regEl, "provenanceChain"),
                     UserHint = ReadStr(regEl, "userHint"),
                     IsModified = ReadBool(regEl, "isModified")
                 };
@@ -793,6 +810,16 @@ public static class InvoiceExtractionOrchestrator
                 targetBox.Y1 = prevBox.Y1;
                 targetBox.X2 = prevBox.X2;
                 targetBox.Y2 = prevBox.Y2;
+                targetBox.HasRegion = prevBox.HasRegion;
+                targetBox.IsUserDrawn = prevBox.IsUserDrawn;
+                if (!string.IsNullOrWhiteSpace(prevBox.ExtractedBy))
+                    targetBox.ExtractedBy = prevBox.ExtractedBy;
+                if (!string.IsNullOrWhiteSpace(prevBox.SubAgent))
+                    targetBox.SubAgent = prevBox.SubAgent;
+                if (!string.IsNullOrWhiteSpace(prevBox.ChildAgent))
+                    targetBox.ChildAgent = prevBox.ChildAgent;
+                if (!string.IsNullOrWhiteSpace(prevBox.ProvenanceChain))
+                    targetBox.ProvenanceChain = prevBox.ProvenanceChain;
                 targetBox.UserHint = prevBox.UserHint;
                 targetBox.IsModified = true;
             }

@@ -766,6 +766,77 @@ internal static class Program
         AgentCalculationEngine.BuildOrRefreshAgentViews(conv);
         Check(conv.Seller.Address == "44 Bazaar St, Mysuru 570001" && conv.Seller.Pincode == "570001" && conv.Seller.Pan == "ABCDE1234F", "Converted Seller Address/PIN/PAN mismatch");
         Check(conv.Rows[0].LockGstRate && conv.Rows[0].GstRateSource == "explicit_zero", "Explicit 0% metadata must round-trip");
-        Check(conv.AgentRegions.Any(r => r.AgentName == "supplier_identity" && Math.Abs(r.X1 - 0.05) < 0.001), "AgentRegion coordinates must round-trip");
+        Check(conv.AgentRegions.Any(r => r.AgentName == "supplier_identity" && Math.Abs(r.X1 - 0.05) < 0.001 && r.HasRegion), "AgentRegion coordinates & HasRegion must round-trip");
+        Check(conv.AgentRegions.Where(r => r.AgentName != "supplier_identity").All(r => !r.HasRegion && r.X1 == 0.0 && r.X2 == 0.0),
+            "Unlocated agents created by BuildOrRefreshAgentViews must have HasRegion=false and zero fabricated box coordinates");
+
+        // 5. Real Engine/Sub-Agent/Child-Agent provenance fields + HasRegion/IsUserDrawn round-trip cleanly
+        var provJson = JsonSerializer.Serialize(new
+        {
+            engineUsed = "LightOnOCR-2-1B-P2",
+            elapsedSec = 2.1,
+            qrInfo = new { },
+            agentRegions = new object[]
+            {
+                new
+                {
+                    agentName = "line_items",
+                    displayName = "Line Items & Table",
+                    pageIndex = 0,
+                    x1 = 0.05,
+                    y1 = 0.30,
+                    x2 = 0.90,
+                    y2 = 0.60,
+                    hasRegion = true,
+                    isUserDrawn = true,
+                    passed = true,
+                    summary = "1 item",
+                    sourceEngine = "LightOnOCR-2-1B-P2",
+                    extractedBy = "LightOnOCR-2-1B-P2",
+                    subAgent = "line_items (Category Sub-Agent)",
+                    childAgent = "audit_line_items [PASS · 0.05ms]",
+                    provenanceChain = "Engine: LightOnOCR-2-1B-P2 -> Sub-Agent: line_items (Category Sub-Agent) -> Child Audit: audit_line_items [PASS · 0.05ms]"
+                },
+                new
+                {
+                    agentName = "qr_authority",
+                    displayName = "NIC e-Invoice QR",
+                    pageIndex = 0,
+                    x1 = 0.0,
+                    y1 = 0.0,
+                    x2 = 0.0,
+                    y2 = 0.0,
+                    hasRegion = false,
+                    isUserDrawn = false,
+                    passed = true,
+                    summary = "No QR",
+                    sourceEngine = "Not Detected",
+                    extractedBy = "Not Detected",
+                    subAgent = "qr_authority (Parser Fallback)",
+                    childAgent = "audit_qr_authority [Not Run]",
+                    provenanceChain = string.Empty
+                }
+            },
+            canonical = new
+            {
+                documentType = "Tax Invoice",
+                invoiceNumber = "INV-100",
+                invoiceDate = "2026-12-01",
+                taxBasis = "Exclusive",
+                seller = new { name = "ABC FOODS", gstin = seller },
+                buyer = new { name = "BALAJI", gstin = buyer },
+                taxableTotal = 100m,
+                invoiceTotal = 100m,
+                rows = new[] { new { description = "ITEM", hsnSac = "1001", taxable = 100m, gstRate = 0m, lineTotal = 100m } }
+            }
+        });
+        var provConv = InvoiceExtractionOrchestrator.ConvertWorkerPayloadToResult(provJson, new InvoiceExtractionRequest { ClientGstin = buyer }, []);
+        AgentCalculationEngine.BuildOrRefreshAgentViews(provConv);
+        var liBox = provConv.AgentRegions.First(r => r.AgentName == "line_items");
+        var qrBox = provConv.AgentRegions.First(r => r.AgentName == "qr_authority");
+        Check(liBox.HasRegion && liBox.IsUserDrawn, "line_items HasRegion/IsUserDrawn must round-trip");
+        Check(liBox.ExtractedBy == "LightOnOCR-2-1B-P2" && liBox.SubAgent.Contains("Category Sub-Agent") && liBox.ChildAgent.Contains("audit_line_items [PASS"),
+            "Real provenance fields must be preserved without overwriting");
+        Check(!qrBox.HasRegion && qrBox.ExtractedBy == "Not Detected", "Absent QR must stay HasRegion=false and Not Detected");
     }
 }

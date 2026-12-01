@@ -19,6 +19,8 @@ public sealed class AgentListItemVm
     public Brush StatusBg { get; init; } = Brushes.DarkGreen;
     public Brush StatusFg { get; init; } = Brushes.White;
     public string PageLabel { get; init; } = "P1";
+    public string SourceBadge { get; init; } = string.Empty;
+    public string ToolTipText { get; init; } = string.Empty;
     public string Summary { get; init; } = string.Empty;
     public AgentRegionBox Box { get; init; } = new();
 }
@@ -98,7 +100,9 @@ public partial class MainWindow
                     StatusLabel = label,
                     StatusBg = bg,
                     StatusFg = fg,
-                    PageLabel = $"P{box.PageIndex + 1}",
+                    PageLabel = box.HasRegion ? $"P{box.PageIndex + 1}" : "-",
+                    SourceBadge = FormatSourceBadge(box),
+                    ToolTipText = string.IsNullOrWhiteSpace(box.ProvenanceChain) ? box.ExtractedBy : box.ProvenanceChain,
                     Summary = box.Summary,
                     Box = box
                 });
@@ -130,8 +134,48 @@ public partial class MainWindow
         }
     }
 
+    private static string FormatSourceBadge(AgentRegionBox box)
+    {
+        var ext = (string.IsNullOrWhiteSpace(box.ExtractedBy) ? box.SourceEngine : box.ExtractedBy).Trim();
+        if (string.IsNullOrWhiteSpace(ext) || ext.Equals("Not Detected", StringComparison.OrdinalIgnoreCase))
+            return "Not Detected";
+        if (ext.Contains("User Region Re-OCR", StringComparison.OrdinalIgnoreCase))
+            return "User Re-OCR";
+        if (ext.Contains("User Override", StringComparison.OrdinalIgnoreCase))
+            return "User Override";
+        if (ext.Contains("NIC", StringComparison.OrdinalIgnoreCase) && ext.Contains("QR", StringComparison.OrdinalIgnoreCase))
+            return ext.Contains("LightOn", StringComparison.OrdinalIgnoreCase) ? "NIC QR+LightOn" : "NIC QR";
+        if (ext.Contains("GLM-OCR", StringComparison.OrdinalIgnoreCase))
+            return "LightOn+GLM";
+        if (ext.Contains("Qwen3-VL", StringComparison.OrdinalIgnoreCase))
+            return ext.Contains("LightOn", StringComparison.OrdinalIgnoreCase) ? "LightOn+Qwen" : "Qwen3-VL";
+        if (ext.Contains("Supplier Memory", StringComparison.OrdinalIgnoreCase))
+            return "LightOn+Mem";
+        if (ext.Contains("Cached", StringComparison.OrdinalIgnoreCase))
+            return "LightOn (Cache)";
+        if (ext.Contains("LightOn", StringComparison.OrdinalIgnoreCase))
+            return "LightOnOCR";
+        return ext.Length > 16 ? ext[..16] : ext;
+    }
+
     private AgentRegionBox? GetSelectedAgentBox() =>
         _currentResult.AgentRegions.FirstOrDefault(b => b.AgentName.Equals(_selectedAgentName, StringComparison.OrdinalIgnoreCase));
+
+    private void ClearSelectedBox_Click(object sender, RoutedEventArgs e)
+    {
+        var box = GetSelectedAgentBox();
+        if (box is null) return;
+        box.HasRegion = false;
+        box.IsUserDrawn = false;
+        box.IsModified = false;
+        box.X1 = 0.0;
+        box.Y1 = 0.0;
+        box.X2 = 0.0;
+        box.Y2 = 0.0;
+        RefreshAgentListAndSelection();
+        RenderAgentOverlays();
+        StatusFooterText.Text = $"Cleared box overlay for {box.DisplayName}.";
+    }
 
     private void PopulateAgentInspector(AgentRegionBox box)
     {
@@ -140,8 +184,17 @@ public partial class MainWindow
         try
         {
             SelectedAgentTitleText.Text = string.IsNullOrWhiteSpace(box.DisplayName) ? box.AgentName : box.DisplayName;
-            SelectedAgentBoxCoordsText.Text = string.Create(CultureInfo.InvariantCulture,
-                $"Page {box.PageIndex + 1} · [{box.X1:0.00}, {box.Y1:0.00}] → [{box.X2:0.00}, {box.Y2:0.00}] · {box.SourceEngine}");
+            var hasBox = box.HasRegion && (box.X2 - box.X1) > 0.005 && (box.Y2 - box.Y1) > 0.005;
+            SelectedAgentBoxCoordsText.Text = hasBox
+                ? string.Create(CultureInfo.InvariantCulture, $"Page {box.PageIndex + 1} · [{box.X1:0.00}, {box.Y1:0.00}] → [{box.X2:0.00}, {box.Y2:0.00}]")
+                : "No box on photo (use Draw Box to mark area)";
+            if (SelectedAgentProvenanceText is not null)
+            {
+                var ext = string.IsNullOrWhiteSpace(box.ExtractedBy) ? box.SourceEngine : box.ExtractedBy;
+                var sub = string.IsNullOrWhiteSpace(box.SubAgent) ? box.AgentName : box.SubAgent;
+                var ch = string.IsNullOrWhiteSpace(box.ChildAgent) ? $"audit_{box.AgentName}" : box.ChildAgent;
+                SelectedAgentProvenanceText.Text = $"Extracted By: {ext}\nSub-Agent: {sub}  ·  Child Audit: {ch}";
+            }
             SelectedAgentFormulaBox.Text = box.FormulaText;
             if (!string.IsNullOrWhiteSpace(box.IssueText))
             {
@@ -429,7 +482,19 @@ public partial class MainWindow
             System.Windows.MessageBox.Show(this, _runtime.Summary, "Runtime Missing", MessageBoxButton.OK, MessageBoxImage.Error);
             return;
         }
-        var items = boxes.Select(b => new AgentRegionReocrItem
+        var validBoxes = boxes.Where(b => b.HasRegion && (b.X2 - b.X1) > 0.005 && (b.Y2 - b.Y1) > 0.005).ToList();
+        if (validBoxes.Count == 0)
+        {
+            var firstTitle = boxes.FirstOrDefault()?.DisplayName ?? "this agent";
+            System.Windows.MessageBox.Show(this,
+                $"Click 'Draw Box' and drag a box on the photo for {firstTitle} before running Re-OCR.",
+                "No Region Box Selected",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return;
+        }
+        var activePage = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
+        var items = validBoxes.Select(b => new AgentRegionReocrItem
         {
             AgentName = b.AgentName,
             PageIndex = b.PageIndex,
@@ -437,7 +502,8 @@ public partial class MainWindow
             Y1 = b.Y1,
             X2 = b.X2,
             Y2 = b.Y2,
-            UserHint = b.UserHint ?? string.Empty
+            UserHint = b.UserHint ?? string.Empty,
+            ImagePath = b.PageIndex == activePage ? (_activeDisplayedImagePath ?? string.Empty) : string.Empty
         }).ToList();
 
         _runCts?.Cancel();
@@ -497,11 +563,19 @@ public partial class MainWindow
         if (w <= 4 || h <= 4) return;
 
         var activePage = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
-        foreach (var box in _currentResult.AgentRegions)
-        {
-            if (box.PageIndex != activePage && _currentResult.AgentRegions.Any(r => r.PageIndex == activePage))
-                continue;
+        var selectedOnly = SelectedOnlyBoxCheck?.IsChecked == true;
+        var hasActivePageBox = _currentResult.AgentRegions.Any(r => r.HasRegion && r.PageIndex == activePage);
+        var visibleBoxes = _currentResult.AgentRegions
+            .Where(b => b.HasRegion && (b.X2 - b.X1) > 0.005 && (b.Y2 - b.Y1) > 0.005)
+            .Where(b => !hasActivePageBox || b.PageIndex == activePage)
+            .Where(b => !selectedOnly || b.AgentName.Equals(_selectedAgentName, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(b => b.AgentName.Equals(_selectedAgentName, StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+            .ThenByDescending(b => Math.Max(0.0, (b.X2 - b.X1) * (b.Y2 - b.Y1)))
+            .ToList();
 
+        var rotAngle = ImageRotateTransform?.Angle ?? 0.0;
+        foreach (var box in visibleBoxes)
+        {
             var isSel = box.AgentName.Equals(_selectedAgentName, StringComparison.OrdinalIgnoreCase);
             var rx1 = Math.Clamp(box.X1, 0.0, 0.99) * w;
             var ry1 = Math.Clamp(box.Y1, 0.0, 0.99) * h;
@@ -517,14 +591,14 @@ public partial class MainWindow
                     : box.Passed
                         ? MediaColor.FromRgb(22, 163, 74)
                         : MediaColor.FromRgb(220, 38, 38);
-            var fillAlpha = (byte)(isSel ? 34 : 18);
+            var fillAlpha = (byte)(isSel ? 28 : 12);
 
             var rect = new WpfShape.Rectangle
             {
                 Width = rw,
                 Height = rh,
                 Stroke = new SolidColorBrush(strokeColor),
-                StrokeThickness = isSel ? 2.5 : 1.5,
+                StrokeThickness = isSel ? 2.6 : 1.5,
                 Fill = new SolidColorBrush(MediaColor.FromArgb(fillAlpha, strokeColor.R, strokeColor.G, strokeColor.B)),
                 Tag = box,
                 Cursor = Cursors.SizeAll
@@ -539,6 +613,7 @@ public partial class MainWindow
                 CornerRadius = new CornerRadius(3),
                 Padding = new Thickness(4, 1, 4, 1),
                 IsHitTestVisible = false,
+                LayoutTransform = Math.Abs(rotAngle) > 0.1 ? new RotateTransform(-rotAngle) : Transform.Identity,
                 Child = new TextBlock
                 {
                     Text = box.AgentName,
@@ -547,7 +622,7 @@ public partial class MainWindow
                     FontWeight = FontWeights.SemiBold
                 }
             };
-            Canvas.SetLeft(pill, rx1 + 2);
+            Canvas.SetLeft(pill, Math.Clamp(rx1 + 2, 0, Math.Max(0, w - 40)));
             Canvas.SetTop(pill, Math.Max(0, ry1 - 16));
             AgentOverlayCanvas.Children.Add(pill);
 
@@ -721,6 +796,8 @@ public partial class MainWindow
             var y2 = Math.Clamp(Math.Max(_dragStartPt.Y, cur.Y) / h, y1 + 0.03, 1.0);
             _dragBox.PageIndex = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
             _dragBox.X1 = x1; _dragBox.Y1 = y1; _dragBox.X2 = x2; _dragBox.Y2 = y2;
+            _dragBox.HasRegion = true;
+            _dragBox.IsUserDrawn = true;
             _dragBox.IsModified = true;
             DrawAgentBoxBtn.IsChecked = false;
         }

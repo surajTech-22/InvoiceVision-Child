@@ -1183,6 +1183,7 @@ def _parse_item_rows_from_matrix(
     footer_hints: Dict[str, Any] = {}
     if any(idx < len(hdr1_filled) and "incl" in hdr1_filled[idx] for idx in col_map.get("total", [])):
         footer_hints["_table_is_incl"] = True
+        footer_hints["_explicit_table_is_incl"] = True
     current_hsn = ""
     in_adjustments_section = False
 
@@ -2511,7 +2512,7 @@ def parse_document_text_to_canonical(
     all_rows: List[Dict[str, Any]] = []
     footer_hints: Dict[str, float] = {}
     if isinstance(learned_rules, dict) and learned_rules.get("taxInclusive"):
-        footer_hints["_table_is_incl"] = True
+        footer_hints["_learned_table_is_incl"] = True
     last_item_hdr_rows: List[List[str]] = []
 
     for page_mats in page_tables_list:
@@ -3571,6 +3572,8 @@ def parse_document_text_to_canonical(
                 rw = rows[ridx]
                 lt_v = float(rw["lineTotal"])
                 rw["gstRate"] = round2(rrate)
+                if str(rw.get("gstRateSource") or "") in ("", "default_zero") and rrate > 0:
+                    rw["gstRateSource"] = "tax_summary_slab"
                 if rrate == 0.0:
                     rw["taxable"] = round2(lt_v)
                     rw["cgst"] = 0.0
@@ -3633,6 +3636,8 @@ def parse_document_text_to_canonical(
                     used_indices.add(i)
                     rw = rows[i]
                     rw["gstRate"] = full_rate
+                    if str(rw.get("gstRateSource") or "") in ("", "default_zero"):
+                        rw["gstRateSource"] = "footer_ledger_inferred"
                     tx_v = float(rw["taxable"])
                     if is_igst_ledger:
                         ig_v = round2(tx_v * full_rate / 100.0)
@@ -3701,6 +3706,8 @@ def parse_document_text_to_canonical(
                 _rw["taxable"] = new_tx
                 if float(sd.get("rate") or 0.0) > 0:
                     _rw["gstRate"] = round2(float(sd["rate"]))
+                    if str(_rw.get("gstRateSource") or "") in ("", "default_zero"):
+                        _rw["gstRateSource"] = "tax_summary_hsn"
                 _rw["cgst"] = round2(float(sd.get("cgst") or 0.0))
                 _rw["sgst"] = round2(float(sd.get("sgst") or 0.0))
                 _rw["igst"] = round2(float(sd.get("igst") or 0.0))
@@ -3795,12 +3802,23 @@ def parse_document_text_to_canonical(
     cess_total = round2(summary_cess or (sum(r["cess"] for r in rows) if rows else 0.0))
 
     _sum_tx_excl_chk = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total - credit_note + round_off)
-    table_is_inclusive = bool(footer_hints.get("_table_is_incl")) or (
+    _raw_base_sum = round2(sum(float(r.get("ocrBaseAmount") or r["taxable"] or 0.0) for r in rows)) if rows else 0.0
+    _raw_excl_chk = round2((_raw_base_sum - pre_tax_disc) + cgst_total + sgst_total + igst_total + cess_total - credit_note + round_off)
+    _exclusive_raw_proven = (
+        inv_total > 0
+        and (cgst_total + sgst_total + igst_total) > 0
+        and _raw_base_sum > 0
+        and abs(_raw_excl_chk - inv_total) <= 2.0
+    )
+    table_is_inclusive = bool(footer_hints.get("_explicit_table_is_incl") or footer_hints.get("_table_is_incl")) or (
+        bool(footer_hints.get("_learned_table_is_incl")) and not _exclusive_raw_proven
+    ) or (
         inv_total > 0
         and (cgst_total + sgst_total + igst_total) > 0
         and abs(row_lt_sum - inv_total) <= max(2.0, inv_total * 0.015)
         and abs((row_lt_sum + cgst_total + sgst_total + igst_total + round_off) - inv_total) > 2.0
         and abs(_sum_tx_excl_chk - inv_total) > 2.0
+        and not _exclusive_raw_proven
     )
 
     # Single-row invoice where header tax is known (e.g. Hariisarvothama Output CGST + Output SGST) and single item row has 0 tax

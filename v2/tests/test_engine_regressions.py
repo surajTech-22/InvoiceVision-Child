@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.3")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.4")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -2285,7 +2285,7 @@ class EngineRegressionTests(unittest.TestCase):
             self.assertIn("formulaText", cat_res)
             self.assertIn("properties", cat_res)
 
-            # 2. Region locator produces 9 normalized boxes and user_region_reocr updates ONLY target agent
+            # 2. Region locator emits 9 agents with zero fake fallback zones on a blank image, and user_region_reocr updates ONLY target agent
             img_p = td_p / "inv_page1.png"
             Image.new("RGB", (800, 1100), color=(255, 255, 255)).save(img_p, format="PNG")
             boxes = region_locator.locate_agent_regions([str(img_p)], canon_z, audit=canon_z.get("_audit"), cache_dir=td_p / "cache")
@@ -2294,9 +2294,11 @@ class EngineRegressionTests(unittest.TestCase):
             self.assertIn("supplier_identity", names)
             self.assertIn("hsn_classification", names)
             for b in boxes:
-                self.assertTrue(0.0 <= b["x1"] < b["x2"] <= 1.0)
-                self.assertTrue(0.0 <= b["y1"] < b["y2"] <= 1.0)
+                self.assertFalse(b["hasRegion"])
+                self.assertEqual(b["x1"], 0.0)
+                self.assertEqual(b["x2"], 0.0)
                 self.assertIn("formulaText", b)
+                self.assertIn("provenanceChain", b)
 
             class _FakeCropVlm:
                 def chat_image_stream(self, data_url: str, prompt: str, timeout_s: int = 180, max_tokens: int = 512, json_schema=None):
@@ -2338,8 +2340,158 @@ class EngineRegressionTests(unittest.TestCase):
             self.assertEqual(u_res["regionsUpdated"], ["supplier_identity"])
             self.assertEqual(wo_u["canonical"]["seller"]["name"], "S K AGENCIES LLP")
             self.assertEqual(wo_u["canonical"]["seller"]["pincode"], "570001")
+            sup_reg = next(r for r in u_res["agentRegions"] if r["agentName"] == "supplier_identity")
+            self.assertTrue(sup_reg["hasRegion"])
+            self.assertTrue(sup_reg["isUserDrawn"])
+            self.assertEqual(sup_reg["extractedBy"], "User Region Re-OCR")
             self.assertEqual(float(wo_u["canonical"]["rows"][0]["gstRate"]), 0.0)
             self.assertIn("+UserRegionReOCR", wo_u["engineUsed"])
+
+    def test_v2104_rotated_90cw_zones_no_fake_fallbacks_and_real_provenance(self) -> None:
+        import region_locator
+
+        siddaganga_boxes = [
+            {"x1": 0.267, "y1": 0.106, "x2": 0.298, "y2": 0.642, "text": "Goods cannot be sold at prices higher than the new MRP. Scan QR code for productwise new MRP"},
+            {"x1": 0.830, "y1": 0.109, "x2": 0.854, "y2": 0.215, "text": "SELLER DETAILS"},
+            {"x1": 0.811, "y1": 0.109, "x2": 0.837, "y2": 0.254, "text": "SIDDAGANGA AGENCIES"},
+            {"x1": 0.793, "y1": 0.109, "x2": 0.818, "y2": 0.254, "text": "GROUND FLOOR, KANASU"},
+            {"x1": 0.776, "y1": 0.109, "x2": 0.801, "y2": 0.201, "text": "TUMKUR 572102"},
+            {"x1": 0.690, "y1": 0.110, "x2": 0.710, "y2": 0.163, "text": "GSTIN No"},
+            {"x1": 0.685, "y1": 0.239, "x2": 0.709, "y2": 0.343, "text": "29BVZPC3601A1ZR"},
+            {"x1": 0.826, "y1": 0.374, "x2": 0.849, "y2": 0.535, "text": "BILL TO / PLACE OF SUPPLY"},
+            {"x1": 0.808, "y1": 0.375, "x2": 0.830, "y2": 0.498, "text": "BALAJI TRADING CO"},
+            {"x1": 0.789, "y1": 0.375, "x2": 0.814, "y2": 0.484, "text": "KYTHSANDRA apmc"},
+            {"x1": 0.683, "y1": 0.501, "x2": 0.711, "y2": 0.607, "text": "29ABZPB5530G1ZE"},
+            {"x1": 0.831, "y1": 0.639, "x2": 0.850, "y2": 0.677, "text": "Bill No"},
+            {"x1": 0.833, "y1": 0.762, "x2": 0.851, "y2": 0.830, "text": ": 2603004307"},
+            {"x1": 0.810, "y1": 0.637, "x2": 0.835, "y2": 0.684, "text": "Bill Date"},
+            {"x1": 0.815, "y1": 0.767, "x2": 0.833, "y2": 0.824, "text": "08.10.2026"},
+            {"x1": 0.632, "y1": 0.138, "x2": 0.655, "y2": 0.221, "text": "Item Description"},
+            {"x1": 0.630, "y1": 0.352, "x2": 0.654, "y2": 0.405, "text": "HSN Code"},
+            {"x1": 0.594, "y1": 0.138, "x2": 0.616, "y2": 0.263, "text": "SAH MEN BR.CHARGE"},
+            {"x1": 0.592, "y1": 0.354, "x2": 0.615, "y2": 0.403, "text": "33049910"},
+            {"x1": 0.595, "y1": 0.593, "x2": 0.615, "y2": 0.629, "text": "554.70"},
+            {"x1": 0.513, "y1": 0.296, "x2": 0.531, "y2": 0.347, "text": "Sub Total"},
+            {"x1": 0.510, "y1": 0.592, "x2": 0.530, "y2": 0.629, "text": "554.70"},
+            {"x1": 0.489, "y1": 0.108, "x2": 0.510, "y2": 0.210, "text": "Material Value (INR)"},
+            {"x1": 0.490, "y1": 0.314, "x2": 0.510, "y2": 0.353, "text": "554.70"},
+            {"x1": 0.469, "y1": 0.108, "x2": 0.490, "y2": 0.204, "text": "Total Scheme (INR)"},
+            {"x1": 0.471, "y1": 0.321, "x2": 0.490, "y2": 0.352, "text": "16.64"},
+            {"x1": 0.488, "y1": 0.355, "x2": 0.510, "y2": 0.451, "text": "Taxable Amt(INR)"},
+            {"x1": 0.471, "y1": 0.414, "x2": 0.490, "y2": 0.453, "text": "538.06"},
+            {"x1": 0.484, "y1": 0.471, "x2": 0.510, "y2": 0.516, "text": "GST(%)"},
+            {"x1": 0.469, "y1": 0.481, "x2": 0.489, "y2": 0.512, "text": "18.00"},
+            {"x1": 0.488, "y1": 0.538, "x2": 0.508, "y2": 0.596, "text": "GST(INR)"},
+            {"x1": 0.469, "y1": 0.557, "x2": 0.489, "y2": 0.593, "text": "96.86"},
+            {"x1": 0.432, "y1": 0.604, "x2": 0.450, "y2": 0.664, "text": "Round Off"},
+            {"x1": 0.435, "y1": 0.871, "x2": 0.452, "y2": 0.894, "text": "0.08"},
+            {"x1": 0.351, "y1": 0.559, "x2": 0.375, "y2": 0.720, "text": "Net Payable Amt (INR)"},
+            {"x1": 0.354, "y1": 0.859, "x2": 0.374, "y2": 0.895, "text": "635.00"},
+            {"x1": 0.329, "y1": 0.805, "x2": 0.350, "y2": 0.897, "text": "Amount In Words"},
+            {"x1": 0.309, "y1": 0.686, "x2": 0.332, "y2": 0.898, "text": "Six Hundred Thirty Five Rupees (PayMode:)"},
+        ]
+        canon_s = {
+            "seller": {"name": "SIDDAGANGA AGENCIES", "gstin": "29BVZPC3601A1ZR", "address": "GROUND FLOOR, KANASU, TUMKUR 572102"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": "29ABZPB5530G1ZE", "address": "KYTHSANDRA apmc"},
+            "invoiceNumber": "2603004307",
+            "invoiceDate": "2026-10-08",
+            "taxableTotal": 538.06,
+            "cgstTotal": 48.43,
+            "sgstTotal": 48.43,
+            "igstTotal": 0.0,
+            "roundOff": 0.08,
+            "invoiceTotal": 635.0,
+            "taxBasis": "Exclusive",
+            "rows": [{"description": "SAH MEN BR.CHARGE CR7G(432+36TO)-468", "hsnSac": "33049910", "taxable": 554.70, "gstRate": 18.0, "lineTotal": 654.54}],
+        }
+        trace = {
+            "dispatchedCategories": ["supplier_identity", "buyer_direction", "invoice_header", "line_items", "hsn_classification", "tax_summary_slab", "discount_charges", "totals_words"],
+            "tableHelperAssisted": False,
+            "auditChildAgents": [
+                {"agentName": "audit_line_items", "category": "line_items", "passed": True, "blocking": [], "warnings": [], "elapsedMs": 0.12},
+            ],
+            "twoStageVerification": {"stage2AiCrossChecked": False, "stage2Method": "stage1_unanimous_fast_pass"},
+        }
+        orig_detect = region_locator._detect_word_boxes
+        try:
+            region_locator._detect_word_boxes = lambda _p, cache_dir=None: (1169, 1708, siddaganga_boxes)
+            regs = region_locator.locate_agent_regions(
+                [__file__],
+                canon_s,
+                audit={"fully_balanced": True},
+                qr_info={},
+                engine_used="LightOnOCR-2-1B-P2",
+                pipeline_trace=trace,
+            )
+            by_ag = {r["agentName"]: r for r in regs}
+            self.assertEqual(by_ag["supplier_identity"]["detectedOrientationDeg"], 270)
+            self.assertLess(by_ag["supplier_identity"]["y2"], 0.37)
+            self.assertGreaterEqual(by_ag["buyer_direction"]["y2"], 0.60)
+            self.assertGreaterEqual(by_ag["invoice_header"]["y1"], 0.61)
+            self.assertGreater(by_ag["line_items"]["x1"], 0.45)
+            self.assertLess(by_ag["hsn_classification"]["x2"], 0.68)
+            self.assertLessEqual(by_ag["tax_summary_slab"]["x2"], 0.53)
+            self.assertLess(by_ag["totals_words"]["x2"], 0.53)
+            self.assertGreater(by_ag["totals_words"]["y1"], 0.53)
+            self.assertFalse(by_ag["qr_authority"]["hasRegion"])
+            self.assertEqual(by_ag["line_items"]["extractedBy"], "LightOnOCR-2-1B-P2")
+            self.assertNotIn("GLM-OCR", by_ag["line_items"]["extractedBy"])
+            self.assertIn("Category Sub-Agent", by_ag["line_items"]["subAgent"])
+            self.assertIn("audit_line_items [PASS", by_ag["line_items"]["childAgent"])
+
+            # When tableHelperAssisted IS True, line_items truthfully credits GLM-OCR TableHelper
+            trace_glm = dict(trace, tableHelperAssisted=True, tableHelperModel="GLM-OCR-Q8_0")
+            regs_glm = region_locator.locate_agent_regions(
+                [__file__], canon_s, audit={}, qr_info={}, engine_used="LightOnOCR-2-1B-P2+GLM-TableHelper", pipeline_trace=trace_glm
+            )
+            li_glm = next(r for r in regs_glm if r["agentName"] == "line_items")
+            self.assertIn("GLM-OCR-Q8_0", li_glm["extractedBy"])
+        finally:
+            region_locator._detect_word_boxes = orig_detect
+
+    def test_v2104_discounted_exclusive_tax_basis_and_hsn_rate_source(self) -> None:
+        import gst_parser
+
+        nilgiri_html = """
+        <p><strong>NILGIRI COFFEE PROPAGANDA</strong><br>TUMKUR<br>Karnataka - 572101, India<br>GSTIN/UIN: 29AACFN2384G1Z6</p>
+        <p><strong>Buyer (Bill to)</strong><br>Balaji Trading Co<br>GSTIN/UIN: 29ABZPB5530G1ZE</p>
+        <p>Invoice No.: CF/26-27/1681 Dated: 9-Oct-26</p>
+        <table>
+          <thead><tr><th>Sl No.</th><th>Description of Goods</th><th>HSN/SAC</th><th>Quantity</th><th>Rate</th><th>per</th><th>Disc. %</th><th>Amount</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>Green Gold Coffee Powder</td><td>09019020</td><td>10.00 Kgs</td><td>571.43</td><td>Kgs</td><td></td><td>5,714.30</td></tr>
+            <tr><td>2</td><td>Gold Beans Coffee Powder</td><td>090111</td><td>10.00 Kgs</td><td>780.95</td><td>Kgs</td><td></td><td>7,809.50</td></tr>
+            <tr><td colspan="7"></td><td>13,523.80</td></tr>
+            <tr><td colspan="7">Less: DISCOUNT ALLOWED</td><td>(-)476.48</td></tr>
+            <tr><td colspan="7">CGST</td><td>326.18</td></tr>
+            <tr><td colspan="7">SGST</td><td>326.18</td></tr>
+            <tr><td colspan="7">Round Off</td><td>0.32</td></tr>
+            <tr><td colspan="7">Total</td><td>13,700.00</td></tr>
+          </tbody>
+        </table>
+        <p>Amount Chargeable (in words) INR Thirteen Thousand Seven Hundred Only</p>
+        <table>
+          <thead><tr><th>HSN/SAC</th><th>Taxable Value</th><th>CGST Rate</th><th>CGST Amount</th><th>SGST Rate</th><th>SGST Amount</th><th>Total Tax Amount</th></tr></thead>
+          <tbody>
+            <tr><td>09019020</td><td>5,476.01</td><td>2.50%</td><td>136.90</td><td>2.50%</td><td>136.90</td><td>273.80</td></tr>
+            <tr><td>090111</td><td>7,571.31</td><td>2.50%</td><td>189.28</td><td>2.50%</td><td>189.28</td><td>378.56</td></tr>
+            <tr><td>Total</td><td>13,047.32</td><td></td><td>326.18</td><td></td><td>326.18</td><td>652.36</td></tr>
+          </tbody>
+        </table>
+        """
+        canon = gst_parser.parse_document_text_to_canonical(
+            nilgiri_html,
+            known_client_gstin=CLIENT_GSTIN,
+            direction_hint="Purchase",
+            learned_rules={"taxInclusive": True},
+        )
+        self.assertEqual(canon["taxBasis"], "Exclusive")
+        self.assertEqual(len(canon["rows"]), 2)
+        for rw in canon["rows"]:
+            self.assertEqual(float(rw["gstRate"]), 5.0)
+            self.assertEqual(rw["gstRateSource"], "tax_summary_hsn")
+        self.assertAlmostEqual(float(canon["taxableTotal"]), 13047.32, places=2)
+        self.assertAlmostEqual(float(canon["invoiceTotal"]), 13700.0, places=2)
 
 
 if __name__ == "__main__":

@@ -20,10 +20,16 @@ public sealed class AgentRegionBox
     public double Y1 { get; set; }
 
     [JsonPropertyName("x2")]
-    public double X2 { get; set; } = 1.0;
+    public double X2 { get; set; }
 
     [JsonPropertyName("y2")]
-    public double Y2 { get; set; } = 0.25;
+    public double Y2 { get; set; }
+
+    [JsonPropertyName("hasRegion")]
+    public bool HasRegion { get; set; }
+
+    [JsonPropertyName("isUserDrawn")]
+    public bool IsUserDrawn { get; set; }
 
     [JsonPropertyName("passed")]
     public bool Passed { get; set; } = true;
@@ -39,6 +45,18 @@ public sealed class AgentRegionBox
 
     [JsonPropertyName("sourceEngine")]
     public string SourceEngine { get; set; } = "Auto";
+
+    [JsonPropertyName("extractedBy")]
+    public string ExtractedBy { get; set; } = string.Empty;
+
+    [JsonPropertyName("subAgent")]
+    public string SubAgent { get; set; } = string.Empty;
+
+    [JsonPropertyName("childAgent")]
+    public string ChildAgent { get; set; } = string.Empty;
+
+    [JsonPropertyName("provenanceChain")]
+    public string ProvenanceChain { get; set; } = string.Empty;
 
     [JsonPropertyName("userHint")]
     public string UserHint { get; set; } = string.Empty;
@@ -75,6 +93,9 @@ public sealed class AgentRegionReocrItem
 
     [JsonPropertyName("userHint")]
     public string UserHint { get; set; } = string.Empty;
+
+    [JsonPropertyName("imagePath")]
+    public string ImagePath { get; set; } = string.Empty;
 }
 
 public sealed class AgentRegionReocrRequest

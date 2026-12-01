@@ -22,17 +22,17 @@ public static class AgentCalculationEngine
             var other => other
         };
 
-    private static readonly (string Name, string DisplayName, double X1, double Y1, double X2, double Y2)[] DefaultAgents =
+    private static readonly (string Name, string DisplayName)[] DefaultAgents =
     [
-        ("supplier_identity", "Supplier Identity (GSTIN, PAN, Address)", 0.02, 0.02, 0.56, 0.25),
-        ("buyer_direction", "Buyer & Direction (Bill-To GSTIN & Address)", 0.45, 0.06, 0.98, 0.30),
-        ("invoice_header", "Invoice Header (No, Date, POS)", 0.45, 0.02, 0.98, 0.22),
-        ("line_items", "Item Table & Row Structure", 0.02, 0.28, 0.98, 0.72),
-        ("hsn_classification", "HSN / SAC & GST % Rate", 0.30, 0.28, 0.90, 0.72),
-        ("tax_summary_slab", "Tax Summary & GST Slabs", 0.02, 0.68, 0.98, 0.85),
-        ("discount_charges", "Discounts, Scheme & Round-Off", 0.45, 0.68, 0.98, 0.88),
-        ("totals_words", "Grand Total & Amount in Words", 0.02, 0.78, 0.98, 0.97),
-        ("qr_authority", "e-Invoice QR Cross-Check", 0.70, 0.02, 0.98, 0.22),
+        ("supplier_identity", "Supplier Identity (GSTIN, PAN, Address)"),
+        ("buyer_direction", "Buyer & Direction (Bill-To GSTIN & Address)"),
+        ("invoice_header", "Invoice Header (No, Date, POS)"),
+        ("line_items", "Item Table & Row Structure"),
+        ("hsn_classification", "HSN / SAC & GST % Rate"),
+        ("tax_summary_slab", "Tax Summary & GST Slabs"),
+        ("discount_charges", "Discounts, Scheme & Round-Off"),
+        ("totals_words", "Grand Total & Amount in Words"),
+        ("qr_authority", "e-Invoice QR Cross-Check"),
     ];
 
     public static void BuildOrRefreshAgentViews(InvoiceExtractionResult result)
@@ -45,7 +45,7 @@ public static class AgentCalculationEngine
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
         var ordered = new List<AgentRegionBox>(DefaultAgents.Length);
-        foreach (var (name, displayName, dx1, dy1, dx2, dy2) in DefaultAgents)
+        foreach (var (name, displayName) in DefaultAgents)
         {
             if (!existingByName.TryGetValue(name, out var box))
             {
@@ -54,10 +54,12 @@ public static class AgentCalculationEngine
                     AgentName = name,
                     DisplayName = displayName,
                     PageIndex = 0,
-                    X1 = dx1,
-                    Y1 = dy1,
-                    X2 = dx2,
-                    Y2 = dy2,
+                    HasRegion = false,
+                    IsUserDrawn = false,
+                    X1 = 0.0,
+                    Y1 = 0.0,
+                    X2 = 0.0,
+                    Y2 = 0.0,
                     SourceEngine = string.IsNullOrWhiteSpace(result.EngineUsed) ? "Auto" : result.EngineUsed,
                 };
             }
@@ -242,7 +244,19 @@ public static class AgentCalculationEngine
         row.GstRate = Math.Max(0m, newRate);
         row.LockGstRate = lockRate;
         row.GstRateSource = newRate <= 0m ? "explicit_zero" : "user_override";
+        MarkUserOverrideProvenance(result, "hsn_classification");
         RecalculateFromOcrBase(result);
+    }
+
+    private static void MarkUserOverrideProvenance(InvoiceExtractionResult result, string agentName)
+    {
+        var box = result.AgentRegions.FirstOrDefault(b => CanonicalAgentKey(b.AgentName).Equals(agentName, StringComparison.OrdinalIgnoreCase));
+        if (box is null) return;
+        if (string.IsNullOrWhiteSpace(box.ExtractedBy))
+            box.ExtractedBy = string.IsNullOrWhiteSpace(box.SourceEngine) ? "User Override" : box.SourceEngine;
+        if (!box.ExtractedBy.Contains("User Override", StringComparison.OrdinalIgnoreCase))
+            box.ExtractedBy = $"{box.ExtractedBy} + User Override";
+        box.ProvenanceChain = $"Engine: {box.ExtractedBy} -> Sub-Agent: {box.SubAgent} -> Child Audit: {box.ChildAgent}";
     }
 
     public static bool MergeRows(InvoiceExtractionResult result, IReadOnlyList<int> rowIndices)
@@ -314,6 +328,7 @@ public static class AgentCalculationEngine
         for (var i = 0; i < result.Rows.Count; i++)
             result.Rows[i].LineNumber = i + 1;
 
+        MarkUserOverrideProvenance(result, "line_items");
         RecalculateFromOcrBase(result);
         return true;
     }
@@ -330,6 +345,7 @@ public static class AgentCalculationEngine
             row.Taxable = row.OcrBaseAmount;
         }
         row.RowKind = normalized;
+        MarkUserOverrideProvenance(result, "line_items");
         RecalculateFromOcrBase(result);
     }
 
@@ -528,5 +544,25 @@ public static class AgentCalculationEngine
                 }
                 break;
         }
+
+        // Preserve real Python provenance; fill truthful defaults only when absent
+        var canonKey = CanonicalAgentKey(box.AgentName);
+        if (string.IsNullOrWhiteSpace(box.ExtractedBy))
+        {
+            if (canonKey == "qr_authority" && result.QrEvidence is not { Detected: true })
+                box.ExtractedBy = "Not Detected";
+            else
+                box.ExtractedBy = !string.IsNullOrWhiteSpace(box.SourceEngine) && !box.SourceEngine.Equals("Auto", StringComparison.OrdinalIgnoreCase)
+                    ? box.SourceEngine
+                    : (string.IsNullOrWhiteSpace(result.EngineUsed) ? "OCR Engine" : result.EngineUsed);
+        }
+        if (string.IsNullOrWhiteSpace(box.SourceEngine) || box.SourceEngine.Equals("Auto", StringComparison.OrdinalIgnoreCase))
+            box.SourceEngine = box.ExtractedBy;
+        if (string.IsNullOrWhiteSpace(box.SubAgent))
+            box.SubAgent = $"{canonKey} (Category Sub-Agent)";
+        if (string.IsNullOrWhiteSpace(box.ChildAgent))
+            box.ChildAgent = $"audit_{canonKey} [{(box.Passed ? "PASS" : "ISSUE")}]";
+        if (string.IsNullOrWhiteSpace(box.ProvenanceChain))
+            box.ProvenanceChain = $"Engine: {box.ExtractedBy} -> Sub-Agent: {box.SubAgent} -> Child Audit: {box.ChildAgent}";
     }
 }

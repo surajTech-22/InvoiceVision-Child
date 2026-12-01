@@ -1279,6 +1279,9 @@ class ManagerAgent:
                         qr_info=pkt.get("qr_info") or {},
                         cache_dir=self.cache_dir,
                         audit_child_agents=audit_children,
+                        engine_used=str(payload.get("engineUsed") or ""),
+                        pipeline_trace=trace,
+                        supplier_memory=payload.get("supplierMemory"),
                     )
                 except Exception as rl_ex:
                     payload.setdefault("agentRegions", [])

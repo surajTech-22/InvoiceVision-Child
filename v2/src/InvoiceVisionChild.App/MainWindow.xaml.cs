@@ -39,6 +39,7 @@ public partial class MainWindow : Window
     private bool _suppressFieldEvents;
     private bool _suppressAgentEvents;
     private string? _lastSavedResultPath;
+    private string? _activeDisplayedImagePath;
 
     public MainWindow(LaunchOptions launch, OcrRuntimePaths runtime)
     {
@@ -263,6 +264,7 @@ public partial class MainWindow : Window
             foreach (var r in result.Rows) _rows.Add(r);
 
             RefreshComputedDisplays();
+            AutoSelectMatchingPageView();
             RefreshAgentListAndSelection();
             RenderAgentOverlays();
 
@@ -449,8 +451,17 @@ public partial class MainWindow : Window
         ShowSelectedPreview();
     }
 
-    private void RotateLeft_Click(object sender, RoutedEventArgs e) => ImageRotateTransform.Angle = (ImageRotateTransform.Angle + 270) % 360;
-    private void RotateRight_Click(object sender, RoutedEventArgs e) => ImageRotateTransform.Angle = (ImageRotateTransform.Angle + 90) % 360;
+    private void RotateLeft_Click(object sender, RoutedEventArgs e)
+    {
+        ImageRotateTransform.Angle = (ImageRotateTransform.Angle + 270) % 360;
+        RenderAgentOverlays();
+    }
+
+    private void RotateRight_Click(object sender, RoutedEventArgs e)
+    {
+        ImageRotateTransform.Angle = (ImageRotateTransform.Angle + 90) % 360;
+        RenderAgentOverlays();
+    }
 
     private void ZoomMode_Changed(object sender, RoutedEventArgs e)
     {
@@ -470,9 +481,45 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
+    private static (int Width, int Height)? TryReadImagePixelSize(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+            return null;
+        try
+        {
+            using var fs = File.OpenRead(path);
+            var frame = BitmapFrame.Create(fs, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
+            return (frame.PixelWidth, frame.PixelHeight);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void AutoSelectMatchingPageView()
+    {
+        if (InputSelector is null || PageViewSelector is null) return;
+        var idx = Math.Max(0, InputSelector.SelectedIndex);
+        if (idx >= _sourceFiles.Count || idx >= _currentResult.PreprocessedPageImages.Count)
+            return;
+        var p2Path = _currentResult.PreprocessedPageImages[idx];
+        var origPath = _sourceFiles[idx];
+        var origSz = TryReadImagePixelSize(origPath);
+        var p2Sz = TryReadImagePixelSize(p2Path);
+        if (origSz is { } o && p2Sz is { } p && (o.Width != p.Width || o.Height != p.Height))
+        {
+            if (PageViewSelector.SelectedIndex != 1)
+                PageViewSelector.SelectedIndex = 1;
+            else
+                ShowSelectedPreview();
+        }
+    }
+
     private void ClearImagePreview()
     {
         if (PreviewImage is null || NoImageHint is null || ImageMetaText is null) return;
+        _activeDisplayedImagePath = null;
         PreviewImage.Source = null;
         AgentOverlayCanvas?.Children.Clear();
         NoImageHint.Visibility = Visibility.Visible;
@@ -499,6 +546,7 @@ public partial class MainWindow : Window
 
         if (!File.Exists(path) || Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
         {
+            _activeDisplayedImagePath = null;
             PreviewImage.Source = null;
             NoImageHint.Text = Path.GetFileName(path) + " (PDF page preview renders during Extract)";
             NoImageHint.Visibility = Visibility.Visible;
@@ -514,6 +562,7 @@ public partial class MainWindow : Window
             bmp.UriSource = new Uri(path, UriKind.Absolute);
             bmp.EndInit();
             bmp.Freeze();
+            _activeDisplayedImagePath = path;
             PreviewImage.Source = bmp;
             NoImageHint.Visibility = Visibility.Collapsed;
             ImageMetaText.Text = $"{bmp.PixelWidth}×{bmp.PixelHeight} px · {Path.GetFileName(path)}";
@@ -521,6 +570,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            _activeDisplayedImagePath = null;
             PreviewImage.Source = null;
             NoImageHint.Text = "Image preview error: " + ex.Message;
             NoImageHint.Visibility = Visibility.Visible;
