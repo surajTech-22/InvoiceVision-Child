@@ -160,17 +160,21 @@ def _handle_qr_authority(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optio
 
 
 def _handle_supplier_identity(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    seller = ctx.canonical.setdefault("seller", {"name": "", "gstin": ""})
+    seller = ctx.canonical.setdefault("seller", {"name": "", "gstin": "", "address": "", "pan": "", "pincode": ""})
     qr_hint = bus.latest_payload("supplier_identity", ctx.invoice_id, "qr_gstins")
+    gstin_source = "OCR Text"
     if qr_hint.get("sellerGstin"):
         sg, ok, _ = repair_gstin(qr_hint["sellerGstin"])
         if ok:
             seller["gstin"] = sg
+            gstin_source = "NIC e-Invoice QR"
 
     gstin = str(seller.get("gstin") or "")
     mem = _agent_mem_load(ctx, "supplier_identity", gstin)
     if mem.get("sellerName") and (not seller.get("name") or directive):
         seller["name"] = str(mem["sellerName"])
+    if mem.get("sellerAddress") and not seller.get("address"):
+        seller["address"] = str(mem["sellerAddress"])
 
     cleaned = _clean_party_name(str(seller.get("name") or ""))
     if cleaned:
@@ -187,14 +191,43 @@ def _handle_supplier_identity(ctx: InvoiceWorkContext, bus: PeerBus, directive: 
                         gstin = cg
                         break
 
+    pan = str(seller.get("pan") or "").strip().upper()
+    if len(pan) != 10 and len(gstin) == 15:
+        pan = gstin[2:12]
+        seller["pan"] = pan
+
     if seller.get("name") and seller.get("gstin"):
-        ctx.learned_rules["supplier_identity"] = {"sellerName": seller["name"]}
+        ctx.learned_rules["supplier_identity"] = {
+            "sellerName": seller["name"],
+            "sellerAddress": str(seller.get("address") or ""),
+            "sellerPan": pan,
+        }
     bus.publish("supplier_identity", "broadcast", "seller_resolved", ctx.invoice_id, dict(seller), ctx.pass_no)
-    return {"sellerName": seller.get("name", ""), "sellerGstin": seller.get("gstin", ""), "usedMemory": bool(mem)}
+    addr_s = str(seller.get("address") or "")
+    formula = (
+        f"Seller='{seller.get('name', '')}' | GSTIN='{seller.get('gstin', '')}' ({gstin_source}) | "
+        f"PAN='{pan}' | Address='{addr_s or 'Not printed'}' | MemoryUsed={bool(mem)}"
+    )
+    return {
+        "sellerName": seller.get("name", ""),
+        "sellerGstin": seller.get("gstin", ""),
+        "sellerAddress": addr_s,
+        "sellerPan": pan,
+        "usedMemory": bool(mem),
+        "formulaText": formula,
+        "properties": {
+            "sellerName": str(seller.get("name", "")),
+            "sellerGstin": str(seller.get("gstin", "")),
+            "sellerPan": pan,
+            "sellerAddress": addr_s,
+            "sellerPincode": str(seller.get("pincode") or ""),
+            "useSupplierMemory": "true" if mem else "false",
+        },
+    }
 
 
 def _handle_buyer_direction(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    buyer = ctx.canonical.setdefault("buyer", {"name": "", "gstin": ""})
+    buyer = ctx.canonical.setdefault("buyer", {"name": "", "gstin": "", "address": "", "pan": "", "pincode": ""})
     seller_info = bus.latest_payload("buyer_direction", ctx.invoice_id, "seller_resolved")
     qr_hint = bus.latest_payload("buyer_direction", ctx.invoice_id, "qr_gstins")
     if qr_hint.get("buyerGstin"):
@@ -208,24 +241,57 @@ def _handle_buyer_direction(ctx: InvoiceWorkContext, bus: PeerBus, directive: Op
         cg, ok, _ = repair_gstin(ctx.client_gstin)
         if ok and (ctx.direction or "").lower() == "purchase" and not buyer.get("gstin"):
             buyer["gstin"] = cg
-    return {"buyerName": buyer.get("name", ""), "buyerGstin": buyer.get("gstin", "")}
+    s_g = str(seller_info.get("gstin") or "")
+    b_g = str(buyer.get("gstin") or "")
+    regime = "Inter-State (IGST)" if (len(s_g) >= 2 and len(b_g) >= 2 and s_g[:2] != b_g[:2]) else "Intra-State (CGST+SGST)"
+    formula = f"Buyer='{buyer.get('name', '')}' | GSTIN='{b_g or 'Missing/URP'}' | Direction={ctx.direction} | Regime={regime}"
+    return {
+        "buyerName": buyer.get("name", ""),
+        "buyerGstin": b_g,
+        "buyerAddress": str(buyer.get("address") or ""),
+        "formulaText": formula,
+        "properties": {
+            "buyerName": str(buyer.get("name", "")),
+            "buyerGstin": b_g,
+            "buyerAddress": str(buyer.get("address") or ""),
+            "direction": str(ctx.direction or "Purchase"),
+            "taxRegime": regime,
+        },
+    }
 
 
 def _handle_invoice_header(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     qr_hdr = bus.latest_payload("invoice_header", ctx.invoice_id, "qr_header")
     if qr_hdr.get("docNo") and not ctx.canonical.get("invoiceNumber"):
         ctx.canonical["invoiceNumber"] = str(qr_hdr["docNo"])
+    inv_no = str(ctx.canonical.get("invoiceNumber") or "")
+    inv_dt = str(ctx.canonical.get("invoiceDate") or "")
+    doc_t = str(ctx.canonical.get("documentType") or "Tax Invoice")
+    pos = str(ctx.canonical.get("placeOfSupply") or "")
+    formula = f"Doc='{doc_t}' | No='{inv_no}' | Date='{inv_dt or 'Missing'}' | PoS='{pos}'"
     return {
-        "invoiceNumber": ctx.canonical.get("invoiceNumber", ""),
-        "invoiceDate": ctx.canonical.get("invoiceDate", ""),
-        "documentType": ctx.canonical.get("documentType", "Tax Invoice"),
+        "invoiceNumber": inv_no,
+        "invoiceDate": inv_dt,
+        "documentType": doc_t,
+        "formulaText": formula,
+        "properties": {
+            "invoiceNumber": inv_no,
+            "invoiceDate": inv_dt,
+            "documentType": doc_t,
+            "placeOfSupply": pos,
+            "reverseCharge": "true" if ctx.canonical.get("reverseCharge") else "false",
+        },
     }
 
 
 def _handle_multipage_continuity(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     page_count = max(1, len(ctx.page_texts))
     truncated_pages = [i + 1 for i, p in enumerate(ctx.page_texts) if p.count("<table") > p.count("</table>") or p.count("<tr>") > p.count("</tr>")]
-    note = {"pageCount": page_count, "truncatedPages": truncated_pages}
+    note = {
+        "pageCount": page_count,
+        "truncatedPages": truncated_pages,
+        "formulaText": f"Pages={page_count} | TruncatedTables={truncated_pages or 'None'}",
+    }
     bus.publish("multipage_continuity", "line_items", "multipage_state", ctx.invoice_id, note, ctx.pass_no)
     return note
 
@@ -233,11 +299,25 @@ def _handle_multipage_continuity(ctx: InvoiceWorkContext, bus: PeerBus, directiv
 def _handle_discount_charges(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     rows = ctx.canonical.get("rows") or []
     disc_tot = round2(sum(float(r.get("discount") or 0.0) for r in rows))
+    inv_disc = round2(float(ctx.canonical.get("invoiceDiscount") or 0.0))
+    d_mode = str(ctx.canonical.get("discountMode") or "PreTax")
+    ro = round2(float(ctx.canonical.get("roundOff") or 0.0))
+    cn = round2(float(ctx.canonical.get("creditNoteTotal") or 0.0))
     ctx.canonical["discountTotal"] = disc_tot
+    formula = f"LineDiscSum={disc_tot:.2f} | InvDisc={inv_disc:.2f} ({d_mode}) | CreditNote={cn:.2f} | RoundOff={ro:+.2f}"
     note = {
         "discountTotal": disc_tot,
-        "roundOff": float(ctx.canonical.get("roundOff") or 0.0),
-        "creditNoteTotal": float(ctx.canonical.get("creditNoteTotal") or 0.0),
+        "invoiceDiscount": inv_disc,
+        "discountMode": d_mode,
+        "roundOff": ro,
+        "creditNoteTotal": cn,
+        "formulaText": formula,
+        "properties": {
+            "invoiceDiscount": f"{inv_disc:.2f}",
+            "discountMode": d_mode,
+            "creditNoteTotal": f"{cn:.2f}",
+            "roundOff": f"{ro:.2f}",
+        },
     }
     bus.publish("discount_charges", "line_items", "discount_summary", ctx.invoice_id, note, ctx.pass_no)
     bus.publish("discount_charges", "totals_words", "adjustments", ctx.invoice_id, note, ctx.pass_no)
@@ -256,6 +336,9 @@ def _handle_line_items(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optiona
         ctx.canonical["rows"] = rows_clean
         rows = rows_clean
 
+    row_tx_sum = round2(sum(float(r.get("taxable") or 0.0) for r in rows))
+    tax_basis = str(ctx.canonical.get("taxBasis") or "Exclusive")
+    free_cnt = sum(1 for r in rows if float(r.get("taxable") or 0.0) == 0.0 and float(r.get("lineTotal") or 0.0) == 0.0)
     bus.publish(
         "line_items",
         "hsn_classification",
@@ -264,7 +347,13 @@ def _handle_line_items(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optiona
         {"rowCount": len(rows), "zeroRateCount": sum(1 for r in rows if float(r.get("gstRate") or 0.0) == 0.0)},
         ctx.pass_no,
     )
-    return {"rowCount": len(rows), "rowTaxableSum": round2(sum(float(r.get("taxable") or 0.0) for r in rows))}
+    formula = f"Rows={len(rows)} ({free_cnt} zero-value/free) | Sum(Taxable)={row_tx_sum:.2f} | Basis={tax_basis}"
+    return {
+        "rowCount": len(rows),
+        "rowTaxableSum": row_tx_sum,
+        "formulaText": formula,
+        "properties": {"taxBasis": tax_basis, "rowCount": str(len(rows))},
+    }
 
 
 def _handle_hsn_classification(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -273,7 +362,7 @@ def _handle_hsn_classification(ctx: InvoiceWorkContext, bus: PeerBus, directive:
     mem = _agent_mem_load(ctx, "hsn_classification", seller_gstin)
     hsn_rates = dict(mem.get("hsnRates") or {})
 
-    # Apply remembered HSN->rate only when unambiguous (not when 0% + non-zero slabs intentionally share an HSN)
+    # Apply remembered HSN->rate only when unambiguous AND not explicitly 0% in OCR / user-locked
     meta = ctx.canonical.get("_meta") or {}
     slabs_detail = meta.get("summary_slabs_detail") or []
     slab_rates = {float(s.get("rate", 0.0)) for s in slabs_detail}
@@ -282,9 +371,12 @@ def _handle_hsn_classification(ctx: InvoiceWorkContext, bus: PeerBus, directive:
     repaired = 0
     if not mixed_zero_hsn and hsn_rates:
         for r in rows:
+            if r.get("_explicit_zero_rate") or r.get("lockGstRate"):
+                continue
             h = re.sub(r"[^0-9]", "", str(r.get("hsnSac") or ""))
-            if float(r.get("gstRate") or 0.0) == 0.0 and h in hsn_rates:
+            if float(r.get("gstRate") or 0.0) == 0.0 and float(r.get("cgst") or 0.0) + float(r.get("sgst") or 0.0) + float(r.get("igst") or 0.0) == 0.0 and h in hsn_rates:
                 r["gstRate"] = float(hsn_rates[h])
+                r["gstRateSource"] = "supplier_memory"
                 repaired += 1
 
     if rows and not mixed_zero_hsn:
@@ -298,24 +390,41 @@ def _handle_hsn_classification(ctx: InvoiceWorkContext, bus: PeerBus, directive:
             ctx.learned_rules["hsn_classification"] = {"hsnRates": new_map}
 
     bus.publish("hsn_classification", "tax_summary_slab", "hsn_rates_ready", ctx.invoice_id, {"repaired": repaired}, ctx.pass_no)
-    return {"hsnCount": sum(1 for r in rows if r.get("hsnSac")), "repairedFromMemory": repaired}
+    rate_desc = ", ".join(f"{float(r.get('ocrRawGstRate', r.get('gstRate') or 0)):g}%->{float(r.get('gstRate') or 0):g}% ({r.get('gstRateSource') or 'ocr'})" for r in rows[:6])
+    formula = f"HSNs={sum(1 for r in rows if r.get('hsnSac'))}/{len(rows)} | MemoryFilled={repaired} | [{rate_desc}]"
+    return {
+        "hsnCount": sum(1 for r in rows if r.get("hsnSac")),
+        "repairedFromMemory": repaired,
+        "formulaText": formula,
+        "properties": {"autoFillZeroRate": "false" if mixed_zero_hsn else "true"},
+    }
 
 
 def _handle_tax_summary_slab(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     rows = ctx.canonical.get("rows") or []
-    # Reconcile any row that has gstRate == 0 but positive tax (from a CorrectionDirective or partial OCR)
     cg_tot = float(ctx.canonical.get("cgstTotal") or 0.0)
     sg_tot = float(ctx.canonical.get("sgstTotal") or 0.0)
     ig_tot = float(ctx.canonical.get("igstTotal") or 0.0)
+    ro_tot = float(ctx.canonical.get("roundOff") or 0.0)
+    cn_tot = float(ctx.canonical.get("creditNoteTotal") or 0.0)
+    meta = ctx.canonical.get("_meta") or {}
 
     if directive:
         inv_tot = float(ctx.canonical.get("invoiceTotal") or 0.0)
+        hdr_tx = float(ctx.canonical.get("taxableTotal") or 0.0)
+        excl_ok = hdr_tx > 0 and inv_tot > 0 and abs(round2(hdr_tx + cg_tot + sg_tot + ig_tot - cn_tot + ro_tot) - inv_tot) <= 1.50
         row_lt_tot = round2(sum(float(x.get("lineTotal") or 0.0) for x in rows))
         is_incl_doc = (
-            "incl" in (ctx.raw_ocr_text or "").lower()
-            or (inv_tot > 0 and row_lt_tot > 0 and abs(row_lt_tot - inv_tot) <= max(5.0, inv_tot * 0.02) and (cg_tot + sg_tot + ig_tot) > 0)
+            not excl_ok
+            and (
+                str(ctx.canonical.get("taxBasis") or "").lower() == "inclusive"
+                or bool(meta.get("table_is_incl"))
+                or (inv_tot > 0 and row_lt_tot > 0 and abs(row_lt_tot - inv_tot) <= max(2.0, inv_tot * 0.015) and (cg_tot + sg_tot + ig_tot) > 0 and abs((row_lt_tot + cg_tot + sg_tot + ig_tot) - inv_tot) > 2.0)
+            )
         )
         for r in rows:
+            if r.get("lockGstRate") or r.get("_explicit_zero_rate"):
+                continue
             tx = float(r.get("taxable") or 0.0)
             lt = float(r.get("lineTotal") or 0.0)
             rt = float(r.get("gstRate") or 0.0)
@@ -325,6 +434,7 @@ def _handle_tax_summary_slab(ctx: InvoiceWorkContext, bus: PeerBus, directive: O
                 for std in (3.0, 5.0, 12.0, 18.0, 28.0):
                     if abs(est - std) <= 0.6:
                         r["gstRate"] = std
+                        r["gstRateSource"] = "tax_derived"
                         break
             elif rt > 0 and tx > 0 and rtax == 0.0:
                 if is_incl_doc and lt > 0 and abs(tx - lt) <= 0.02:
@@ -361,13 +471,17 @@ def _handle_tax_summary_slab(ctx: InvoiceWorkContext, bus: PeerBus, directive: O
 
     slabs = build_gst_slabs(rows)
     ctx.canonical["slabs"] = slabs
+    basis = str(ctx.canonical.get("taxBasis") or ("Inclusive" if meta.get("table_is_incl") else "Exclusive"))
+    tx_tot = float(ctx.canonical.get("taxableTotal") or 0.0)
+    slab_txt = "; ".join(f"{s['gstRate']:g}%: tx={s['taxable']:.2f}, tax={s['combinedTax']:.2f}" for s in slabs)
+    formula = f"Mode={basis} | Taxable={tx_tot:.2f} | CGST={cg_tot:.2f} + SGST={sg_tot:.2f} + IGST={ig_tot:.2f} | Slabs=[{slab_txt}]"
     bus.publish(
         "tax_summary_slab",
         "totals_words",
         "slab_totals",
         ctx.invoice_id,
         {
-            "taxableTotal": float(ctx.canonical.get("taxableTotal") or 0.0),
+            "taxableTotal": tx_tot,
             "cgstTotal": cg_tot,
             "sgstTotal": sg_tot,
             "igstTotal": ig_tot,
@@ -375,7 +489,12 @@ def _handle_tax_summary_slab(ctx: InvoiceWorkContext, bus: PeerBus, directive: O
         },
         ctx.pass_no,
     )
-    return {"slabCount": len(slabs), "slabs": [(s["gstRate"], s["taxable"]) for s in slabs]}
+    return {
+        "slabCount": len(slabs),
+        "slabs": [(s["gstRate"], s["taxable"]) for s in slabs],
+        "formulaText": formula,
+        "properties": {"taxBasis": basis},
+    }
 
 
 def _handle_totals_words(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -391,25 +510,30 @@ def _handle_totals_words(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optio
         inv_tot = float(qr_tot_msg["totInvVal"])
         ctx.canonical["invoiceTotal"] = round2(inv_tot)
 
-    if directive and (ctx.canonical.get("taxableTotal") or 0.0) > 0:
-        tx = float(ctx.canonical.get("taxableTotal") or 0.0)
-        tax = round2(
-            float(ctx.canonical.get("cgstTotal") or 0.0)
-            + float(ctx.canonical.get("sgstTotal") or 0.0)
-            + float(ctx.canonical.get("igstTotal") or 0.0)
-            + float(ctx.canonical.get("cessTotal") or 0.0)
-        )
-        cn = float(adj_msg.get("creditNoteTotal", ctx.canonical.get("creditNoteTotal") or 0.0))
-        ro = float(adj_msg.get("roundOff", ctx.canonical.get("roundOff") or 0.0))
-        expected = round2(tx + tax - cn + ro)
+    tx = float(ctx.canonical.get("taxableTotal") or 0.0)
+    tax = round2(
+        float(ctx.canonical.get("cgstTotal") or 0.0)
+        + float(ctx.canonical.get("sgstTotal") or 0.0)
+        + float(ctx.canonical.get("igstTotal") or 0.0)
+        + float(ctx.canonical.get("cessTotal") or 0.0)
+    )
+    cn = float(adj_msg.get("creditNoteTotal", ctx.canonical.get("creditNoteTotal") or 0.0))
+    ro = float(adj_msg.get("roundOff", ctx.canonical.get("roundOff") or 0.0))
+    expected = round2(tx + tax - cn + ro)
+    if directive and tx > 0:
         if words_val and abs(words_val - expected) <= 0.15 and abs(inv_tot - expected) > 0.25:
             ctx.canonical["invoiceTotal"] = words_val
             inv_tot = words_val
 
+    formula = f"{tx:.2f} + {tax:.2f} - {cn:.2f} + ({ro:+.2f}) = {expected:.2f} vs Printed={inv_tot:.2f}" + (
+        f" | Words={words_val:.2f}" if words_val else ""
+    )
     return {
         "invoiceTotal": round2(inv_tot),
         "amountInWords": round2(words_val) if words_val else 0.0,
         "slabTaxable": slab_msg.get("taxableTotal", 0.0),
+        "formulaText": formula,
+        "properties": {"invoiceTotal": f"{inv_tot:.2f}", "amountInWords": f"{round2(words_val or 0.0):.2f}"},
     }
 
 

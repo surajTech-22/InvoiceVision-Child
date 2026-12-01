@@ -72,6 +72,19 @@ public static class InvoiceMathVerifier
             rowIndex++;
             row.LineNumber = rowIndex;
             row.HsnSac = (row.HsnSac ?? string.Empty).Trim();
+            if (string.Equals(row.RowKind, "IgnoredSummary", StringComparison.OrdinalIgnoreCase))
+            {
+                row.MathStatus = "Ignored";
+                row.MathNote = "Excluded summary/non-item row";
+                continue;
+            }
+            if (string.Equals(row.RowKind, "FreeZeroValue", StringComparison.OrdinalIgnoreCase) &&
+                row.Taxable == 0m && (row.Cgst + row.Sgst + row.Igst) == 0m && row.LineTotal == 0m)
+            {
+                row.MathStatus = "OK";
+                row.MathNote = "Free / zero-value promotional item";
+                continue;
+            }
             if (row.HsnSac.Length > 0 && !GstChecksumValidator.IsValidHsnSac(row.HsnSac))
                 warnings.Add($"Row {rowIndex}: HSN/SAC '{row.HsnSac}' is not 4, 6, or 8 digits.");
 
@@ -156,14 +169,17 @@ public static class InvoiceMathVerifier
         else if (result.Rows.Count == 0 && result.InvoiceTotal > 0m)
             warnings.Add("No line items were extracted.");
 
-        // Derive summary totals from rows if missing
-        if (result.Rows.Count > 0)
+        // Derive summary totals from rows if missing (exclude IgnoredSummary rows)
+        var activeRows = result.Rows
+            .Where(r => !string.Equals(r.RowKind, "IgnoredSummary", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (activeRows.Count > 0)
         {
-            var sumTaxable = result.Rows.Sum(r => r.Taxable);
-            var sumCgst = result.Rows.Sum(r => r.Cgst);
-            var sumSgst = result.Rows.Sum(r => r.Sgst);
-            var sumIgst = result.Rows.Sum(r => r.Igst);
-            var sumCess = result.Rows.Sum(r => r.Cess);
+            var sumTaxable = activeRows.Sum(r => r.Taxable);
+            var sumCgst = activeRows.Sum(r => r.Cgst);
+            var sumSgst = activeRows.Sum(r => r.Sgst);
+            var sumIgst = activeRows.Sum(r => r.Igst);
+            var sumCess = activeRows.Sum(r => r.Cess);
 
             if (result.TaxableTotal <= 0m && sumTaxable > 0m) result.TaxableTotal = sumTaxable;
             if (result.CgstTotal <= 0m && sumCgst > 0m) result.CgstTotal = sumCgst;
@@ -183,7 +199,7 @@ public static class InvoiceMathVerifier
             {
                 errors.Add($"Row tax sum (CGST {sumCgst:N2}, SGST {sumSgst:N2}, IGST {sumIgst:N2}) mismatches header totals (CGST {result.CgstTotal:N2}, SGST {result.SgstTotal:N2}, IGST {result.IgstTotal:N2}).");
             }
-            if (result.Rows.Any(r => r.GstRate <= 0m && (r.Cgst + r.Sgst + r.Igst) > 0.05m))
+            if (activeRows.Any(r => r.GstRate <= 0m && (r.Cgst + r.Sgst + r.Igst) > 0.05m))
             {
                 errors.Add("One or more rows carry non-zero GST tax on a 0% GST rate.");
             }
@@ -316,6 +332,8 @@ public static class InvoiceMathVerifier
         party.StateCode = GstChecksumValidator.TryGetStateCode(party.Gstin);
         if (string.IsNullOrWhiteSpace(party.StateName) && party.StateCode.Length > 0)
             party.StateName = GstChecksumValidator.TryGetStateName(party.StateCode);
+        if (string.IsNullOrWhiteSpace(party.Pan) && party.Gstin.Length == 15 && party.GstinValid)
+            party.Pan = party.Gstin.Substring(2, 10);
 
         if (party.GstinValid)
             passed.Add($"{role} GSTIN checksum valid ({party.Gstin}).");
@@ -326,7 +344,8 @@ public static class InvoiceMathVerifier
     private static void RebuildGstSlabs(InvoiceExtractionResult result)
     {
         var grouped = result.Rows
-            .Where(r => r.Taxable > 0m || r.Cgst > 0m || r.Sgst > 0m || r.Igst > 0m)
+            .Where(r => !string.Equals(r.RowKind, "IgnoredSummary", StringComparison.OrdinalIgnoreCase) &&
+                        (r.Taxable > 0m || r.Cgst > 0m || r.Sgst > 0m || r.Igst > 0m))
             .GroupBy(r => r.GstRate)
             .OrderBy(g => g.Key)
             .Select(g => new InvoiceGstSlab

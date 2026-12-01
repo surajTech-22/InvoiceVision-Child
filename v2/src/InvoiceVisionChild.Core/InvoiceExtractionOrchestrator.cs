@@ -212,6 +212,7 @@ public static class InvoiceExtractionOrchestrator
         var workerJson = await File.ReadAllTextAsync(workerOutput, cancellationToken).ConfigureAwait(false);
         var result = ConvertWorkerPayloadToResult(workerJson, request, initialDigests);
         InvoiceMathVerifier.Verify(result, request.ClientGstin, request.DirectionHint);
+        AgentCalculationEngine.BuildOrRefreshAgentViews(result);
 
         if (!string.IsNullOrWhiteSpace(request.OutputPath))
             WriteJsonAtomically(request.OutputPath, result);
@@ -252,6 +253,9 @@ public static class InvoiceExtractionOrchestrator
             CreditNoteTotal = ReadDec(canon, "creditNoteTotal"),
             RoundOff = ReadDec(canon, "roundOff"),
             InvoiceTotal = ReadDec(canon, "invoiceTotal"),
+            TaxBasis = ReadStr(canon, "taxBasis", "Exclusive"),
+            InvoiceDiscount = ReadDec(canon, "invoiceDiscount"),
+            DiscountMode = ReadStr(canon, "discountMode", "PreTax"),
             RawOcrText = ReadStr(root, "rawOcrText"),
             RawTablesHtml = ReadStrArray(root, "rawTablesHtml"),
             RenderedPageImages = ReadStrArray(root, "renderedPageImages"),
@@ -263,11 +267,17 @@ public static class InvoiceExtractionOrchestrator
         {
             result.Seller.Name = ReadStr(sellerEl, "name");
             result.Seller.Gstin = GstChecksumValidator.NormalizeGstin(ReadStr(sellerEl, "gstin"));
+            result.Seller.Address = ReadStr(sellerEl, "address");
+            result.Seller.Pan = ReadStr(sellerEl, "pan").ToUpperInvariant();
+            result.Seller.Pincode = ReadStr(sellerEl, "pincode");
         }
         if (canon.TryGetProperty("buyer", out var buyerEl))
         {
             result.Buyer.Name = ReadStr(buyerEl, "name");
             result.Buyer.Gstin = GstChecksumValidator.NormalizeGstin(ReadStr(buyerEl, "gstin"));
+            result.Buyer.Address = ReadStr(buyerEl, "address");
+            result.Buyer.Pan = ReadStr(buyerEl, "pan").ToUpperInvariant();
+            result.Buyer.Pincode = ReadStr(buyerEl, "pincode");
         }
 
         if (root.TryGetProperty("qrInfo", out var qrInfo) &&
@@ -283,10 +293,21 @@ public static class InvoiceExtractionOrchestrator
 
         if (canon.TryGetProperty("rows", out var rowsEl) && rowsEl.ValueKind == JsonValueKind.Array)
         {
+            var isInclDoc = result.TaxBasis.Equals("Inclusive", StringComparison.OrdinalIgnoreCase);
             var lineNo = 0;
             foreach (var r in rowsEl.EnumerateArray())
             {
                 lineNo++;
+                var txVal = ReadDec(r, "taxable");
+                var ltVal = ReadDec(r, "lineTotal");
+                var gstRateVal = ReadDec(r, "gstRate");
+                var ocrBase = ReadDec(r, "ocrBaseAmount");
+                if (ocrBase <= 0m) ocrBase = isInclDoc ? (ltVal > 0m ? ltVal : txVal) : (txVal > 0m ? txVal : ltVal);
+                var ocrRawRate = ReadDec(r, "ocrRawGstRate");
+                if (ocrRawRate <= 0m && gstRateVal > 0m) ocrRawRate = gstRateVal;
+                var rateSource = ReadStr(r, "gstRateSource", gstRateVal == 0m ? "explicit_zero" : "ocr");
+                var rowKind = ReadStr(r, "rowKind", "Item");
+                var lockRate = ReadBool(r, "lockGstRate") || string.Equals(rateSource, "explicit_zero", StringComparison.OrdinalIgnoreCase);
                 result.Rows.Add(new InvoiceLineItem
                 {
                     LineNumber = lineNo,
@@ -296,13 +317,18 @@ public static class InvoiceExtractionOrchestrator
                     Unit = ReadStr(r, "unit"),
                     Rate = ReadDec(r, "rate"),
                     Discount = ReadDec(r, "discount"),
-                    Taxable = ReadDec(r, "taxable"),
-                    GstRate = ReadDec(r, "gstRate"),
+                    Taxable = txVal,
+                    GstRate = gstRateVal,
                     Cgst = ReadDec(r, "cgst"),
                     Sgst = ReadDec(r, "sgst"),
                     Igst = ReadDec(r, "igst"),
                     Cess = ReadDec(r, "cess"),
-                    LineTotal = ReadDec(r, "lineTotal")
+                    LineTotal = ltVal,
+                    OcrBaseAmount = ocrBase,
+                    OcrRawGstRate = ocrRawRate,
+                    GstRateSource = rateSource,
+                    RowKind = rowKind,
+                    LockGstRate = lockRate
                 });
             }
         }
@@ -378,6 +404,42 @@ public static class InvoiceExtractionOrchestrator
                     result.WorkerBlockingIssues.Add("Worker GST audit reported invoice not fully balanced.");
                 result.Verification.IsBalanced = false;
                 result.Status = "ReviewRequired";
+            }
+        }
+
+        if (root.TryGetProperty("agentRegions", out var regArr) && regArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var regEl in regArr.EnumerateArray())
+            {
+                if (regEl.ValueKind != JsonValueKind.Object) continue;
+                var box = new AgentRegionBox
+                {
+                    AgentName = ReadStr(regEl, "agentName"),
+                    DisplayName = ReadStr(regEl, "displayName"),
+                    PageIndex = regEl.TryGetProperty("pageIndex", out var pi) && pi.TryGetInt32(out var piVal) ? piVal : 0,
+                    X1 = ReadDouble(regEl, "x1"),
+                    Y1 = ReadDouble(regEl, "y1"),
+                    X2 = ReadDouble(regEl, "x2"),
+                    Y2 = ReadDouble(regEl, "y2"),
+                    Passed = !regEl.TryGetProperty("passed", out var pEl) || pEl.ValueKind == JsonValueKind.True,
+                    Summary = ReadStr(regEl, "summary"),
+                    IssueText = ReadStr(regEl, "issueText"),
+                    FormulaText = ReadStr(regEl, "formulaText"),
+                    SourceEngine = ReadStr(regEl, "sourceEngine", "Auto"),
+                    UserHint = ReadStr(regEl, "userHint"),
+                    IsModified = ReadBool(regEl, "isModified")
+                };
+                if (regEl.TryGetProperty("properties", out var propsEl) && propsEl.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var p in propsEl.EnumerateObject())
+                    {
+                        box.Properties[p.Name] = p.Value.ValueKind == JsonValueKind.String
+                            ? (p.Value.GetString() ?? string.Empty)
+                            : p.Value.ToString();
+                    }
+                }
+                if (!string.IsNullOrWhiteSpace(box.AgentName))
+                    result.AgentRegions.Add(box);
             }
         }
 
@@ -496,5 +558,253 @@ public static class InvoiceExtractionOrchestrator
         var json = await File.ReadAllTextAsync(outJsonPath, cancellationToken).ConfigureAwait(false);
         return JsonSerializer.Deserialize<InvoiceAnalysisResult>(json, JsonOptions)
             ?? throw new InvalidDataException("Empty or invalid analysis output JSON.");
+    }
+
+    public static async Task<InvoiceExtractionResult> ReocrRegionsAsync(
+        InvoiceExtractionResult current,
+        IReadOnlyList<AgentRegionReocrItem> regions,
+        InvoiceExtractionRequest baseRequest,
+        OcrRuntimePaths? runtimeOverride = null,
+        Action<int, string>? onProgress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        ArgumentNullException.ThrowIfNull(baseRequest);
+        if (regions is null || regions.Count == 0)
+            throw new ArgumentException("At least one region is required for targeted re-OCR.", nameof(regions));
+
+        var runtime = runtimeOverride ?? OcrRuntimeLocator.Locate();
+        if (!runtime.HasPython || !File.Exists(runtime.WorkerScript))
+            throw new InvalidOperationException("InvoiceVision OCR worker runtime is missing.");
+
+        var workDir = string.IsNullOrWhiteSpace(baseRequest.WorkDirectory)
+            ? Path.Combine(
+                string.IsNullOrWhiteSpace(baseRequest.OutputPath) ? Path.GetTempPath() : Path.GetDirectoryName(Path.GetFullPath(baseRequest.OutputPath))!,
+                "reocr_" + Guid.NewGuid().ToString("N")[..8])
+            : Path.Combine(Path.GetFullPath(baseRequest.WorkDirectory), "reocr_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(workDir);
+
+        var imgPaths = current.PreprocessedPageImages.Where(File.Exists).ToList();
+        if (imgPaths.Count == 0)
+            imgPaths = current.RenderedPageImages.Where(File.Exists).ToList();
+        if (imgPaths.Count == 0)
+            imgPaths = current.SourceFiles.Select(s => s.Path).Where(File.Exists).ToList();
+        if (imgPaths.Count == 0)
+            throw new InvalidOperationException("No page images are available to crop for region re-OCR.");
+
+        var reqPath = Path.Combine(workDir, "reocr_request.json");
+        var outJsonPath = Path.Combine(workDir, "reocr_worker_output.json");
+
+        var canonMap = new Dictionary<string, object?>
+        {
+            ["documentType"] = current.DocumentType,
+            ["invoiceNumber"] = current.InvoiceNumber,
+            ["invoiceDate"] = current.InvoiceDate,
+            ["placeOfSupply"] = current.PlaceOfSupply,
+            ["reverseCharge"] = current.ReverseCharge,
+            ["taxBasis"] = current.TaxBasis,
+            ["invoiceDiscount"] = current.InvoiceDiscount,
+            ["discountMode"] = current.DiscountMode,
+            ["seller"] = new Dictionary<string, object?>
+            {
+                ["name"] = current.Seller.Name,
+                ["gstin"] = current.Seller.Gstin,
+                ["address"] = current.Seller.Address,
+                ["pan"] = current.Seller.Pan,
+                ["pincode"] = current.Seller.Pincode
+            },
+            ["buyer"] = new Dictionary<string, object?>
+            {
+                ["name"] = current.Buyer.Name,
+                ["gstin"] = current.Buyer.Gstin,
+                ["address"] = current.Buyer.Address,
+                ["pan"] = current.Buyer.Pan,
+                ["pincode"] = current.Buyer.Pincode
+            },
+            ["rows"] = current.Rows.Select(r => new Dictionary<string, object?>
+            {
+                ["description"] = r.Description,
+                ["hsnSac"] = r.HsnSac,
+                ["quantity"] = r.Quantity,
+                ["unit"] = r.Unit,
+                ["rate"] = r.Rate,
+                ["discount"] = r.Discount,
+                ["taxable"] = r.Taxable,
+                ["gstRate"] = r.GstRate,
+                ["cgst"] = r.Cgst,
+                ["sgst"] = r.Sgst,
+                ["igst"] = r.Igst,
+                ["cess"] = r.Cess,
+                ["lineTotal"] = r.LineTotal,
+                ["ocrBaseAmount"] = r.OcrBaseAmount,
+                ["ocrRawGstRate"] = r.OcrRawGstRate,
+                ["gstRateSource"] = r.GstRateSource,
+                ["rowKind"] = r.RowKind,
+                ["lockGstRate"] = r.LockGstRate
+            }).ToList(),
+            ["gstSlabs"] = current.GstSlabs.Select(s => new Dictionary<string, object?>
+            {
+                ["gstRate"] = s.GstRate,
+                ["taxable"] = s.Taxable,
+                ["cgst"] = s.Cgst,
+                ["sgst"] = s.Sgst,
+                ["igst"] = s.Igst,
+                ["cess"] = s.Cess
+            }).ToList(),
+            ["taxableTotal"] = current.TaxableTotal,
+            ["discountTotal"] = current.DiscountTotal,
+            ["cgstTotal"] = current.CgstTotal,
+            ["sgstTotal"] = current.SgstTotal,
+            ["igstTotal"] = current.IgstTotal,
+            ["cessTotal"] = current.CessTotal,
+            ["creditNoteTotal"] = current.CreditNoteTotal,
+            ["roundOff"] = current.RoundOff,
+            ["invoiceTotal"] = current.InvoiceTotal
+        };
+
+        var reocrReq = new AgentRegionReocrRequest
+        {
+            SourceFiles = current.SourceFiles.Select(s => s.Path).ToList(),
+            PreprocessedImages = imgPaths,
+            ImagePaths = imgPaths,
+            OutputPath = outJsonPath,
+            WorkDir = workDir,
+            MemoryDbPath = baseRequest.MemoryDbPath ?? string.Empty,
+            ClientGstin = baseRequest.ClientGstin ?? string.Empty,
+            Direction = baseRequest.DirectionHint ?? "Auto",
+            Canonical = canonMap,
+            RawOcrText = current.RawOcrText ?? string.Empty,
+            Regions = regions.ToList()
+        };
+        WriteJsonAtomically(reqPath, reocrReq);
+
+        var psi = new ProcessStartInfo(runtime.PythonExe)
+        {
+            WorkingDirectory = Path.GetDirectoryName(runtime.WorkerScript)!,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
+        psi.ArgumentList.Add("-B");
+        psi.ArgumentList.Add("-u");
+        psi.ArgumentList.Add(runtime.WorkerScript);
+        psi.ArgumentList.Add("--reocr-region");
+        psi.ArgumentList.Add(reqPath);
+        psi.ArgumentList.Add("--output");
+        psi.ArgumentList.Add(outJsonPath);
+        psi.ArgumentList.Add("--work-dir");
+        psi.ArgumentList.Add(workDir);
+        var sharedCacheDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "InvoiceVisionChild",
+            "Cache");
+        Directory.CreateDirectory(sharedCacheDir);
+        psi.ArgumentList.Add("--cache-dir");
+        psi.ArgumentList.Add(sharedCacheDir);
+        psi.ArgumentList.Add("--llama-server");
+        psi.ArgumentList.Add(runtime.LlamaServerExe);
+        if (File.Exists(runtime.QwenModel))
+        {
+            psi.ArgumentList.Add("--qwen-model");
+            psi.ArgumentList.Add(runtime.QwenModel);
+        }
+        if (File.Exists(runtime.QwenMmproj))
+        {
+            psi.ArgumentList.Add("--qwen-mmproj");
+            psi.ArgumentList.Add(runtime.QwenMmproj);
+        }
+        if (!string.IsNullOrWhiteSpace(baseRequest.ClientGstin))
+        {
+            psi.ArgumentList.Add("--client-gstin");
+            psi.ArgumentList.Add(baseRequest.ClientGstin);
+        }
+        if (!string.IsNullOrWhiteSpace(baseRequest.DirectionHint))
+        {
+            psi.ArgumentList.Add("--direction");
+            psi.ArgumentList.Add(baseRequest.DirectionHint);
+        }
+        if (!string.IsNullOrWhiteSpace(baseRequest.MemoryDbPath))
+        {
+            psi.ArgumentList.Add("--memory-db");
+            psi.ArgumentList.Add(Path.GetFullPath(baseRequest.MemoryDbPath));
+        }
+        psi.ArgumentList.Add("--progress");
+
+        onProgress?.Invoke(10, $"Re-OCR'ing {regions.Count} selected region(s)...");
+        using var proc = new Process { StartInfo = psi };
+        if (!proc.Start())
+            throw new IOException("Failed to start InvoiceVision Python worker for region re-OCR.");
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(TimeSpan.FromMinutes(4));
+        var stderrTask = proc.StandardError.ReadToEndAsync(cts.Token);
+        var stdoutTask = Task.Run(async () =>
+        {
+            string? line;
+            while ((line = await proc.StandardOutput.ReadLineAsync(cts.Token).ConfigureAwait(false)) is not null)
+            {
+                if (line.StartsWith("PROGRESS|", StringComparison.Ordinal))
+                {
+                    var parts = line.Split('|', 3);
+                    if (parts.Length == 3 && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var pct))
+                        onProgress?.Invoke(pct, parts[2]);
+                }
+            }
+        }, cts.Token);
+
+        try
+        {
+            await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync(cts.Token)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            throw;
+        }
+
+        var stderr = await stderrTask.ConfigureAwait(false);
+        if (proc.ExitCode != 0 || !File.Exists(outJsonPath))
+        {
+            var detail = stderr.Trim();
+            if (detail.Length > 800) detail = detail[^800..];
+            throw new InvalidOperationException($"Region Re-OCR worker failed (exit {proc.ExitCode}): {detail}");
+        }
+
+        var workerJson = await File.ReadAllTextAsync(outJsonPath, cancellationToken).ConfigureAwait(false);
+        var updated = ConvertWorkerPayloadToResult(workerJson, baseRequest, current.SourceFiles);
+        if (updated.PreprocessedPageImages.Count == 0)
+            updated.PreprocessedPageImages = current.PreprocessedPageImages.ToList();
+        if (updated.RenderedPageImages.Count == 0)
+            updated.RenderedPageImages = current.RenderedPageImages.ToList();
+        if (updated.QrEvidence is null && current.QrEvidence is not null)
+            updated.QrEvidence = current.QrEvidence;
+
+        // Preserve any modified coordinates/hints on regions that were NOT part of this re-OCR call
+        var updatedSet = regions.Select(r => r.AgentName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var prevBox in current.AgentRegions.Where(b => b.IsModified && !updatedSet.Contains(b.AgentName)))
+        {
+            var targetBox = updated.AgentRegions.FirstOrDefault(b => b.AgentName.Equals(prevBox.AgentName, StringComparison.OrdinalIgnoreCase));
+            if (targetBox is not null)
+            {
+                targetBox.PageIndex = prevBox.PageIndex;
+                targetBox.X1 = prevBox.X1;
+                targetBox.Y1 = prevBox.Y1;
+                targetBox.X2 = prevBox.X2;
+                targetBox.Y2 = prevBox.Y2;
+                targetBox.UserHint = prevBox.UserHint;
+                targetBox.IsModified = true;
+            }
+        }
+
+        InvoiceMathVerifier.Verify(updated, baseRequest.ClientGstin, baseRequest.DirectionHint);
+        AgentCalculationEngine.BuildOrRefreshAgentViews(updated);
+
+        if (!string.IsNullOrWhiteSpace(baseRequest.OutputPath))
+            WriteJsonAtomically(baseRequest.OutputPath, updated);
+
+        onProgress?.Invoke(100, $"Updated {regions.Count} region(s) via {updated.EngineUsed}");
+        return updated;
     }
 }

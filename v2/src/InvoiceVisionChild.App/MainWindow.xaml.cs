@@ -32,10 +32,12 @@ public partial class MainWindow : Window
     private readonly List<string> _sourceFiles = [];
     private readonly ObservableCollection<InvoiceLineItem> _rows = [];
     private readonly ObservableCollection<InvoiceGstSlab> _slabs = [];
+    private readonly ObservableCollection<AgentListItemVm> _agentItems = [];
 
     private InvoiceExtractionResult _currentResult = new();
     private CancellationTokenSource? _runCts;
     private bool _suppressFieldEvents;
+    private bool _suppressAgentEvents;
     private string? _lastSavedResultPath;
 
     public MainWindow(LaunchOptions launch, OcrRuntimePaths runtime)
@@ -47,6 +49,9 @@ public partial class MainWindow : Window
 
         RowsGrid.ItemsSource = _rows;
         SlabsGrid.ItemsSource = _slabs;
+        AgentListBox.ItemsSource = _agentItems;
+        AgentRowsGrid.ItemsSource = _rows;
+        AgentHsnGrid.ItemsSource = _rows;
 
         RuntimeBadgeText.Text = _runtime.Summary;
         RuntimeBadgeText.Foreground = _runtime.IsReady
@@ -211,6 +216,10 @@ public partial class MainWindow : Window
         RunHybridBtn.IsEnabled = !busy;
         RunFastBtn.IsEnabled = !busy;
         SaveResultBtn.IsEnabled = !busy;
+        SavePassAahBtn.IsEnabled = !busy;
+        ReocrRegionBtn.IsEnabled = !busy;
+        ReocrAllChangedBtn.IsEnabled = !busy;
+        AgentSavePassBtn.IsEnabled = !busy;
         CancelRunBtn.IsEnabled = busy;
         if (!busy) WorkProgressBar.Value = 0;
     }
@@ -218,11 +227,15 @@ public partial class MainWindow : Window
     private void BindResult(InvoiceExtractionResult result)
     {
         _currentResult = result;
+        AgentCalculationEngine.BuildOrRefreshAgentViews(_currentResult);
         _suppressFieldEvents = true;
         try
         {
             SellerNameBox.Text = result.Seller.Name;
             SellerGstinBox.Text = result.Seller.Gstin;
+            SellerPanBox.Text = result.Seller.Pan;
+            SellerPincodeBox.Text = result.Seller.Pincode;
+            SellerAddressBox.Text = result.Seller.Address;
             BuyerNameBox.Text = result.Buyer.Name;
             BuyerGstinBox.Text = result.Buyer.Gstin;
             InvoiceNoBox.Text = result.InvoiceNumber;
@@ -250,6 +263,8 @@ public partial class MainWindow : Window
             foreach (var r in result.Rows) _rows.Add(r);
 
             RefreshComputedDisplays();
+            RefreshAgentListAndSelection();
+            RenderAgentOverlays();
 
             RawOcrTextBox.Text = result.RawOcrText;
             QrTextBox.Text = result.QrEvidence is { Detected: true } qr
@@ -269,6 +284,7 @@ public partial class MainWindow : Window
     {
         _slabs.Clear();
         foreach (var s in _currentResult.GstSlabs) _slabs.Add(s);
+        TaxBasisSummaryText.Text = $"Tax Basis: {_currentResult.TaxBasis}";
 
         var sgOk = GstChecksumValidator.IsValidGstin(_currentResult.Seller.Gstin);
         SellerGstinStateText.Text = string.IsNullOrWhiteSpace(_currentResult.Seller.Gstin)
@@ -318,6 +334,9 @@ public partial class MainWindow : Window
         if (_suppressFieldEvents || !IsLoaded) return;
         _currentResult.Seller.Name = SellerNameBox.Text.Trim();
         _currentResult.Seller.Gstin = SellerGstinBox.Text.Trim();
+        _currentResult.Seller.Pan = SellerPanBox.Text.Trim().ToUpperInvariant();
+        _currentResult.Seller.Pincode = SellerPincodeBox.Text.Trim();
+        _currentResult.Seller.Address = SellerAddressBox.Text.Trim();
         _currentResult.Buyer.Name = BuyerNameBox.Text.Trim();
         _currentResult.Buyer.Gstin = BuyerGstinBox.Text.Trim();
         _currentResult.InvoiceNumber = InvoiceNoBox.Text.Trim();
@@ -335,7 +354,10 @@ public partial class MainWindow : Window
         _currentResult.Rows = _rows.ToList();
 
         InvoiceMathVerifier.Verify(_currentResult);
+        AgentCalculationEngine.BuildOrRefreshAgentViews(_currentResult);
         RefreshComputedDisplays();
+        RefreshAgentListAndSelection();
+        RenderAgentOverlays();
     }
 
     private static decimal ParseDec(string? s) =>
@@ -389,9 +411,29 @@ public partial class MainWindow : Window
             target = dlg.FileName;
         }
         _currentResult.UserApproved = true;
+        AgentCalculationEngine.BuildOrRefreshAgentViews(_currentResult);
         InvoiceExtractionOrchestrator.WriteJsonAtomically(target, _currentResult);
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(target));
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                var flagPath = Path.Combine(dir, "handoff_updated.flag");
+                InvoiceExtractionOrchestrator.WriteJsonAtomically(flagPath, new
+                {
+                    updatedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                    invoiceNumber = _currentResult.InvoiceNumber,
+                    status = _currentResult.Status,
+                    sellerName = _currentResult.Seller.Name,
+                    sellerGstin = _currentResult.Seller.Gstin,
+                    sellerPan = _currentResult.Seller.Pan,
+                    sellerAddress = _currentResult.Seller.Address
+                });
+            }
+        }
+        catch { }
         _lastSavedResultPath = target;
-        StatusFooterText.Text = "Saved verified JSON: " + target;
+        StatusFooterText.Text = "Saved & passed to AAH: " + target;
     }
 
     private void InputSelector_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -412,25 +454,27 @@ public partial class MainWindow : Window
 
     private void ZoomMode_Changed(object sender, RoutedEventArgs e)
     {
-        if (PreviewImage is null) return;
+        if (PreviewImage is null || ImageStageGrid is null) return;
         if (ActualViewRadio.IsChecked == true)
         {
             PreviewImage.Stretch = Stretch.None;
-            PreviewImage.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
-            PreviewImage.VerticalAlignment = System.Windows.VerticalAlignment.Top;
+            ImageStageGrid.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
+            ImageStageGrid.VerticalAlignment = System.Windows.VerticalAlignment.Top;
         }
         else
         {
             PreviewImage.Stretch = Stretch.Uniform;
-            PreviewImage.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
-            PreviewImage.VerticalAlignment = System.Windows.VerticalAlignment.Center;
+            ImageStageGrid.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
+            ImageStageGrid.VerticalAlignment = System.Windows.VerticalAlignment.Center;
         }
+        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     private void ClearImagePreview()
     {
         if (PreviewImage is null || NoImageHint is null || ImageMetaText is null) return;
         PreviewImage.Source = null;
+        AgentOverlayCanvas?.Children.Clear();
         NoImageHint.Visibility = Visibility.Visible;
         ImageMetaText.Text = "No file selected";
     }
@@ -473,6 +517,7 @@ public partial class MainWindow : Window
             PreviewImage.Source = bmp;
             NoImageHint.Visibility = Visibility.Collapsed;
             ImageMetaText.Text = $"{bmp.PixelWidth}×{bmp.PixelHeight} px · {Path.GetFileName(path)}";
+            Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
         }
         catch (Exception ex)
         {

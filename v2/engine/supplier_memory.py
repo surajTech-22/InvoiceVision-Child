@@ -87,7 +87,10 @@ def ensure_memory_db(db_path: str) -> None:
                 tax_inclusive_hint INTEGER NOT NULL DEFAULT 0,
                 confirmed_count INTEGER NOT NULL DEFAULT 0,
                 last_confirmed_utc TEXT NOT NULL DEFAULT '',
-                best_example_json TEXT NOT NULL DEFAULT '{}'
+                best_example_json TEXT NOT NULL DEFAULT '{}',
+                seller_address TEXT NOT NULL DEFAULT '',
+                seller_pan TEXT NOT NULL DEFAULT '',
+                tax_basis TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS supplier_hsn_rates (
                 gstin TEXT NOT NULL,
@@ -115,6 +118,19 @@ def ensure_memory_db(db_path: str) -> None:
             );
             """
         )
+        try:
+            for col_def in (
+                "ALTER TABLE supplier_profiles ADD COLUMN seller_address TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE supplier_profiles ADD COLUMN seller_pan TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE supplier_profiles ADD COLUMN tax_basis TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    conn.execute(col_def)
+                except Exception:
+                    pass
+            conn.commit()
+        except Exception:
+            pass
         try:
             from ai_self_learning import ensure_self_learning_schema
 
@@ -226,6 +242,7 @@ def _row_to_profile(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any
     except Exception:
         best_example = {}
     gstin = str(row["gstin"])
+    keys = row.keys() if hasattr(row, "keys") else ()
     return {
         "gstin": gstin,
         "canonicalName": str(row["canonical_name"] or ""),
@@ -236,6 +253,9 @@ def _row_to_profile(conn: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any
         "confirmedCount": int(row["confirmed_count"] or 0),
         "lastConfirmedUtc": str(row["last_confirmed_utc"] or ""),
         "bestExample": best_example,
+        "sellerAddress": str(row["seller_address"] or "") if "seller_address" in keys else "",
+        "sellerPan": str(row["seller_pan"] or "") if "seller_pan" in keys else "",
+        "taxBasis": str(row["tax_basis"] or "") if "tax_basis" in keys else "",
         "hsnRates": _load_hsn_map(conn, gstin),
     }
 
@@ -426,6 +446,9 @@ def record_supplier_learning(
     invoice_number: str = "",
     field_diffs: Optional[Dict[str, Any]] = None,
     client_gstin: str = "",
+    seller_address: str = "",
+    seller_pan: str = "",
+    tax_basis: str = "",
 ) -> Dict[str, Any]:
     if not db_path:
         return {"saved": False, "reason": "No memoryDbPath provided."}
@@ -440,6 +463,17 @@ def record_supplier_learning(
     now = _utc_now()
     clean_canon = re.sub(r"\s+", " ", (canonical_name or "").strip())
     clean_orig = re.sub(r"\s+", " ", (original_ocr_name or "").strip())
+    clean_addr = re.sub(r"\s+", " ", (seller_address or "").strip())
+    clean_pan = re.sub(r"[^A-Z0-9]", "", (seller_pan or "").upper())
+    clean_basis = (tax_basis or "").strip()
+    if isinstance(example_canonical, dict) and example_canonical:
+        ex_seller = example_canonical.get("seller") if isinstance(example_canonical.get("seller"), dict) else {}
+        if not clean_addr and ex_seller.get("address"):
+            clean_addr = re.sub(r"\s+", " ", str(ex_seller.get("address") or "").strip())
+        if not clean_pan and ex_seller.get("pan"):
+            clean_pan = re.sub(r"[^A-Z0-9]", "", str(ex_seller.get("pan") or "").upper())
+        if not clean_basis and example_canonical.get("taxBasis"):
+            clean_basis = str(example_canonical.get("taxBasis") or "").strip()
 
     with _connect(db_path) as conn:
         existing = conn.execute("SELECT * FROM supplier_profiles WHERE gstin = ?", (norm_gstin,)).fetchone()
@@ -448,12 +482,19 @@ def record_supplier_learning(
         prev_dir = ""
         prev_mode = ""
         prev_incl = 0
+        prev_addr = ""
+        prev_pan = ""
+        prev_basis = ""
         prev_example: Dict[str, Any] = {}
         if existing is not None:
+            ex_keys = existing.keys() if hasattr(existing, "keys") else ()
             prev_count = int(existing["confirmed_count"] or 0)
             prev_dir = str(existing["preferred_direction"] or "")
             prev_mode = str(existing["preferred_recognition_mode"] or "")
             prev_incl = int(existing["tax_inclusive_hint"] or 0)
+            prev_addr = str(existing["seller_address"] or "") if "seller_address" in ex_keys else ""
+            prev_pan = str(existing["seller_pan"] or "") if "seller_pan" in ex_keys else ""
+            prev_basis = str(existing["tax_basis"] or "") if "tax_basis" in ex_keys else ""
             if not clean_canon:
                 clean_canon = str(existing["canonical_name"] or "")
             try:
@@ -472,7 +513,15 @@ def record_supplier_learning(
 
         final_dir = preferred_direction.strip() or prev_dir
         final_mode = preferred_recognition_mode.strip() or prev_mode
-        final_incl = 1 if (tax_inclusive_hint or prev_incl) else 0
+        if clean_basis.lower() == "exclusive":
+            final_incl = 0
+        elif clean_basis.lower() == "inclusive":
+            final_incl = 1
+        else:
+            final_incl = 1 if (tax_inclusive_hint or prev_incl) else 0
+        final_addr = clean_addr or prev_addr
+        final_pan = clean_pan if len(clean_pan) == 10 else (prev_pan or norm_gstin[2:12])
+        final_basis = clean_basis or prev_basis
 
         compact_example = prev_example
         if isinstance(example_canonical, dict) and example_canonical:
@@ -501,8 +550,8 @@ def record_supplier_learning(
             INSERT INTO supplier_profiles(
                 gstin, canonical_name, aliases_json, preferred_direction,
                 preferred_recognition_mode, tax_inclusive_hint, confirmed_count,
-                last_confirmed_utc, best_example_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_confirmed_utc, best_example_json, seller_address, seller_pan, tax_basis
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(gstin) DO UPDATE SET
                 canonical_name = excluded.canonical_name,
                 aliases_json = excluded.aliases_json,
@@ -511,7 +560,10 @@ def record_supplier_learning(
                 tax_inclusive_hint = excluded.tax_inclusive_hint,
                 confirmed_count = excluded.confirmed_count,
                 last_confirmed_utc = excluded.last_confirmed_utc,
-                best_example_json = excluded.best_example_json
+                best_example_json = excluded.best_example_json,
+                seller_address = excluded.seller_address,
+                seller_pan = excluded.seller_pan,
+                tax_basis = excluded.tax_basis
             """,
             (
                 norm_gstin,
@@ -523,6 +575,9 @@ def record_supplier_learning(
                 prev_count + 1,
                 now,
                 json.dumps(compact_example, ensure_ascii=False),
+                final_addr,
+                final_pan,
+                final_basis,
             ),
         )
 
@@ -717,6 +772,19 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
         canon[cp_role] = cp_obj
         meta["appliedRules"].append(f"Applied learned {cp_role} name '{canon_name}'")
         changed = True
+    if not str(cp_obj.get("address") or "").strip() and str(profile.get("sellerAddress") or "").strip():
+        cp_obj["address"] = str(profile["sellerAddress"]).strip()
+        canon[cp_role] = cp_obj
+        meta["appliedRules"].append(f"Applied saved {cp_role} address from memory")
+        changed = True
+    if not str(cp_obj.get("pan") or "").strip():
+        mem_pan = str(profile.get("sellerPan") or "").strip()
+        if not mem_pan and is_valid_gstin(cp_gstin):
+            mem_pan = cp_gstin[2:12]
+        if mem_pan:
+            cp_obj["pan"] = mem_pan
+            canon[cp_role] = cp_obj
+            changed = True
 
     buyer_gstin = normalize_gstin(str(buyer.get("gstin") or ""))
     is_interstate = (
@@ -729,20 +797,40 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
 
     hsn_map = profile.get("hsnRates") or {}
     inv_total_v = float(canon.get("invoiceTotal") or 0.0)
-    lt_sum_v = sum(float(r.get("lineTotal") or 0.0) for r in (canon.get("rows") or []))
-    is_incl_doc = bool(profile.get("taxInclusiveHint")) or (
-        inv_total_v > 0.0 and abs(lt_sum_v - inv_total_v) <= max(2.0, inv_total_v * 0.015)
+    rows_mem = canon.get("rows") or []
+    tx_sum_v = sum(float(r.get("taxable") or 0.0) for r in rows_mem)
+    row_tax_sum_v = sum(
+        float(r.get("cgst") or 0.0) + float(r.get("sgst") or 0.0) + float(r.get("igst") or 0.0)
+        for r in rows_mem
     )
+    tax_basis_s = str(canon.get("taxBasis") or "").strip().lower()
+    if tax_basis_s == "exclusive":
+        is_incl_doc = False
+    elif tax_basis_s == "inclusive":
+        is_incl_doc = True
+    else:
+        is_incl_doc = bool(profile.get("taxInclusiveHint")) or (
+            inv_total_v > 0.0
+            and row_tax_sum_v <= 0.05
+            and abs(tx_sum_v - inv_total_v) <= max(2.0, inv_total_v * 0.015)
+        )
     hsn_hits = 0
-    for row in canon.get("rows") or []:
+    for row in rows_mem:
         tx = float(row.get("taxable") or 0.0)
         cur_rate = float(row.get("gstRate") or 0.0)
+        if (
+            bool(row.get("_explicit_zero_rate"))
+            or bool(row.get("lockGstRate"))
+            or str(row.get("gstRateSource") or "").strip() == "explicit_zero"
+        ):
+            continue
         if tx <= 0.0 or (cur_rate > 0.0 and _is_valid_gst_rate(cur_rate)):
             continue
         learned_rate = _find_learned_hsn_rate(hsn_map, str(row.get("hsnSac") or ""))
         if learned_rate is None:
             continue
         row["gstRate"] = learned_rate
+        row["gstRateSource"] = "supplier_memory"
         hsn_hits += 1
         changed = True
         if learned_rate > 0.0 and float(row.get("cgst") or 0.0) == 0.0 and float(row.get("sgst") or 0.0) == 0.0 and float(row.get("igst") or 0.0) == 0.0:
@@ -802,7 +890,14 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
                         if not str(rw.get("unit") or "").strip() and lr.get("unit"):
                             rw["unit"] = str(lr["unit"])
                             changed = True
-                        if float(rw.get("gstRate") or 0.0) == 0.0 and float(lr.get("gstRate") or 0.0) > 0.0 and tx_v > 0.0:
+                        if (
+                            not bool(rw.get("_explicit_zero_rate"))
+                            and not bool(rw.get("lockGstRate"))
+                            and str(rw.get("gstRateSource") or "").strip() != "explicit_zero"
+                            and float(rw.get("gstRate") or 0.0) == 0.0
+                            and float(lr.get("gstRate") or 0.0) > 0.0
+                            and tx_v > 0.0
+                        ):
                             rw["gstRate"] = float(lr["gstRate"])
                             changed = True
                     kept_rows.append(rw)
@@ -908,6 +1003,19 @@ def get_memory_stats(db_path: str) -> Dict[str, Any]:
         p = int(conn.execute("SELECT COUNT(*) FROM supplier_profiles").fetchone()[0])
         h = int(conn.execute("SELECT COUNT(*) FROM supplier_hsn_rates").fetchone()[0])
         c = int(conn.execute("SELECT COUNT(*) FROM supplier_corrections").fetchone()[0])
+        try:
+            for col_def in (
+                "ALTER TABLE supplier_profiles ADD COLUMN seller_address TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE supplier_profiles ADD COLUMN seller_pan TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE supplier_profiles ADD COLUMN tax_basis TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    conn.execute(col_def)
+                except Exception:
+                    pass
+            conn.commit()
+        except Exception:
+            pass
         try:
             from ai_self_learning import ensure_self_learning_schema
 

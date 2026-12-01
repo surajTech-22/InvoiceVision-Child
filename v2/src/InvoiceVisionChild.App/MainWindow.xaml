@@ -24,7 +24,7 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="InvoiceVision Child" FontSize="17" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                     <Border Background="#DBEAFE" CornerRadius="4" Padding="6,2" Margin="8,0,0,0" VerticalAlignment="Center">
-                        <TextBlock Text="v2.10 · LightOn 1B + Table Helper + Qwen3-VL-4B" FontSize="11" FontWeight="SemiBold" Foreground="#1E40AF"/>
+                        <TextBlock Text="v2.10.3 · LightOn 1B + Table Helper + Qwen3-VL-4B" FontSize="11" FontWeight="SemiBold" Foreground="#1E40AF"/>
                     </Border>
                     <TextBlock x:Name="ClientContextBadge" Text="" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="10,0,0,0" VerticalAlignment="Center"/>
                 </StackPanel>
@@ -35,7 +35,8 @@
                     <Button x:Name="RunHybridBtn" Content="Extract (Hybrid Auto)" Click="RunHybrid_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,6,0"/>
                     <Button x:Name="RunFastBtn" Content="Fast (LightOn 1B)" Click="RunFast_Click" Margin="0,0,6,0"/>
                     <Button x:Name="CancelRunBtn" Content="Cancel" Click="CancelRun_Click" IsEnabled="False" Margin="0,0,10,0"/>
-                    <Button x:Name="SaveResultBtn" Content="Save Verified JSON" Click="SaveResult_Click" Margin="0,0,6,0"/>
+                    <Button x:Name="SaveResultBtn" Content="Save JSON" Click="SaveResult_Click" Margin="0,0,6,0"/>
+                    <Button x:Name="SavePassAahBtn" Content="Save &amp; Pass to AAH" Click="SaveResult_Click" Background="#059669" Foreground="White" BorderBrush="#047857" Padding="10,5"/>
                 </StackPanel>
             </Grid>
         </Border>
@@ -66,23 +67,33 @@
                         </ComboBox>
                     </StackPanel>
 
-                    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,6">
-                        <RadioButton x:Name="FitViewRadio" Content="Fit" IsChecked="True" Checked="ZoomMode_Changed" Margin="0,0,10,0" VerticalAlignment="Center"/>
-                        <RadioButton x:Name="ActualViewRadio" Content="100% Zoom" Checked="ZoomMode_Changed" Margin="0,0,12,0" VerticalAlignment="Center"/>
-                        <Button Content="↺ -90°" Click="RotateLeft_Click" Padding="8,3" Margin="0,0,4,0"/>
-                        <Button Content="↻ +90°" Click="RotateRight_Click" Padding="8,3" Margin="0,0,8,0"/>
-                        <TextBlock x:Name="ImageMetaText" Text="No file selected" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
-                    </StackPanel>
+                    <WrapPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,6">
+                        <RadioButton x:Name="FitViewRadio" Content="Fit" IsChecked="True" Checked="ZoomMode_Changed" Margin="0,0,8,2" VerticalAlignment="Center"/>
+                        <RadioButton x:Name="ActualViewRadio" Content="100% Zoom" Checked="ZoomMode_Changed" Margin="0,0,10,2" VerticalAlignment="Center"/>
+                        <Button Content="↺ -90°" Click="RotateLeft_Click" Padding="7,2" Margin="0,0,4,2"/>
+                        <Button Content="↻ +90°" Click="RotateRight_Click" Padding="7,2" Margin="0,0,8,2"/>
+                        <CheckBox x:Name="ShowAgentBoxesCheck" Content="Agent Boxes" IsChecked="True" Checked="ShowAgentBoxes_Changed" Unchecked="ShowAgentBoxes_Changed" VerticalAlignment="Center" Margin="0,0,8,2"/>
+                        <ToggleButton x:Name="DrawAgentBoxBtn" Content="Draw Box" Padding="8,2" Margin="0,0,8,2" Checked="DrawAgentBoxBtn_Changed" Unchecked="DrawAgentBoxBtn_Changed"/>
+                        <TextBlock x:Name="ImageMetaText" Text="No file selected" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,0,2"/>
+                    </WrapPanel>
 
                     <Border Grid.Row="2" Background="#0F172A" CornerRadius="6">
                         <Grid>
                             <TextBlock x:Name="NoImageHint" Text="Add an invoice photo or PDF (or launch from AAH Phone Link)" Foreground="#94A3B8" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" Margin="20"/>
                             <ScrollViewer x:Name="ImageScroller" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
-                                <Image x:Name="PreviewImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" Margin="6">
-                                    <Image.LayoutTransform>
+                                <Grid x:Name="ImageStageGrid" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="6">
+                                    <Grid.LayoutTransform>
                                         <RotateTransform x:Name="ImageRotateTransform" Angle="0"/>
-                                    </Image.LayoutTransform>
-                                </Image>
+                                    </Grid.LayoutTransform>
+                                    <Image x:Name="PreviewImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" SizeChanged="PreviewImage_SizeChanged"/>
+                                    <Canvas x:Name="AgentOverlayCanvas"
+                                            Background="Transparent"
+                                            Width="{Binding ActualWidth, ElementName=PreviewImage}"
+                                            Height="{Binding ActualHeight, ElementName=PreviewImage}"
+                                            MouseLeftButtonDown="AgentOverlayCanvas_MouseDown"
+                                            MouseMove="AgentOverlayCanvas_MouseMove"
+                                            MouseLeftButtonUp="AgentOverlayCanvas_MouseUp"/>
+                                </Grid>
                             </ScrollViewer>
                         </Grid>
                     </Border>
@@ -92,159 +103,406 @@
             <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="Transparent"/>
 
             <!-- Right Extracted & Verification Pane -->
-            <Border Grid.Column="2" Background="{StaticResource CardBrush}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="8" Padding="10">
-                <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*" MinHeight="180"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="170"/>
-                    </Grid.RowDefinitions>
-
-                    <!-- Verification Banner -->
-                    <Border x:Name="VerifyBanner" Grid.Row="0" Background="#F1F5F9" CornerRadius="6" Padding="10,7" Margin="0,0,0,8">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock x:Name="VerifyBannerText" Text="Ready. Select an invoice image or PDF and click Extract." FontWeight="SemiBold" TextWrapping="Wrap"/>
-                            <TextBlock Grid.Column="1" x:Name="EngineBadgeText" Text="" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="10,0,0,0" VerticalAlignment="Center"/>
-                        </Grid>
-                    </Border>
-
-                    <!-- Header & Parties Card -->
-                    <Border Grid.Row="1" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,8">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="10"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
+            <Border Grid.Column="2" Background="{StaticResource CardBrush}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="8" Padding="8">
+                <TabControl x:Name="MainRightTabs" SelectionChanged="MainRightTabs_SelectionChanged">
+                    <TabItem Header="Invoice Review">
+                        <Grid Margin="4">
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto"/>
                                 <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*" MinHeight="170"/>
                                 <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="165"/>
                             </Grid.RowDefinitions>
 
-                            <!-- Left Col: Supplier + Direction + Inv No -->
-                            <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal" Margin="0,0,0,4">
-                                <TextBlock Text="Seller Name:" Width="88" VerticalAlignment="Center" FontSize="12"/>
-                                <TextBox x:Name="SellerNameBox" Width="210" Padding="4,2" TextChanged="EditableHeader_Changed"/>
-                            </StackPanel>
-                            <StackPanel Grid.Row="1" Grid.Column="0" Orientation="Horizontal" Margin="0,0,0,4">
-                                <TextBlock Text="Seller GSTIN:" Width="88" VerticalAlignment="Center" FontSize="12"/>
-                                <TextBox x:Name="SellerGstinBox" Width="150" Padding="4,2" CharacterCasing="Upper" TextChanged="EditableHeader_Changed"/>
-                                <TextBlock x:Name="SellerGstinStateText" Text="" FontSize="11" Margin="6,0,0,0" VerticalAlignment="Center"/>
-                            </StackPanel>
-                            <StackPanel Grid.Row="2" Grid.Column="0" Orientation="Horizontal" Margin="0,0,0,4">
-                                <TextBlock Text="Invoice No:" Width="88" VerticalAlignment="Center" FontSize="12"/>
-                                <TextBox x:Name="InvoiceNoBox" Width="130" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,8,0"/>
-                                <TextBlock Text="Date:" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,0"/>
-                                <TextBox x:Name="InvoiceDateBox" Width="92" Padding="4,2" TextChanged="EditableHeader_Changed"/>
-                            </StackPanel>
-                            <StackPanel Grid.Row="3" Grid.Column="0" Orientation="Horizontal">
-                                <TextBlock Text="Direction:" Width="88" VerticalAlignment="Center" FontSize="12"/>
-                                <ComboBox x:Name="DirectionBox" Width="105" SelectionChanged="DirectionBox_SelectionChanged" Margin="0,0,8,0">
-                                    <ComboBoxItem Content="Purchase"/>
-                                    <ComboBoxItem Content="Sales"/>
-                                    <ComboBoxItem Content="Unknown"/>
-                                </ComboBox>
-                                <TextBlock Text="Doc Type:" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,0"/>
-                                <TextBox x:Name="DocTypeBox" Width="105" Padding="4,2" TextChanged="EditableHeader_Changed"/>
+                            <!-- Verification Banner -->
+                            <Border x:Name="VerifyBanner" Grid.Row="0" Background="#F1F5F9" CornerRadius="6" Padding="10,7" Margin="0,0,0,6">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="VerifyBannerText" Text="Ready. Select an invoice image or PDF and click Extract." FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                    <TextBlock Grid.Column="1" x:Name="EngineBadgeText" Text="" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                                </Grid>
+                            </Border>
+
+                            <!-- Header & Parties Card -->
+                            <Border Grid.Row="1" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,6">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+
+                                    <!-- Left Col: Supplier + Direction + Inv No -->
+                                    <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal" Margin="0,0,0,4">
+                                        <TextBlock Text="Seller Name:" Width="84" VerticalAlignment="Center" FontSize="12"/>
+                                        <TextBox x:Name="SellerNameBox" Width="210" Padding="4,2" TextChanged="EditableHeader_Changed"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="1" Grid.Column="0" Orientation="Horizontal" Margin="0,0,0,4">
+                                        <TextBlock Text="Seller GSTIN:" Width="84" VerticalAlignment="Center" FontSize="12"/>
+                                        <TextBox x:Name="SellerGstinBox" Width="148" Padding="4,2" CharacterCasing="Upper" TextChanged="EditableHeader_Changed"/>
+                                        <TextBlock x:Name="SellerGstinStateText" Text="" FontSize="11" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="2" Grid.Column="0" Orientation="Horizontal" Margin="0,0,0,4">
+                                        <TextBlock Text="Seller PAN:" Width="84" VerticalAlignment="Center" FontSize="12"/>
+                                        <TextBox x:Name="SellerPanBox" Width="105" Padding="4,2" CharacterCasing="Upper" MaxLength="10" TextChanged="EditableHeader_Changed" Margin="0,0,8,0"/>
+                                        <TextBlock Text="PIN:" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,0"/>
+                                        <TextBox x:Name="SellerPincodeBox" Width="70" Padding="4,2" MaxLength="6" TextChanged="EditableHeader_Changed"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="3" Grid.Column="0" Orientation="Horizontal" Margin="0,0,0,4">
+                                        <TextBlock Text="Invoice No:" Width="84" VerticalAlignment="Center" FontSize="12"/>
+                                        <TextBox x:Name="InvoiceNoBox" Width="125" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,8,0"/>
+                                        <TextBlock Text="Date:" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,0"/>
+                                        <TextBox x:Name="InvoiceDateBox" Width="92" Padding="4,2" TextChanged="EditableHeader_Changed"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="4" Grid.Column="0" Orientation="Horizontal">
+                                        <TextBlock Text="Direction:" Width="84" VerticalAlignment="Center" FontSize="12"/>
+                                        <ComboBox x:Name="DirectionBox" Width="105" SelectionChanged="DirectionBox_SelectionChanged" Margin="0,0,8,0">
+                                            <ComboBoxItem Content="Purchase"/>
+                                            <ComboBoxItem Content="Sales"/>
+                                            <ComboBoxItem Content="Unknown"/>
+                                        </ComboBox>
+                                        <TextBlock Text="Doc Type:" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,0"/>
+                                        <TextBox x:Name="DocTypeBox" Width="100" Padding="4,2" TextChanged="EditableHeader_Changed"/>
+                                    </StackPanel>
+
+                                    <!-- Right Col: Buyer + Seller Addr + Totals Quick Fields -->
+                                    <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal" Margin="0,0,0,4">
+                                        <TextBlock Text="Buyer Name:" Width="84" VerticalAlignment="Center" FontSize="12"/>
+                                        <TextBox x:Name="BuyerNameBox" Width="210" Padding="4,2" TextChanged="EditableHeader_Changed"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="1" Grid.Column="2" Orientation="Horizontal" Margin="0,0,0,4">
+                                        <TextBlock Text="Buyer GSTIN:" Width="84" VerticalAlignment="Center" FontSize="12"/>
+                                        <TextBox x:Name="BuyerGstinBox" Width="148" Padding="4,2" CharacterCasing="Upper" TextChanged="EditableHeader_Changed"/>
+                                        <TextBlock x:Name="BuyerGstinStateText" Text="" FontSize="11" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="2" Grid.Column="2" Orientation="Horizontal" Margin="0,0,0,4">
+                                        <TextBlock Text="Seller Addr:" Width="84" VerticalAlignment="Center" FontSize="12"/>
+                                        <TextBox x:Name="SellerAddressBox" Width="210" Padding="4,2" TextChanged="EditableHeader_Changed" ToolTip="Extracted Supplier Street / City / State / Pincode"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="3" Grid.Column="2" Orientation="Horizontal" Margin="0,0,0,4">
+                                        <TextBlock Text="Place Supply:" Width="84" VerticalAlignment="Center" FontSize="12"/>
+                                        <TextBox x:Name="PosBox" Width="210" Padding="4,2" TextChanged="EditableHeader_Changed"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Row="4" Grid.Column="2" Orientation="Horizontal">
+                                        <TextBlock Text="Taxable:" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,0"/>
+                                        <TextBox x:Name="TaxableTotalBox" Width="76" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,6,0"/>
+                                        <TextBlock Text="CN:" VerticalAlignment="Center" FontSize="12" Margin="0,0,3,0"/>
+                                        <TextBox x:Name="CreditNoteBox" Width="56" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,6,0"/>
+                                        <TextBlock Text="Total:" FontWeight="Bold" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,0"/>
+                                        <TextBox x:Name="InvoiceTotalBox" Width="82" FontWeight="Bold" Padding="4,2" TextChanged="EditableHeader_Changed"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+
+                            <!-- Line Items DataGrid -->
+                            <DockPanel Grid.Row="2" LastChildFill="True">
+                                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,4">
+                                    <TextBlock Text="Extracted Item Rows" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                    <Button Content="+ Add Row" Click="AddRow_Click" Padding="7,2" Margin="10,0,4,0" FontSize="11"/>
+                                    <Button Content="- Delete Row" Click="DeleteRow_Click" Padding="7,2" FontSize="11"/>
+                                    <Button Content="Re-Audit Math" Click="Reaudit_Click" Padding="7,2" Margin="8,0,0,0" FontSize="11"/>
+                                </StackPanel>
+                                <DataGrid x:Name="RowsGrid" AutoGenerateColumns="False" CanUserAddRows="False" CellEditEnding="RowsGrid_CellEditEnding">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="#" Binding="{Binding LineNumber}" Width="32" IsReadOnly="True"/>
+                                        <DataGridTextColumn Header="Description" Binding="{Binding Description, UpdateSourceTrigger=PropertyChanged}" Width="185"/>
+                                        <DataGridTextColumn Header="HSN" Binding="{Binding HsnSac, UpdateSourceTrigger=PropertyChanged}" Width="68"/>
+                                        <DataGridTextColumn Header="Qty" Binding="{Binding Quantity, UpdateSourceTrigger=LostFocus}" Width="54"/>
+                                        <DataGridTextColumn Header="Unit" Binding="{Binding Unit, UpdateSourceTrigger=PropertyChanged}" Width="46"/>
+                                        <DataGridTextColumn Header="Rate" Binding="{Binding Rate, UpdateSourceTrigger=LostFocus, StringFormat=0.##}" Width="64"/>
+                                        <DataGridTextColumn Header="Taxable" Binding="{Binding Taxable, UpdateSourceTrigger=LostFocus, StringFormat=0.00}" Width="76"/>
+                                        <DataGridTextColumn Header="GST%" Binding="{Binding GstRate, UpdateSourceTrigger=LostFocus, StringFormat=0.##}" Width="50"/>
+                                        <DataGridTextColumn Header="CGST" Binding="{Binding Cgst, UpdateSourceTrigger=LostFocus, StringFormat=0.00}" Width="64"/>
+                                        <DataGridTextColumn Header="SGST" Binding="{Binding Sgst, UpdateSourceTrigger=LostFocus, StringFormat=0.00}" Width="64"/>
+                                        <DataGridTextColumn Header="IGST" Binding="{Binding Igst, UpdateSourceTrigger=LostFocus, StringFormat=0.00}" Width="62"/>
+                                        <DataGridTextColumn Header="Line Total" Binding="{Binding LineTotal, UpdateSourceTrigger=LostFocus, StringFormat=0.00}" Width="78"/>
+                                        <DataGridTextColumn Header="Math" Binding="{Binding MathStatus}" Width="64" IsReadOnly="True"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </DockPanel>
+
+                            <!-- Totals Strip -->
+                            <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,5,0,5">
+                                <TextBlock Text="CGST:" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12"/>
+                                <TextBox x:Name="CgstTotalBox" Width="72" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,10,0"/>
+                                <TextBlock Text="SGST:" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12"/>
+                                <TextBox x:Name="SgstTotalBox" Width="72" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,10,0"/>
+                                <TextBlock Text="IGST:" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12"/>
+                                <TextBox x:Name="IgstTotalBox" Width="72" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,10,0"/>
+                                <TextBlock Text="Round Off:" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12"/>
+                                <TextBox x:Name="RoundOffBox" Width="64" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,12,0"/>
+                                <TextBlock x:Name="TaxBasisSummaryText" Text="Tax Basis: Exclusive" FontSize="11" FontWeight="SemiBold" Foreground="#1E40AF" VerticalAlignment="Center"/>
                             </StackPanel>
 
-                            <!-- Right Col: Buyer + Totals Summary Quick Fields -->
-                            <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal" Margin="0,0,0,4">
-                                <TextBlock Text="Buyer Name:" Width="84" VerticalAlignment="Center" FontSize="12"/>
-                                <TextBox x:Name="BuyerNameBox" Width="210" Padding="4,2" TextChanged="EditableHeader_Changed"/>
-                            </StackPanel>
-                            <StackPanel Grid.Row="1" Grid.Column="2" Orientation="Horizontal" Margin="0,0,0,4">
-                                <TextBlock Text="Buyer GSTIN:" Width="84" VerticalAlignment="Center" FontSize="12"/>
-                                <TextBox x:Name="BuyerGstinBox" Width="150" Padding="4,2" CharacterCasing="Upper" TextChanged="EditableHeader_Changed"/>
-                                <TextBlock x:Name="BuyerGstinStateText" Text="" FontSize="11" Margin="6,0,0,0" VerticalAlignment="Center"/>
-                            </StackPanel>
-                            <StackPanel Grid.Row="2" Grid.Column="2" Orientation="Horizontal" Margin="0,0,0,4">
-                                <TextBlock Text="Place Supply:" Width="84" VerticalAlignment="Center" FontSize="12"/>
-                                <TextBox x:Name="PosBox" Width="210" Padding="4,2" TextChanged="EditableHeader_Changed"/>
-                            </StackPanel>
-                            <StackPanel Grid.Row="3" Grid.Column="2" Orientation="Horizontal">
-                                <TextBlock Text="Taxable:" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,0"/>
-                                <TextBox x:Name="TaxableTotalBox" Width="76" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,6,0"/>
-                                <TextBlock Text="CN:" VerticalAlignment="Center" FontSize="12" Margin="0,0,3,0"/>
-                                <TextBox x:Name="CreditNoteBox" Width="58" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,6,0"/>
-                                <TextBlock Text="Total:" FontWeight="Bold" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,0"/>
-                                <TextBox x:Name="InvoiceTotalBox" Width="82" FontWeight="Bold" Padding="4,2" TextChanged="EditableHeader_Changed"/>
-                            </StackPanel>
+                            <!-- Detail Tabs -->
+                            <TabControl Grid.Row="4">
+                                <TabItem Header="GST Slabs">
+                                    <DataGrid x:Name="SlabsGrid" AutoGenerateColumns="False" IsReadOnly="True">
+                                        <DataGrid.Columns>
+                                            <DataGridTextColumn Header="GST %" Binding="{Binding GstRate, StringFormat=0.##}" Width="75"/>
+                                            <DataGridTextColumn Header="Taxable" Binding="{Binding Taxable, StringFormat=N2}" Width="110"/>
+                                            <DataGridTextColumn Header="CGST" Binding="{Binding Cgst, StringFormat=N2}" Width="95"/>
+                                            <DataGridTextColumn Header="SGST" Binding="{Binding Sgst, StringFormat=N2}" Width="95"/>
+                                            <DataGridTextColumn Header="IGST" Binding="{Binding Igst, StringFormat=N2}" Width="95"/>
+                                            <DataGridTextColumn Header="Combined Tax" Binding="{Binding CombinedTax, StringFormat=N2}" Width="110"/>
+                                        </DataGrid.Columns>
+                                    </DataGrid>
+                                </TabItem>
+                                <TabItem Header="Verification Checks">
+                                    <TextBox x:Name="ChecksTextBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
+                                </TabItem>
+                                <TabItem Header="NIC e-Invoice QR">
+                                    <TextBox x:Name="QrTextBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
+                                </TabItem>
+                                <TabItem Header="Raw OCR / HTML">
+                                    <TextBox x:Name="RawOcrTextBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
+                                </TabItem>
+                            </TabControl>
                         </Grid>
-                    </Border>
+                    </TabItem>
 
-                    <!-- Line Items DataGrid -->
-                    <DockPanel Grid.Row="2" LastChildFill="True">
-                        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,4">
-                            <TextBlock Text="Extracted Item Rows" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                            <Button Content="+ Add Row" Click="AddRow_Click" Padding="7,2" Margin="10,0,4,0" FontSize="11"/>
-                            <Button Content="- Delete Row" Click="DeleteRow_Click" Padding="7,2" FontSize="11"/>
-                            <Button Content="Re-Audit Math" Click="Reaudit_Click" Padding="7,2" Margin="8,0,0,0" FontSize="11"/>
-                        </StackPanel>
-                        <DataGrid x:Name="RowsGrid" AutoGenerateColumns="False" CanUserAddRows="False" CellEditEnding="RowsGrid_CellEditEnding">
-                            <DataGrid.Columns>
-                                <DataGridTextColumn Header="#" Binding="{Binding LineNumber}" Width="34" IsReadOnly="True"/>
-                                <DataGridTextColumn Header="Description" Binding="{Binding Description, UpdateSourceTrigger=PropertyChanged}" Width="190"/>
-                                <DataGridTextColumn Header="HSN" Binding="{Binding HsnSac, UpdateSourceTrigger=PropertyChanged}" Width="70"/>
-                                <DataGridTextColumn Header="Qty" Binding="{Binding Quantity, UpdateSourceTrigger=LostFocus}" Width="56"/>
-                                <DataGridTextColumn Header="Unit" Binding="{Binding Unit, UpdateSourceTrigger=PropertyChanged}" Width="48"/>
-                                <DataGridTextColumn Header="Rate" Binding="{Binding Rate, UpdateSourceTrigger=LostFocus, StringFormat=0.##}" Width="66"/>
-                                <DataGridTextColumn Header="Taxable" Binding="{Binding Taxable, UpdateSourceTrigger=LostFocus, StringFormat=0.00}" Width="78"/>
-                                <DataGridTextColumn Header="GST%" Binding="{Binding GstRate, UpdateSourceTrigger=LostFocus, StringFormat=0.##}" Width="52"/>
-                                <DataGridTextColumn Header="CGST" Binding="{Binding Cgst, UpdateSourceTrigger=LostFocus, StringFormat=0.00}" Width="66"/>
-                                <DataGridTextColumn Header="SGST" Binding="{Binding Sgst, UpdateSourceTrigger=LostFocus, StringFormat=0.00}" Width="66"/>
-                                <DataGridTextColumn Header="IGST" Binding="{Binding Igst, UpdateSourceTrigger=LostFocus, StringFormat=0.00}" Width="64"/>
-                                <DataGridTextColumn Header="Line Total" Binding="{Binding LineTotal, UpdateSourceTrigger=LostFocus, StringFormat=0.00}" Width="80"/>
-                                <DataGridTextColumn Header="Math" Binding="{Binding MathStatus}" Width="68" IsReadOnly="True"/>
-                            </DataGrid.Columns>
-                        </DataGrid>
-                    </DockPanel>
+                    <!-- Interactive Agent Mode Tab -->
+                    <TabItem x:Name="AgentModeTab" Header="Agent Mode">
+                        <Grid Margin="6">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="175"/>
+                                <RowDefinition Height="8"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
 
-                    <!-- Totals Strip -->
-                    <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,6,0,6">
-                        <TextBlock Text="CGST:" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12"/>
-                        <TextBox x:Name="CgstTotalBox" Width="72" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,10,0"/>
-                        <TextBlock Text="SGST:" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12"/>
-                        <TextBox x:Name="SgstTotalBox" Width="72" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,10,0"/>
-                        <TextBlock Text="IGST:" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12"/>
-                        <TextBox x:Name="IgstTotalBox" Width="72" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,10,0"/>
-                        <TextBlock Text="Round Off:" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="12"/>
-                        <TextBox x:Name="RoundOffBox" Width="64" Padding="4,2" TextChanged="EditableHeader_Changed"/>
-                    </StackPanel>
+                            <!-- Agent Roster List -->
+                            <Border Grid.Row="0" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="6" Padding="4">
+                                <DockPanel>
+                                    <TextBlock DockPanel.Dock="Top" Text="Agents on Photo (click any agent or drag its box on the left photo to inspect, edit properties, or re-OCR ONLY that region)" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}" Margin="4,2,4,4"/>
+                                    <ListBox x:Name="AgentListBox" SelectionChanged="AgentListBox_SelectionChanged" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <Grid Margin="2,2">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="58"/>
+                                                        <ColumnDefinition Width="42"/>
+                                                        <ColumnDefinition Width="225"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <Border Background="{Binding StatusBg}" CornerRadius="3" Padding="4,1" Margin="0,0,6,0" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding StatusLabel}" Foreground="{Binding StatusFg}" FontSize="10" FontWeight="Bold" HorizontalAlignment="Center"/>
+                                                    </Border>
+                                                    <TextBlock Grid.Column="1" Text="{Binding PageLabel}" FontSize="11" Foreground="#475569" VerticalAlignment="Center"/>
+                                                    <TextBlock Grid.Column="2" Text="{Binding DisplayName}" FontWeight="SemiBold" FontSize="12" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                                    <TextBlock Grid.Column="3" Text="{Binding Summary}" FontSize="11" Foreground="#334155" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="6,0,0,0"/>
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </DockPanel>
+                            </Border>
 
-                    <!-- Detail Tabs -->
-                    <TabControl Grid.Row="4">
-                        <TabItem Header="GST Slabs">
-                            <DataGrid x:Name="SlabsGrid" AutoGenerateColumns="False" IsReadOnly="True">
-                                <DataGrid.Columns>
-                                    <DataGridTextColumn Header="GST %" Binding="{Binding GstRate, StringFormat=0.##}" Width="75"/>
-                                    <DataGridTextColumn Header="Taxable" Binding="{Binding Taxable, StringFormat=N2}" Width="110"/>
-                                    <DataGridTextColumn Header="CGST" Binding="{Binding Cgst, StringFormat=N2}" Width="95"/>
-                                    <DataGridTextColumn Header="SGST" Binding="{Binding Sgst, StringFormat=N2}" Width="95"/>
-                                    <DataGridTextColumn Header="IGST" Binding="{Binding Igst, StringFormat=N2}" Width="95"/>
-                                    <DataGridTextColumn Header="Combined Tax" Binding="{Binding CombinedTax, StringFormat=N2}" Width="110"/>
-                                </DataGrid.Columns>
-                            </DataGrid>
-                        </TabItem>
-                        <TabItem Header="Verification Checks">
-                            <TextBox x:Name="ChecksTextBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
-                        </TabItem>
-                        <TabItem Header="NIC e-Invoice QR">
-                            <TextBox x:Name="QrTextBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
-                        </TabItem>
-                        <TabItem Header="Raw OCR / HTML">
-                            <TextBox x:Name="RawOcrTextBox" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
-                        </TabItem>
-                    </TabControl>
-                </Grid>
+                            <!-- Selected Agent Inspector -->
+                            <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+                                <StackPanel Margin="0,0,4,0">
+                                    <!-- Selected Header + Status -->
+                                    <Border Background="#F8FAFC" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+                                        <StackPanel>
+                                            <DockPanel LastChildFill="False">
+                                                <TextBlock x:Name="SelectedAgentTitleText" Text="Select an agent above" FontSize="14" FontWeight="Bold" Foreground="#0F172A"/>
+                                                <TextBlock x:Name="SelectedAgentBoxCoordsText" DockPanel.Dock="Right" Text="" FontSize="11" FontFamily="Consolas" Foreground="#475569" VerticalAlignment="Center"/>
+                                            </DockPanel>
+                                            <TextBlock x:Name="SelectedAgentIssueText" Text="" FontSize="12" FontWeight="SemiBold" Foreground="#B91C1C" TextWrapping="Wrap" Margin="0,4,0,0" Visibility="Collapsed"/>
+                                            <TextBlock Text="How This Agent Calculated &amp; Passed:" FontSize="11" FontWeight="SemiBold" Foreground="#475569" Margin="0,6,0,2"/>
+                                            <TextBox x:Name="SelectedAgentFormulaBox" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="11.5" Background="White" BorderBrush="#CBD5E1" Padding="6,4" MaxHeight="135" VerticalScrollBarVisibility="Auto"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Party Properties Panel (Supplier / Buyer) -->
+                                    <Border x:Name="AgentPartyPropsPanel" Visibility="Collapsed" BorderBrush="#BFDBFE" Background="#EFF6FF" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+                                        <StackPanel>
+                                            <TextBlock Text="Edit Party Properties &amp; Address / PAN" FontWeight="Bold" FontSize="12.5" Foreground="#1E3A8A" Margin="0,0,0,6"/>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="95"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="12"/>
+                                                    <ColumnDefinition Width="70"/>
+                                                    <ColumnDefinition Width="150"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                </Grid.RowDefinitions>
+                                                <TextBlock Grid.Row="0" Grid.Column="0" Text="Legal Name:" VerticalAlignment="Center" Margin="0,0,0,4"/>
+                                                <TextBox Grid.Row="0" Grid.Column="1" x:Name="AgentPartyNameBox" Padding="4,2" Margin="0,0,0,4"/>
+                                                <TextBlock Grid.Row="0" Grid.Column="3" Text="GSTIN:" VerticalAlignment="Center" Margin="0,0,0,4"/>
+                                                <TextBox Grid.Row="0" Grid.Column="4" x:Name="AgentPartyGstinBox" Padding="4,2" CharacterCasing="Upper" Margin="0,0,0,4"/>
+
+                                                <TextBlock Grid.Row="1" Grid.Column="0" Text="PAN (10-ch):" VerticalAlignment="Center" Margin="0,0,0,4"/>
+                                                <TextBox Grid.Row="1" Grid.Column="1" x:Name="AgentPartyPanBox" Padding="4,2" CharacterCasing="Upper" MaxLength="10" Margin="0,0,0,4"/>
+                                                <TextBlock Grid.Row="1" Grid.Column="3" Text="Pincode:" VerticalAlignment="Center" Margin="0,0,0,4"/>
+                                                <TextBox Grid.Row="1" Grid.Column="4" x:Name="AgentPartyPincodeBox" Padding="4,2" MaxLength="6" Margin="0,0,0,4"/>
+
+                                                <TextBlock Grid.Row="2" Grid.Column="0" Text="Address:" VerticalAlignment="Top" Margin="0,4,0,0"/>
+                                                <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="4" x:Name="AgentPartyAddressBox" Padding="4,3" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="42"/>
+                                            </Grid>
+                                            <Button Content="Apply Party Properties &amp; Recalculate" Click="ApplyAgentParty_Click" HorizontalAlignment="Left" Margin="0,6,0,0" Style="{StaticResource PrimaryButtonStyle}"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Invoice Header Properties Panel -->
+                                    <Border x:Name="AgentHeaderPropsPanel" Visibility="Collapsed" BorderBrush="#BFDBFE" Background="#EFF6FF" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+                                        <StackPanel>
+                                            <TextBlock Text="Edit Invoice Metadata" FontWeight="Bold" FontSize="12.5" Foreground="#1E3A8A" Margin="0,0,0,6"/>
+                                            <WrapPanel>
+                                                <TextBlock Text="Inv No:" VerticalAlignment="Center" Margin="0,0,4,4"/>
+                                                <TextBox x:Name="AgentInvNoBox" Width="135" Padding="4,2" Margin="0,0,10,4"/>
+                                                <TextBlock Text="Date:" VerticalAlignment="Center" Margin="0,0,4,4"/>
+                                                <TextBox x:Name="AgentInvDateBox" Width="100" Padding="4,2" Margin="0,0,10,4"/>
+                                                <TextBlock Text="POS:" VerticalAlignment="Center" Margin="0,0,4,4"/>
+                                                <TextBox x:Name="AgentPosBox" Width="135" Padding="4,2" Margin="0,0,10,4"/>
+                                                <TextBlock Text="Type:" VerticalAlignment="Center" Margin="0,0,4,4"/>
+                                                <TextBox x:Name="AgentDocTypeBox" Width="105" Padding="4,2" Margin="0,0,10,4"/>
+                                                <CheckBox x:Name="AgentRcmCheck" Content="Reverse Charge" VerticalAlignment="Center" Margin="0,0,0,4"/>
+                                            </WrapPanel>
+                                            <Button Content="Apply Header Properties" Click="ApplyAgentHeader_Click" HorizontalAlignment="Left" Margin="0,6,0,0" Style="{StaticResource PrimaryButtonStyle}"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Item Table / Tax Slab Basis & Row Merge/Classification Panel -->
+                                    <Border x:Name="AgentItemsPropsPanel" Visibility="Collapsed" BorderBrush="#BFDBFE" Background="#EFF6FF" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+                                        <StackPanel>
+                                            <TextBlock Text="Tax Basis &amp; Table Row Actions (Recalculates from Original OCR Amounts)" FontWeight="Bold" FontSize="12.5" Foreground="#1E3A8A" Margin="0,0,0,6"/>
+                                            <WrapPanel Margin="0,0,0,6">
+                                                <TextBlock Text="Invoice Tax Basis:" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,4"/>
+                                                <RadioButton x:Name="TaxBasisExclusiveRadio" Content="Exclusive of GST" GroupName="TaxBasisGroup" Checked="TaxBasis_Changed" Margin="0,0,12,4" VerticalAlignment="Center"/>
+                                                <RadioButton x:Name="TaxBasisInclusiveRadio" Content="Inclusive of GST" GroupName="TaxBasisGroup" Checked="TaxBasis_Changed" Margin="0,0,14,4" VerticalAlignment="Center"/>
+                                                <Button Content="Sync Header from Rows" Click="SyncHeaderFromRows_Click" Padding="8,3" Margin="0,0,0,4"/>
+                                            </WrapPanel>
+                                            <WrapPanel Margin="0,0,0,6">
+                                                <Button Content="Merge Selected Rows (Ctrl+Click)" Click="AgentMergeRows_Click" Padding="8,3" Margin="0,0,6,4" Style="{StaticResource PrimaryButtonStyle}"/>
+                                                <Button Content="Mark Free (₹0)" Click="AgentMarkFree_Click" Padding="8,3" Margin="0,0,6,4"/>
+                                                <Button Content="Ignore Summary Row" Click="AgentIgnoreRow_Click" Padding="8,3" Margin="0,0,6,4"/>
+                                                <Button Content="Restore as Item" Click="AgentRestoreItem_Click" Padding="8,3" Margin="0,0,0,4"/>
+                                            </WrapPanel>
+                                            <DataGrid x:Name="AgentRowsGrid" AutoGenerateColumns="False" CanUserAddRows="False" SelectionMode="Extended" MaxHeight="190" IsReadOnly="True">
+                                                <DataGrid.Columns>
+                                                    <DataGridTextColumn Header="#" Binding="{Binding LineNumber}" Width="30"/>
+                                                    <DataGridTextColumn Header="Kind" Binding="{Binding RowKind}" Width="88"/>
+                                                    <DataGridTextColumn Header="Description" Binding="{Binding Description}" Width="165"/>
+                                                    <DataGridTextColumn Header="HSN" Binding="{Binding HsnSac}" Width="64"/>
+                                                    <DataGridTextColumn Header="OCR Base" Binding="{Binding OcrBaseAmount, StringFormat=0.00}" Width="72"/>
+                                                    <DataGridTextColumn Header="Taxable" Binding="{Binding Taxable, StringFormat=0.00}" Width="72"/>
+                                                    <DataGridTextColumn Header="GST%" Binding="{Binding GstRate, StringFormat=0.##}" Width="48"/>
+                                                    <DataGridTextColumn Header="Line Total" Binding="{Binding LineTotal, StringFormat=0.00}" Width="74"/>
+                                                </DataGrid.Columns>
+                                            </DataGrid>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- HSN & GST % Rate Override Panel -->
+                                    <Border x:Name="AgentHsnPropsPanel" Visibility="Collapsed" BorderBrush="#BFDBFE" Background="#EFF6FF" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+                                        <StackPanel>
+                                            <TextBlock Text="HSN &amp; GST % Override (Use this to fix 5% -&gt; 0% or lock rate per row)" FontWeight="Bold" FontSize="12.5" Foreground="#1E3A8A" Margin="0,0,0,6"/>
+                                            <DataGrid x:Name="AgentHsnGrid" AutoGenerateColumns="False" CanUserAddRows="False" SelectionMode="Extended" SelectionChanged="AgentHsnGrid_SelectionChanged" MaxHeight="155" IsReadOnly="True" Margin="0,0,0,6">
+                                                <DataGrid.Columns>
+                                                    <DataGridTextColumn Header="#" Binding="{Binding LineNumber}" Width="30"/>
+                                                    <DataGridTextColumn Header="Description" Binding="{Binding Description}" Width="180"/>
+                                                    <DataGridTextColumn Header="HSN" Binding="{Binding HsnSac}" Width="70"/>
+                                                    <DataGridTextColumn Header="OCR Base" Binding="{Binding OcrBaseAmount, StringFormat=0.00}" Width="72"/>
+                                                    <DataGridTextColumn Header="OCR%" Binding="{Binding OcrRawGstRate, StringFormat=0.##}" Width="50"/>
+                                                    <DataGridTextColumn Header="GST%" Binding="{Binding GstRate, StringFormat=0.##}" Width="50"/>
+                                                    <DataGridTextColumn Header="Source" Binding="{Binding GstRateSource}" Width="82"/>
+                                                    <DataGridCheckBoxColumn Header="Lock" Binding="{Binding LockGstRate}" Width="46"/>
+                                                </DataGrid.Columns>
+                                            </DataGrid>
+                                            <WrapPanel>
+                                                <TextBlock Text="Set GST % for selected row(s):" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                                                <ComboBox x:Name="AgentGstRateCombo" Width="82" IsEditable="True" Text="0" Margin="0,0,10,4">
+                                                    <ComboBoxItem Content="0"/>
+                                                    <ComboBoxItem Content="3"/>
+                                                    <ComboBoxItem Content="5"/>
+                                                    <ComboBoxItem Content="12"/>
+                                                    <ComboBoxItem Content="18"/>
+                                                    <ComboBoxItem Content="28"/>
+                                                </ComboBox>
+                                                <CheckBox x:Name="AgentLockRateCheck" Content="Lock Rate (protect 0%)" IsChecked="True" VerticalAlignment="Center" Margin="0,0,12,4"/>
+                                                <Button Content="Apply GST % &amp; Recalculate" Click="ApplyAgentGstRate_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,0,4"/>
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Discount & Round-Off Panel -->
+                                    <Border x:Name="AgentDiscountPropsPanel" Visibility="Collapsed" BorderBrush="#BFDBFE" Background="#EFF6FF" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+                                        <StackPanel>
+                                            <TextBlock Text="Discounts, Credit Note &amp; Round-Off Properties" FontWeight="Bold" FontSize="12.5" Foreground="#1E3A8A" Margin="0,0,0,6"/>
+                                            <WrapPanel Margin="0,0,0,6">
+                                                <TextBlock Text="Inv Discount:" VerticalAlignment="Center" Margin="0,0,4,4"/>
+                                                <TextBox x:Name="AgentInvDiscountBox" Width="76" Padding="4,2" Margin="0,0,10,4"/>
+                                                <TextBlock Text="Mode:" VerticalAlignment="Center" Margin="0,0,4,4"/>
+                                                <ComboBox x:Name="AgentDiscountModeCombo" Width="95" Margin="0,0,10,4">
+                                                    <ComboBoxItem Content="PreTax"/>
+                                                    <ComboBoxItem Content="PostTax"/>
+                                                </ComboBox>
+                                                <TextBlock Text="Credit Note:" VerticalAlignment="Center" Margin="0,0,4,4"/>
+                                                <TextBox x:Name="AgentCreditNoteBox" Width="76" Padding="4,2" Margin="0,0,10,4"/>
+                                                <TextBlock Text="Round Off:" VerticalAlignment="Center" Margin="0,0,4,4"/>
+                                                <TextBox x:Name="AgentRoundOffBox" Width="66" Padding="4,2" Margin="0,0,0,4"/>
+                                            </WrapPanel>
+                                            <WrapPanel>
+                                                <Button Content="Apply Discount &amp; Round-Off" Click="ApplyAgentDiscount_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,0"/>
+                                                <Button Content="Auto-Sync Round-Off to Printed Total" Click="AutoSyncRoundOff_Click" Padding="8,4"/>
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Footer Grand Total Panel -->
+                                    <Border x:Name="AgentFooterPropsPanel" Visibility="Collapsed" BorderBrush="#BFDBFE" Background="#EFF6FF" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+                                        <StackPanel>
+                                            <TextBlock Text="Footer Printed Grand Total Properties" FontWeight="Bold" FontSize="12.5" Foreground="#1E3A8A" Margin="0,0,0,6"/>
+                                            <WrapPanel>
+                                                <TextBlock Text="Printed Grand Total:" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                                                <TextBox x:Name="AgentFooterTotalBox" Width="110" Padding="4,2" Margin="0,0,10,4"/>
+                                                <Button Content="Apply &amp; Verify" Click="ApplyAgentFooter_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,4"/>
+                                                <Button Content="Auto-Sync Round-Off" Click="AutoSyncRoundOff_Click" Padding="8,4" Margin="0,0,0,4"/>
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- QR Evidence Panel -->
+                                    <Border x:Name="AgentQrPropsPanel" Visibility="Collapsed" BorderBrush="#BFDBFE" Background="#EFF6FF" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+                                        <StackPanel>
+                                            <TextBlock Text="e-Invoice QR Authority" FontWeight="Bold" FontSize="12.5" Foreground="#1E3A8A" Margin="0,0,0,4"/>
+                                            <TextBlock x:Name="AgentQrSummaryText" Text="" FontSize="11.5" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                                            <Button Content="Apply QR Seller/Buyer/Doc/Total Truth" Click="ApplyQrTruth_Click" Style="{StaticResource PrimaryButtonStyle}" HorizontalAlignment="Left"/>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Targeted Region Re-OCR & AAH Push Bar -->
+                                    <Border BorderBrush="#E2E8F0" Background="#F8FAFC" BorderThickness="1" CornerRadius="6" Padding="10,8">
+                                        <StackPanel>
+                                            <TextBlock Text="Cropped Region Re-OCR (ONLY this adjusted box — never re-OCRs full invoice)" FontWeight="Bold" FontSize="12" Foreground="#0F172A" Margin="0,0,0,4"/>
+                                            <TextBox x:Name="RegionHintBox" Padding="6,4" Margin="0,0,0,6" ToolTip="Optional instruction for VLM (e.g. 'GST rate is 0% not 5%' or 'read street address under seller name')"/>
+                                            <WrapPanel>
+                                                <Button x:Name="ReocrRegionBtn" Content="Re-OCR This Region" Click="ReocrThisRegion_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,6,4"/>
+                                                <Button x:Name="ReocrAllChangedBtn" Content="Re-OCR All Changed Boxes" Click="ReocrAllChanged_Click" Padding="8,4" Margin="0,0,10,4"/>
+                                                <Button x:Name="AgentSavePassBtn" Content="Save &amp; Pass to AAH" Click="SaveResult_Click" Background="#059669" Foreground="White" BorderBrush="#047857" Padding="10,4" Margin="0,0,0,4"/>
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </ScrollViewer>
+                        </Grid>
+                    </TabItem>
+                </TabControl>
             </Border>
         </Grid>
 

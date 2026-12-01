@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.2")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.3")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -1990,7 +1990,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("1000.00", spliced)
         self.assertNotIn("950.00", spliced)
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             td_path = Path(td)
             dummy_img = td_path / "p1.png"
             dummy_img.write_bytes(b"PNG")
@@ -2138,7 +2138,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertTrue(c_slns["_audit"]["fully_balanced"], c_slns["_audit"]["blocking_issues"])
 
         # 4. Targeted region crop & Re-OCR (header-only and footer-only crops preserve valid item rows)
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             td_p = Path(td)
             img = np.full((1000, 800, 3), 255, dtype=np.uint8)
             cv2.line(img, (40, 250), (760, 250), (0, 0, 0), 2)
@@ -2201,6 +2201,145 @@ class EngineRegressionTests(unittest.TestCase):
             self.assertEqual(wo_h["canonical"]["invoiceDate"], "2026-11-29")
             self.assertTrue(wo_h["audit"]["fully_balanced"], wo_h["audit"]["blocking_issues"])
             self.assertIn("+RegionReOCR", wo_h["engineUsed"])
+
+    def test_v2103_agent_regions_zero_pct_address_pan_and_user_region_reocr(self) -> None:
+        import json
+        import tempfile
+        from PIL import Image
+        import gst_parser
+        import hybrid_merger
+        import region_locator
+        import supplier_memory
+        from agent_bus import PeerBus
+        from category_agents import InvoiceWorkContext, _handle_tax_summary_slab
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            mem_db = str(td_p / "mem.sqlite")
+
+            # 1. Explicit 0% GST rate protection against supplier memory + category agent + inclusive trap
+            supplier_memory.record_supplier_learning(
+                mem_db,
+                "29ACVPA2511P1Z7",
+                "S K AGENCIES",
+                hsn_rates=[{"hsnSac": "1001", "gstRate": 5.0, "description": "Old Item"}],
+                seller_address="No. 45, Market Road, Bengaluru 560002",
+                seller_pan="ACVPA2511P",
+                tax_basis="Exclusive",
+            )
+            prof = supplier_memory.lookup_supplier_profile(mem_db, "29ACVPA2511P1Z7")
+            self.assertIsNotNone(prof)
+            self.assertIn("Bengaluru 560002", prof["sellerAddress"])
+            self.assertEqual(prof["sellerPan"], "ACVPA2511P")
+
+            zero_html = """
+            <p>S K AGENCIES<br>No. 45, Market Road, Bengaluru - 560002<br>GSTIN: 29ACVPA2511P1Z7 PAN: ACVPA2511P</p>
+            <p>BALAJI TRADING CO GSTIN: 29ABZPB5530G1ZE</p>
+            <p>Invoice No: Z-101 Date: 2026-11-30</p>
+            <table>
+              <thead><tr><th>Sl</th><th>Description</th><th>HSN</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST %</th><th>CGST</th><th>SGST</th><th>Total</th></tr></thead>
+              <tbody>
+                <tr><td>1</td><td>EXEMPT GRAIN BAG</td><td>1001</td><td>10</td><td>100.00</td><td>1000.00</td><td>0%</td><td>0.00</td><td>0.00</td><td>1000.00</td></tr>
+              </tbody>
+            </table>
+            <p>Total: 1000.00</p>
+            <p>Rupees One Thousand Only</p>
+            """
+            canon_z = gst_parser.parse_document_text_to_canonical(zero_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+            self.assertEqual(len(canon_z["rows"]), 1)
+            self.assertEqual(float(canon_z["rows"][0]["gstRate"]), 0.0)
+            self.assertTrue(canon_z["rows"][0]["lockGstRate"])
+            self.assertEqual(canon_z["rows"][0]["gstRateSource"], "explicit_zero")
+            self.assertEqual(canon_z.get("taxBasis"), "Exclusive")
+            self.assertIn("560002", canon_z["seller"].get("address", ""))
+            self.assertEqual(canon_z["seller"].get("pan"), "ACVPA2511P")
+            self.assertEqual(canon_z["seller"].get("pincode"), "560002")
+
+            # Supplier memory MUST NOT overwrite explicit 0% with 5%
+            supplier_memory.apply_supplier_memory(canon_z, mem_db, client_gstin=CLIENT_GSTIN)
+            self.assertEqual(float(canon_z["rows"][0]["gstRate"]), 0.0)
+
+            # Nilgiri-style Exclusive bill where lineTotal == taxable + tax OR taxInclusive trap check
+            excl_ctx = InvoiceWorkContext(
+                invoice_id="EXCL-1",
+                raw_ocr_text="NILGIRI DISTRIBUTORS GSTIN 29AAKPD6045L2ZD Net Total 1180.00",
+                page_texts=["NILGIRI DISTRIBUTORS GSTIN 29AAKPD6045L2ZD Net Total 1180.00"],
+                qr_info={},
+                client_gstin=CLIENT_GSTIN,
+                direction="Purchase",
+                memory_db=Path(mem_db),
+                canonical={
+                    "seller": {"name": "NILGIRI", "gstin": "29AAKPD6045L2ZD"},
+                    "buyer": {"name": "BALAJI", "gstin": CLIENT_GSTIN},
+                    "taxableTotal": 1000.0,
+                    "cgstTotal": 90.0,
+                    "sgstTotal": 90.0,
+                    "igstTotal": 0.0,
+                    "invoiceTotal": 1180.0,
+                    "taxBasis": "Exclusive",
+                    "rows": [{"description": "ITEM", "hsnSac": "1905", "taxable": 1000.0, "gstRate": 18.0, "cgst": 90.0, "sgst": 90.0, "igst": 0.0, "lineTotal": 1180.0}],
+                },
+            )
+            cat_res = _handle_tax_summary_slab(excl_ctx, PeerBus(), {"recheck": True})
+            self.assertEqual(excl_ctx.canonical["rows"][0]["taxable"], 1000.0)
+            self.assertIn("formulaText", cat_res)
+            self.assertIn("properties", cat_res)
+
+            # 2. Region locator produces 9 normalized boxes and user_region_reocr updates ONLY target agent
+            img_p = td_p / "inv_page1.png"
+            Image.new("RGB", (800, 1100), color=(255, 255, 255)).save(img_p, format="PNG")
+            boxes = region_locator.locate_agent_regions([str(img_p)], canon_z, audit=canon_z.get("_audit"), cache_dir=td_p / "cache")
+            self.assertEqual(len(boxes), 9)
+            names = {b["agentName"] for b in boxes}
+            self.assertIn("supplier_identity", names)
+            self.assertIn("hsn_classification", names)
+            for b in boxes:
+                self.assertTrue(0.0 <= b["x1"] < b["x2"] <= 1.0)
+                self.assertTrue(0.0 <= b["y1"] < b["y2"] <= 1.0)
+                self.assertIn("formulaText", b)
+
+            class _FakeCropVlm:
+                def chat_image_stream(self, data_url: str, prompt: str, timeout_s: int = 180, max_tokens: int = 512, json_schema=None):
+                    self.last_prompt = prompt
+                    return {
+                        "text": json.dumps({
+                            "sellerName": "S K AGENCIES LLP",
+                            "sellerGstin": "29ACVPA2511P1Z7",
+                            "sellerPan": "ACVPA2511P",
+                            "sellerAddress": "Unit 99, Industrial Area, Mysuru 570001",
+                            "sellerPincode": "570001",
+                        })
+                    }
+
+            fake_vlm = _FakeCropVlm()
+            wo_u = {
+                "engineUsed": "LightOnOCR-2-1B-P2",
+                "preprocessedImages": [str(img_p)],
+                "renderedPageImages": [str(img_p)],
+                "qrInfo": {},
+                "canonical": json.loads(json.dumps(canon_z)),
+                "audit": canon_z.get("_audit") or {},
+                "rawOcrText": zero_html,
+                "agentPipelineTrace": {},
+            }
+            wo_u["canonical"].pop("_audit", None)
+            u_res = hybrid_merger.run_user_region_reocr(
+                wo_u,
+                [{"agentName": "supplier_identity", "pageIndex": 0, "x1": 0.02, "y1": 0.02, "x2": 0.60, "y2": 0.25, "userHint": "read mysuru address"}],
+                llama_server=td_p / "llama-server.exe",
+                qwen_model=td_p / "Qwen.gguf",
+                qwen_mmproj=None,
+                work_dir=td_p,
+                client_gstin=CLIENT_GSTIN,
+                direction="Purchase",
+                server_session=fake_vlm,
+            )
+            self.assertTrue(u_res["ok"])
+            self.assertEqual(u_res["regionsUpdated"], ["supplier_identity"])
+            self.assertEqual(wo_u["canonical"]["seller"]["name"], "S K AGENCIES LLP")
+            self.assertEqual(wo_u["canonical"]["seller"]["pincode"], "570001")
+            self.assertEqual(float(wo_u["canonical"]["rows"][0]["gstRate"]), 0.0)
+            self.assertIn("+UserRegionReOCR", wo_u["engineUsed"])
 
 
 if __name__ == "__main__":

@@ -1267,6 +1267,24 @@ class ManagerAgent:
                         if isinstance(trace, dict):
                             trace["twoStageVerification"] = fast_s2
 
+                try:
+                    from region_locator import locate_agent_regions
+
+                    img_list = [str(p) for p in (pkt.get("p2_paths") or pkt.get("raw_pages") or [])]
+                    payload["agentRegions"] = locate_agent_regions(
+                        img_list,
+                        payload.get("canonical") or {},
+                        audit=payload.get("audit") or {},
+                        agent_notes=ctx.agent_notes,
+                        qr_info=pkt.get("qr_info") or {},
+                        cache_dir=self.cache_dir,
+                        audit_child_agents=audit_children,
+                    )
+                except Exception as rl_ex:
+                    payload.setdefault("agentRegions", [])
+                    if isinstance(trace, dict):
+                        trace.setdefault("agentWarnings", []).append(f"RegionLocator skipped: {type(rl_ex).__name__}: {rl_ex}")
+
                 payload["elapsedSec"] = round(time.perf_counter() - float(pkt["started"]), 2)
                 out_path = Path(job.output_path).resolve()
                 out_path.parent.mkdir(parents=True, exist_ok=True)

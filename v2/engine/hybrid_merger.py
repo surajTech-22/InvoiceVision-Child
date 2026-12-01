@@ -2209,7 +2209,8 @@ def apply_table_helper_to_worker_payload(
 
 TARGETED_HEADER_PROMPT = (
     "Read ONLY the invoice header image carefully and return a JSON object with the exact "
-    "Seller legal name, 15-character Seller GSTIN, Buyer legal name, Buyer GSTIN, Invoice Number, "
+    "Seller legal name, 15-character Seller GSTIN, Seller address, Seller 10-char PAN, "
+    "Buyer legal name, Buyer GSTIN, Buyer address, Buyer PAN, Invoice Number, "
     "Invoice Date (YYYY-MM-DD), and Place of Supply printed in this top section."
 )
 TARGETED_HEADER_SCHEMA: Dict[str, Any] = {
@@ -2218,8 +2219,12 @@ TARGETED_HEADER_SCHEMA: Dict[str, Any] = {
     "properties": {
         "sellerName": {"type": "string"},
         "sellerGstin": {"type": "string"},
+        "sellerAddress": {"type": "string"},
+        "sellerPan": {"type": "string"},
         "buyerName": {"type": "string"},
         "buyerGstin": {"type": "string"},
+        "buyerAddress": {"type": "string"},
+        "buyerPan": {"type": "string"},
         "invoiceNumber": {"type": "string"},
         "invoiceDate": {"type": "string"},
         "placeOfSupply": {"type": "string"},
@@ -2390,6 +2395,19 @@ def apply_targeted_region_reocr_to_worker_payload(
                 if h_pos and not str(cand_canon.get("placeOfSupply") or "").strip():
                     cand_canon["placeOfSupply"] = h_pos
 
+                h_saddr = str(h_obj.get("sellerAddress") or "").strip()
+                if h_saddr and not str(cand_canon["seller"].get("address") or "").strip():
+                    cand_canon["seller"]["address"] = h_saddr
+                h_span = re.sub(r"[^A-Z0-9]", "", str(h_obj.get("sellerPan") or "").upper())
+                if len(h_span) == 10 and not str(cand_canon["seller"].get("pan") or "").strip():
+                    cand_canon["seller"]["pan"] = h_span
+                h_baddr = str(h_obj.get("buyerAddress") or "").strip()
+                if h_baddr and not str(cand_canon["buyer"].get("address") or "").strip():
+                    cand_canon["buyer"]["address"] = h_baddr
+                h_bpan = re.sub(r"[^A-Z0-9]", "", str(h_obj.get("buyerPan") or "").upper())
+                if len(h_bpan) == 10 and not str(cand_canon["buyer"].get("pan") or "").strip():
+                    cand_canon["buyer"]["pan"] = h_bpan
+
         amt_words_override: Optional[float] = None
         printed_total_override: Optional[bool] = None
         if regions.get("footer"):
@@ -2532,6 +2550,577 @@ def apply_targeted_region_reocr_to_worker_payload(
             "skipped": False,
             "regionsRun": regions_ran,
             "corrections": corrections,
+        }
+    finally:
+        if own_session is not None:
+            try:
+                own_session.__exit__(None, None, None)
+            except Exception:
+                pass
+
+
+_AGENT_NAME_ALIASES: Dict[str, str] = {
+    "buyer_direction": "buyer_identity",
+    "line_items": "item_table",
+    "discount_charges": "discount_roundoff",
+    "totals_words": "footer_grand_total",
+    "qr_authority": "qr_cross_check",
+}
+
+_USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
+    "supplier_identity": (
+        "Read ONLY this Seller / Supplier header box carefully and extract JSON with exact sellerName, "
+        "15-char sellerGstin, 10-char sellerPan, sellerAddress, and sellerPincode (6 digits).",
+        {
+            "type": "object",
+            "properties": {
+                "sellerName": {"type": "string"},
+                "sellerGstin": {"type": "string"},
+                "sellerPan": {"type": "string"},
+                "sellerAddress": {"type": "string"},
+                "sellerPincode": {"type": "string"},
+            },
+        },
+    ),
+    "buyer_identity": (
+        "Read ONLY this Buyer / Billed-To box carefully and extract JSON with exact buyerName, "
+        "15-char buyerGstin, 10-char buyerPan, buyerAddress, and buyerPincode (6 digits).",
+        {
+            "type": "object",
+            "properties": {
+                "buyerName": {"type": "string"},
+                "buyerGstin": {"type": "string"},
+                "buyerPan": {"type": "string"},
+                "buyerAddress": {"type": "string"},
+                "buyerPincode": {"type": "string"},
+            },
+        },
+    ),
+    "invoice_header": (
+        "Read ONLY this Invoice metadata region carefully and extract JSON with invoiceNumber, "
+        "invoiceDate (YYYY-MM-DD), placeOfSupply, documentType, and reverseCharge (boolean).",
+        {
+            "type": "object",
+            "properties": {
+                "invoiceNumber": {"type": "string"},
+                "invoiceDate": {"type": "string"},
+                "placeOfSupply": {"type": "string"},
+                "documentType": {"type": "string"},
+                "reverseCharge": {"type": "boolean"},
+            },
+        },
+    ),
+    "item_table": (
+        "Read ONLY this cropped invoice line-item table region carefully. Do NOT split a wrapped item description "
+        "into multiple rows, and preserve explicit 0% GST rates. Return JSON with taxBasis ('Exclusive' or 'Inclusive') "
+        "and rows: [{description, hsnSac, quantity, unit, rate, discount, taxable, gstRate, cgst, sgst, igst, cess, lineTotal}].",
+        {
+            "type": "object",
+            "properties": {
+                "taxBasis": {"type": "string"},
+                "rows": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "description": {"type": "string"},
+                            "hsnSac": {"type": "string"},
+                            "quantity": {"type": "number"},
+                            "unit": {"type": "string"},
+                            "rate": {"type": "number"},
+                            "discount": {"type": "number"},
+                            "taxable": {"type": "number"},
+                            "gstRate": {"type": "number"},
+                            "cgst": {"type": "number"},
+                            "sgst": {"type": "number"},
+                            "igst": {"type": "number"},
+                            "cess": {"type": "number"},
+                            "lineTotal": {"type": "number"},
+                        },
+                    },
+                },
+            },
+        },
+    ),
+    "hsn_classification": (
+        "Read ONLY the HSN / GST % rate columns in this cropped region carefully. Preserve explicit 0% rates. "
+        "Return JSON with rows: [{description, hsnSac, taxable, gstRate, cgst, sgst, igst}].",
+        {
+            "type": "object",
+            "properties": {
+                "rows": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "description": {"type": "string"},
+                            "hsnSac": {"type": "string"},
+                            "taxable": {"type": "number"},
+                            "gstRate": {"type": "number"},
+                            "cgst": {"type": "number"},
+                            "sgst": {"type": "number"},
+                            "igst": {"type": "number"},
+                        },
+                    },
+                },
+            },
+        },
+    ),
+    "tax_summary_slab": (
+        "Read ONLY the Tax / HSN Summary & GST Slab region carefully. Return JSON with "
+        "taxableTotal, cgstTotal, sgstTotal, igstTotal, cessTotal, taxBasis ('Exclusive' or 'Inclusive'), "
+        "and gstSlabs: [{gstRate, taxable, cgst, sgst, igst, cess}].",
+        {
+            "type": "object",
+            "properties": {
+                "taxableTotal": {"type": "number"},
+                "cgstTotal": {"type": "number"},
+                "sgstTotal": {"type": "number"},
+                "igstTotal": {"type": "number"},
+                "cessTotal": {"type": "number"},
+                "taxBasis": {"type": "string"},
+                "gstSlabs": {"type": "array"},
+            },
+        },
+    ),
+    "discount_roundoff": (
+        "Read ONLY the Discount / Scheme / Credit Note / Round-Off lines in this region carefully. Return JSON with "
+        "discountTotal, invoiceDiscount, discountMode ('PreTax' or 'PostTax'), creditNoteTotal, and roundOff (signed).",
+        {
+            "type": "object",
+            "properties": {
+                "discountTotal": {"type": "number"},
+                "invoiceDiscount": {"type": "number"},
+                "discountMode": {"type": "string"},
+                "creditNoteTotal": {"type": "number"},
+                "roundOff": {"type": "number"},
+            },
+        },
+    ),
+    "footer_grand_total": (
+        "Read ONLY the Grand Total / Net Payable / Amount in Words region carefully. Return JSON with "
+        "invoiceTotal, roundOff (signed), creditNoteTotal, and amountInWordsText.",
+        TARGETED_FOOTER_SCHEMA,
+    ),
+}
+
+
+def _crop_normalized_region_png(
+    image_path: Path,
+    out_png: Path,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    *,
+    min_width: int = 900,
+) -> Path:
+    """Losslessly crop normalized [0..1] box from image_path to out_png, upscaling small crops cleanly."""
+    from PIL import Image
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(image_path) as im:
+        w, h = im.size
+        fx1 = max(0.0, min(0.98, float(x1)))
+        fy1 = max(0.0, min(0.98, float(y1)))
+        fx2 = max(fx1 + 0.02, min(1.0, float(x2)))
+        fy2 = max(fy1 + 0.02, min(1.0, float(y2)))
+        px1 = max(0, int(round(fx1 * w)))
+        py1 = max(0, int(round(fy1 * h)))
+        px2 = min(w, int(round(fx2 * w)))
+        py2 = min(h, int(round(fy2 * h)))
+        crop = im.crop((px1, py1, max(px1 + 16, px2), max(py1 + 16, py2)))
+        cw, ch = crop.size
+        if cw < min_width and cw > 0:
+            scale = min(3.0, float(min_width) / float(cw))
+            crop = crop.resize((int(round(cw * scale)), max(16, int(round(ch * scale)))), Image.Resampling.LANCZOS)
+        crop.save(out_png, format="PNG")
+    return out_png
+
+
+def _rapidocr_text_fallback(crop_png: Path) -> str:
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+
+        engine = RapidOCR()
+        res, _ = engine(str(crop_png))
+        if not res:
+            return ""
+        lines = [str(item[1]).strip() for item in res if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]).strip()]
+        return "\n".join(lines)
+    except Exception:
+        return ""
+
+
+def run_user_region_reocr(
+    wo: Dict[str, Any],
+    region_items: List[Dict[str, Any]],
+    *,
+    llama_server: Path,
+    qwen_model: Path,
+    qwen_mmproj: Optional[Path],
+    work_dir: Path,
+    client_gstin: str = "",
+    direction: str = "Auto",
+    memory_db: str = "",
+    threads: int = 8,
+    cache_dir: Optional[Path] = None,
+    server_session: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Crop and re-OCR ONLY user-selected/adjusted agent bounding boxes without re-running the whole invoice."""
+    t0 = time.perf_counter()
+    if not region_items:
+        return {"ok": False, "improved": False, "reason": "no_regions_requested", "regionsUpdated": []}
+
+    img_candidates = [
+        Path(str(p))
+        for p in (wo.get("preprocessedImages") or wo.get("renderedPageImages") or [])
+        if str(p).strip() and Path(str(p)).is_file()
+    ]
+    if not img_candidates:
+        return {"ok": False, "improved": False, "reason": "no_source_images", "regionsUpdated": []}
+
+    own_session: Optional[Any] = None
+    sess = server_session
+    if sess is None and any(str(it.get("agentName") or "") != "qr_cross_check" for it in region_items):
+        rcfg = get_remote_gpu_config(cache_dir)
+        if rcfg:
+            own_session = RemoteLlamaSession(str(rcfg["url"]), role="qwen", api_key=str(rcfg.get("apiKey") or ""))
+            sess = own_session
+        elif qwen_model and Path(qwen_model).is_file():
+            log_dir = Path(work_dir) / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            own_session = LlamaServerSession(
+                str(llama_server),
+                str(qwen_model),
+                str(qwen_mmproj) if (qwen_mmproj and Path(qwen_mmproj).is_file()) else None,
+                log_dir,
+                threads=threads,
+                ctx=8192,
+                parallel=1,
+                flash_attn="on",
+                kv_quant="q8_0",
+                no_warmup=True,
+            )
+            own_session.__enter__()
+            sess = own_session
+
+    try:
+        cand_canon = json.loads(json.dumps(wo.get("canonical") or {}))
+        cand_canon.setdefault("seller", {"name": "", "gstin": "", "address": "", "pan": "", "pincode": ""})
+        cand_canon.setdefault("buyer", {"name": "", "gstin": "", "address": "", "pan": "", "pincode": ""})
+        new_raw = str(wo.get("rawOcrText") or "")
+        prep_dir = Path(work_dir) / "user_reocr"
+        regions_updated: List[str] = []
+        corrections: List[str] = []
+        amt_words_override: Optional[float] = None
+        printed_total_override: Optional[bool] = None
+
+        for idx, item in enumerate(region_items):
+            raw_agent_name = str(item.get("agentName") or "").strip()
+            if not raw_agent_name:
+                continue
+            agent_name = _AGENT_NAME_ALIASES.get(raw_agent_name, raw_agent_name)
+            page_idx = max(0, min(len(img_candidates) - 1, int(item.get("pageIndex") or 0)))
+            src_img = img_candidates[page_idx]
+            crop_png = _crop_normalized_region_png(
+                src_img,
+                prep_dir / f"{src_img.stem}_{agent_name}_{idx}.png",
+                float(item.get("x1") or 0.0),
+                float(item.get("y1") or 0.0),
+                float(item.get("x2") or 1.0),
+                float(item.get("y2") or 1.0),
+            )
+            hint = str(item.get("userHint") or "").strip()
+
+            if agent_name == "qr_cross_check":
+                from qr_decode import decode_qr_from_image
+
+                qr_res = decode_qr_from_image([str(crop_png)])
+                if isinstance(qr_res, dict):
+                    wo["qrInfo"] = qr_res
+                    einv = qr_res.get("einvoice") if isinstance(qr_res.get("einvoice"), dict) else {}
+                    if qr_res.get("detected") and einv:
+                        if float(einv.get("totalValue") or 0.0) > 0.0:
+                            cand_canon["invoiceTotal"] = round2(float(einv["totalValue"]))
+                        corrections.append("qr_cross_check: decoded QR from user crop")
+                    regions_updated.append(agent_name)
+                continue
+
+            prompt_tpl, schema_tpl = _USER_REGION_PROMPTS.get(
+                agent_name,
+                (
+                    f"Read this invoice region ({agent_name}) carefully and return clean JSON matching invoice fields.",
+                    {"type": "object"},
+                ),
+            )
+            full_prompt = prompt_tpl + (f"\nUser instruction / hint: {hint}" if hint else "")
+            obj: Optional[Dict[str, Any]] = None
+            crop_text = ""
+            if sess is not None:
+                res = sess.chat_image_stream(
+                    img_to_data_url(str(crop_png)),
+                    full_prompt,
+                    max_tokens=1536 if agent_name in ("item_table", "hsn_classification", "tax_summary_slab") else 512,
+                    timeout_s=180,
+                    json_schema=schema_tpl,
+                )
+                obj = _parse_json_object_reply(str((res or {}).get("text") or ""))
+            else:
+                crop_text = _rapidocr_text_fallback(crop_png)
+
+            if agent_name == "supplier_identity":
+                if obj:
+                    sg_raw = str(obj.get("sellerGstin") or "")
+                    sg, sg_ok, _ = repair_gstin(sg_raw)
+                    if sg_ok:
+                        cand_canon["seller"]["gstin"] = sg
+                    sname = clean_party_name_candidate(str(obj.get("sellerName") or ""))
+                    if sname:
+                        cand_canon["seller"]["name"] = sname
+                    span = re.sub(r"[^A-Z0-9]", "", str(obj.get("sellerPan") or "").upper())
+                    if len(span) == 10:
+                        cand_canon["seller"]["pan"] = span
+                    elif sg_ok:
+                        cand_canon["seller"]["pan"] = sg[2:12]
+                    saddr = str(obj.get("sellerAddress") or "").strip()
+                    if saddr:
+                        cand_canon["seller"]["address"] = saddr
+                    spin = re.sub(r"\D", "", str(obj.get("sellerPincode") or ""))
+                    if len(spin) == 6:
+                        cand_canon["seller"]["pincode"] = spin
+                    corrections.append("supplier_identity updated from cropped region")
+                elif crop_text:
+                    from gst_parser import extract_party_address_and_pan, find_gstins_in_text
+
+                    g_hits = find_gstins_in_text(crop_text)
+                    if g_hits:
+                        cand_canon["seller"]["gstin"] = g_hits[0]
+                    info = extract_party_address_and_pan(crop_text, cand_canon["seller"].get("gstin") or "", role="seller")
+                    for k in ("address", "pan", "pincode"):
+                        if info.get(k):
+                            cand_canon["seller"][k] = info[k]
+                    corrections.append("supplier_identity parsed via RapidOCR fallback")
+                regions_updated.append(agent_name)
+
+            elif agent_name == "buyer_identity":
+                if obj:
+                    bg, bg_ok, _ = repair_gstin(str(obj.get("buyerGstin") or ""))
+                    if bg_ok:
+                        cand_canon["buyer"]["gstin"] = bg
+                    bname = clean_party_name_candidate(str(obj.get("buyerName") or ""))
+                    if bname:
+                        cand_canon["buyer"]["name"] = bname
+                    bpan = re.sub(r"[^A-Z0-9]", "", str(obj.get("buyerPan") or "").upper())
+                    if len(bpan) == 10:
+                        cand_canon["buyer"]["pan"] = bpan
+                    elif bg_ok:
+                        cand_canon["buyer"]["pan"] = bg[2:12]
+                    baddr = str(obj.get("buyerAddress") or "").strip()
+                    if baddr:
+                        cand_canon["buyer"]["address"] = baddr
+                    bpin = re.sub(r"\D", "", str(obj.get("buyerPincode") or ""))
+                    if len(bpin) == 6:
+                        cand_canon["buyer"]["pincode"] = bpin
+                    corrections.append("buyer_identity updated from cropped region")
+                regions_updated.append(agent_name)
+
+            elif agent_name == "invoice_header" and obj:
+                if str(obj.get("invoiceNumber") or "").strip():
+                    cand_canon["invoiceNumber"] = str(obj["invoiceNumber"]).strip()
+                dt = normalize_date(str(obj.get("invoiceDate") or ""))
+                if dt:
+                    cand_canon["invoiceDate"] = dt
+                if str(obj.get("placeOfSupply") or "").strip():
+                    cand_canon["placeOfSupply"] = str(obj["placeOfSupply"]).strip()
+                if str(obj.get("documentType") or "").strip():
+                    cand_canon["documentType"] = str(obj["documentType"]).strip()
+                if "reverseCharge" in obj:
+                    cand_canon["reverseCharge"] = bool(obj["reverseCharge"])
+                corrections.append("invoice_header updated from cropped region")
+                regions_updated.append(agent_name)
+
+            elif agent_name == "item_table" and obj and isinstance(obj.get("rows"), list):
+                basis = str(obj.get("taxBasis") or "").strip()
+                if basis in ("Exclusive", "Inclusive"):
+                    cand_canon["taxBasis"] = basis
+                new_rows: List[Dict[str, Any]] = []
+                old_rows = cand_canon.get("rows") or []
+                for r_i, rr in enumerate(obj["rows"]):
+                    if not isinstance(rr, dict):
+                        continue
+                    prev_row = old_rows[r_i] if r_i < len(old_rows) and isinstance(old_rows[r_i], dict) else {}
+                    locked_zero = bool(prev_row.get("lockGstRate") and float(prev_row.get("gstRate") or 0.0) == 0.0)
+                    tx_v = round2(clean_num(rr.get("taxable")))
+                    lt_v = round2(clean_num(rr.get("lineTotal")))
+                    gr_v = 0.0 if locked_zero else round2(clean_num(rr.get("gstRate")))
+                    cg_v = 0.0 if locked_zero else round2(clean_num(rr.get("cgst")))
+                    sg_v = 0.0 if locked_zero else round2(clean_num(rr.get("sgst")))
+                    ig_v = 0.0 if locked_zero else round2(clean_num(rr.get("igst")))
+                    cs_v = round2(clean_num(rr.get("cess")))
+                    if lt_v <= 0.0 and tx_v > 0.0:
+                        lt_v = round2(tx_v + cg_v + sg_v + ig_v + cs_v)
+                    row_dict = {
+                        "description": str(rr.get("description") or "").strip(),
+                        "hsnSac": str(rr.get("hsnSac") or "").strip(),
+                        "quantity": clean_num(rr.get("quantity")),
+                        "unit": str(rr.get("unit") or "").strip(),
+                        "rate": clean_num(rr.get("rate")),
+                        "discount": round2(clean_num(rr.get("discount"))),
+                        "taxable": tx_v,
+                        "gstRate": gr_v,
+                        "cgst": cg_v,
+                        "sgst": sg_v,
+                        "igst": ig_v,
+                        "cess": cs_v,
+                        "lineTotal": lt_v,
+                        "ocrBaseAmount": lt_v if str(cand_canon.get("taxBasis") or "").lower() == "inclusive" else tx_v,
+                        "ocrRawGstRate": gr_v,
+                        "gstRateSource": ("explicit_zero" if gr_v == 0.0 else "user_region_reocr"),
+                        "rowKind": "Item",
+                        "lockGstRate": bool(locked_zero or prev_row.get("lockGstRate")),
+                    }
+                    if row_dict["description"] or tx_v > 0.0 or lt_v > 0.0:
+                        new_rows.append(row_dict)
+                if new_rows:
+                    cand_canon["rows"] = new_rows
+                    cand_canon["taxableTotal"] = round2(sum(r["taxable"] for r in new_rows))
+                    cand_canon["cgstTotal"] = round2(sum(r["cgst"] for r in new_rows))
+                    cand_canon["sgstTotal"] = round2(sum(r["sgst"] for r in new_rows))
+                    cand_canon["igstTotal"] = round2(sum(r["igst"] for r in new_rows))
+                    cand_canon["cessTotal"] = round2(sum(r["cess"] for r in new_rows))
+                    corrections.append(f"item_table re-read {len(new_rows)} row(s) from cropped region")
+                regions_updated.append(agent_name)
+
+            elif agent_name == "hsn_classification" and obj and isinstance(obj.get("rows"), list):
+                cur_rows = cand_canon.get("rows") or []
+                for idx_r, rr in enumerate(obj["rows"]):
+                    if idx_r >= len(cur_rows) or not isinstance(rr, dict):
+                        continue
+                    cur_r = cur_rows[idx_r]
+                    if str(rr.get("hsnSac") or "").strip():
+                        cur_r["hsnSac"] = str(rr["hsnSac"]).strip()
+                    if not (bool(cur_r.get("lockGstRate")) and float(cur_r.get("gstRate") or 0.0) == 0.0):
+                        if rr.get("gstRate") is not None:
+                            cur_r["gstRate"] = round2(clean_num(rr.get("gstRate")))
+                            cur_r["ocrRawGstRate"] = cur_r["gstRate"]
+                            cur_r["gstRateSource"] = "explicit_zero" if cur_r["gstRate"] == 0.0 else "user_region_reocr"
+                corrections.append("hsn_classification updated from cropped region")
+                regions_updated.append(agent_name)
+
+            elif agent_name == "tax_summary_slab" and obj:
+                for k in ("taxableTotal", "cgstTotal", "sgstTotal", "igstTotal", "cessTotal"):
+                    if obj.get(k) is not None and clean_num(obj.get(k)) >= 0.0:
+                        cand_canon[k] = round2(clean_num(obj.get(k)))
+                if str(obj.get("taxBasis") or "") in ("Exclusive", "Inclusive"):
+                    cand_canon["taxBasis"] = str(obj["taxBasis"])
+                if isinstance(obj.get("gstSlabs"), list) and obj["gstSlabs"]:
+                    cand_canon["gstSlabs"] = obj["gstSlabs"]
+                corrections.append("tax_summary_slab updated from cropped region")
+                regions_updated.append(agent_name)
+
+            elif agent_name == "discount_roundoff" and obj:
+                if obj.get("discountTotal") is not None:
+                    cand_canon["discountTotal"] = round2(abs(clean_num(obj.get("discountTotal"))))
+                if obj.get("invoiceDiscount") is not None:
+                    cand_canon["invoiceDiscount"] = round2(abs(clean_num(obj.get("invoiceDiscount"))))
+                if str(obj.get("discountMode") or "") in ("PreTax", "PostTax"):
+                    cand_canon["discountMode"] = str(obj["discountMode"])
+                if obj.get("creditNoteTotal") is not None:
+                    cand_canon["creditNoteTotal"] = round2(abs(clean_num(obj.get("creditNoteTotal"))))
+                if obj.get("roundOff") is not None:
+                    cand_canon["roundOff"] = round2(clean_num(obj.get("roundOff")))
+                corrections.append("discount_roundoff updated from cropped region")
+                regions_updated.append(agent_name)
+
+            elif agent_name == "footer_grand_total" and obj:
+                f_inv = round2(clean_num(obj.get("invoiceTotal")))
+                if f_inv > 0.0:
+                    cand_canon["invoiceTotal"] = f_inv
+                    printed_total_override = True
+                if obj.get("roundOff") is not None:
+                    cand_canon["roundOff"] = round2(clean_num(obj.get("roundOff")))
+                if obj.get("creditNoteTotal") is not None:
+                    cand_canon["creditNoteTotal"] = round2(abs(clean_num(obj.get("creditNoteTotal"))))
+                f_words = str(obj.get("amountInWordsText") or "").strip()
+                if f_words:
+                    phrase = f_words if re.search(r"\b(?:rupees|inr|rs\.?)\b", f_words, re.I) else f"Rupees {f_words} Only"
+                    w_val = extract_amount_in_words(phrase)
+                    if w_val and w_val > 0.0:
+                        amt_words_override = round2(w_val)
+                    new_raw = new_raw.rstrip() + f"\n{phrase}\n"
+                corrections.append("footer_grand_total updated from cropped region")
+                regions_updated.append(agent_name)
+
+        qr_info = wo.get("qrInfo") or {}
+        enforce_post_extraction_ground_rules(
+            cand_canon,
+            raw_text=new_raw,
+            known_client_gstin=client_gstin,
+            direction_hint=direction,
+            memory_db=memory_db,
+        )
+        if memory_db:
+            cand_mem = apply_supplier_memory(cand_canon, memory_db, client_gstin=client_gstin)
+            wo["supplierMemory"] = cand_mem
+        cand_audit = audit_invoice_math(
+            cand_canon,
+            raw_text=new_raw,
+            amount_in_words=amt_words_override,
+            qr_einvoice=qr_info.get("einvoice"),
+            printed_total_found=printed_total_override,
+            known_client_gstin=client_gstin,
+            direction_hint=direction,
+        )
+        cand_canon.pop("_audit", None)
+        wo["rawOcrText"] = new_raw
+        wo["canonical"] = cand_canon
+        wo["audit"] = cand_audit
+        cur_eng = str(wo.get("engineUsed") or "")
+        if "UserRegionReOCR" not in cur_eng:
+            wo["engineUsed"] = f"{cur_eng}+UserRegionReOCR" if cur_eng else "UserRegionReOCR"
+
+        try:
+            from region_locator import locate_agent_regions
+
+            trace = wo.get("agentPipelineTrace") if isinstance(wo.get("agentPipelineTrace"), dict) else {}
+            located = locate_agent_regions(
+                [str(p) for p in img_candidates],
+                cand_canon,
+                audit=cand_audit,
+                agent_notes=trace.get("agentNotes") if isinstance(trace, dict) else None,
+                qr_info=qr_info,
+                cache_dir=cache_dir,
+                audit_child_agents=trace.get("auditChildAgents") if isinstance(trace, dict) else None,
+            )
+            by_name = {str(r.get("agentName") or ""): r for r in located}
+            for item in region_items:
+                an_raw = str(item.get("agentName") or "")
+                an = an_raw if an_raw in by_name else _AGENT_NAME_ALIASES.get(an_raw, "")
+                if not an or an not in by_name:
+                    # Also match reverse alias when locator emits canonical name like line_items/buyer_direction
+                    rev_hits = [k for k in by_name if _AGENT_NAME_ALIASES.get(k, k) == _AGENT_NAME_ALIASES.get(an_raw, an_raw)]
+                    an = rev_hits[0] if rev_hits else ""
+                if an and an in by_name:
+                    by_name[an]["x1"] = float(item.get("x1") or by_name[an]["x1"])
+                    by_name[an]["y1"] = float(item.get("y1") or by_name[an]["y1"])
+                    by_name[an]["x2"] = float(item.get("x2") or by_name[an]["x2"])
+                    by_name[an]["y2"] = float(item.get("y2") or by_name[an]["y2"])
+                    by_name[an]["userHint"] = str(item.get("userHint") or "")
+                    by_name[an]["isModified"] = False
+            wo["agentRegions"] = located
+        except Exception:
+            pass
+
+        return {
+            "ok": True,
+            "improved": bool(corrections),
+            "regionsUpdated": regions_updated,
+            "corrections": corrections,
+            "canonical": cand_canon,
+            "audit": cand_audit,
+            "agentRegions": wo.get("agentRegions") or [],
+            "elapsedSec": round(time.perf_counter() - t0, 2),
         }
     finally:
         if own_session is not None:

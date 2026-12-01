@@ -135,6 +135,18 @@ public sealed class InvoiceExtractionResult
 
     [JsonPropertyName("workerBlockingIssues")]
     public List<string> WorkerBlockingIssues { get; set; } = [];
+
+    [JsonPropertyName("taxBasis")]
+    public string TaxBasis { get; set; } = "Exclusive";
+
+    [JsonPropertyName("invoiceDiscount")]
+    public decimal InvoiceDiscount { get; set; }
+
+    [JsonPropertyName("discountMode")]
+    public string DiscountMode { get; set; } = "PreTax";
+
+    [JsonPropertyName("agentRegions")]
+    public List<AgentRegionBox> AgentRegions { get; set; } = [];
 }
 
 public sealed class SupplierMemorySummary
@@ -177,6 +189,15 @@ public sealed class InvoicePartyInfo
 
     [JsonPropertyName("stateName")]
     public string StateName { get; set; } = string.Empty;
+
+    [JsonPropertyName("address")]
+    public string Address { get; set; } = string.Empty;
+
+    [JsonPropertyName("pan")]
+    public string Pan { get; set; } = string.Empty;
+
+    [JsonPropertyName("pincode")]
+    public string Pincode { get; set; } = string.Empty;
 }
 
 public sealed class InvoiceLineItem : INotifyPropertyChanged
@@ -198,6 +219,11 @@ public sealed class InvoiceLineItem : INotifyPropertyChanged
     private string _mathStatus = "Incomplete";
     private string _mathNote = string.Empty;
     private string _sourceText = string.Empty;
+    private decimal _ocrBaseAmount;
+    private decimal _ocrRawGstRate;
+    private string _gstRateSource = "ocr";
+    private string _rowKind = "Item";
+    private bool _lockGstRate;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -259,6 +285,21 @@ public sealed class InvoiceLineItem : INotifyPropertyChanged
 
     [JsonPropertyName("sourceText")]
     public string SourceText { get => _sourceText; set => SetField(ref _sourceText, value ?? string.Empty); }
+
+    [JsonPropertyName("ocrBaseAmount")]
+    public decimal OcrBaseAmount { get => _ocrBaseAmount; set => SetField(ref _ocrBaseAmount, value); }
+
+    [JsonPropertyName("ocrRawGstRate")]
+    public decimal OcrRawGstRate { get => _ocrRawGstRate; set => SetField(ref _ocrRawGstRate, value); }
+
+    [JsonPropertyName("gstRateSource")]
+    public string GstRateSource { get => _gstRateSource; set => SetField(ref _gstRateSource, value ?? string.Empty); }
+
+    [JsonPropertyName("rowKind")]
+    public string RowKind { get => _rowKind; set => SetField(ref _rowKind, string.IsNullOrWhiteSpace(value) ? "Item" : value); }
+
+    [JsonPropertyName("lockGstRate")]
+    public bool LockGstRate { get => _lockGstRate; set => SetField(ref _lockGstRate, value); }
 }
 
 public sealed class InvoiceGstSlab

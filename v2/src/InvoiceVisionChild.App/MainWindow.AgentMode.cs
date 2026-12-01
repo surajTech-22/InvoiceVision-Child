@@ -1,0 +1,733 @@
+using System.Globalization;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using InvoiceVisionChild.Contracts;
+using InvoiceVisionChild.Core;
+using MediaColor = System.Windows.Media.Color;
+using WpfPoint = System.Windows.Point;
+using WpfShape = System.Windows.Shapes;
+
+namespace InvoiceVisionChild.App;
+
+public sealed class AgentListItemVm
+{
+    public string AgentName { get; init; } = string.Empty;
+    public string DisplayName { get; init; } = string.Empty;
+    public string StatusLabel { get; init; } = "PASS";
+    public Brush StatusBg { get; init; } = Brushes.DarkGreen;
+    public Brush StatusFg { get; init; } = Brushes.White;
+    public string PageLabel { get; init; } = "P1";
+    public string Summary { get; init; } = string.Empty;
+    public AgentRegionBox Box { get; init; } = new();
+}
+
+public partial class MainWindow
+{
+    private enum OverlayDragMode
+    {
+        None,
+        DrawNew,
+        MoveBox,
+        ResizeTL,
+        ResizeTR,
+        ResizeBL,
+        ResizeBR
+    }
+
+    private string _selectedAgentName = "supplier_identity";
+    private OverlayDragMode _dragMode = OverlayDragMode.None;
+    private AgentRegionBox? _dragBox;
+    private WpfPoint _dragStartPt;
+    private double _origX1, _origY1, _origX2, _origY2;
+    private WpfShape.Rectangle? _rubberBandRect;
+
+    private void MainRightTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        RenderAgentOverlays();
+    }
+
+    private void ShowAgentBoxes_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        RenderAgentOverlays();
+    }
+
+    private void DrawAgentBoxBtn_Changed(object sender, RoutedEventArgs e)
+    {
+        if (AgentOverlayCanvas is null) return;
+        AgentOverlayCanvas.Cursor = DrawAgentBoxBtn.IsChecked == true ? Cursors.Cross : Cursors.Arrow;
+    }
+
+    private void PreviewImage_SizeChanged(object sender, SizeChangedEventArgs e) => RenderAgentOverlays();
+
+    private void RefreshAgentListAndSelection()
+    {
+        if (AgentListBox is null) return;
+        _suppressAgentEvents = true;
+        try
+        {
+            _agentItems.Clear();
+            foreach (var box in _currentResult.AgentRegions)
+            {
+                string label;
+                Brush bg;
+                Brush fg = Brushes.White;
+                if (box.IsModified)
+                {
+                    label = "MOD";
+                    bg = new SolidColorBrush(MediaColor.FromRgb(217, 119, 6));
+                }
+                else if (box.Passed)
+                {
+                    label = "PASS";
+                    bg = new SolidColorBrush(MediaColor.FromRgb(21, 128, 61));
+                }
+                else
+                {
+                    label = "ISSUE";
+                    bg = new SolidColorBrush(MediaColor.FromRgb(185, 28, 28));
+                }
+
+                _agentItems.Add(new AgentListItemVm
+                {
+                    AgentName = box.AgentName,
+                    DisplayName = string.IsNullOrWhiteSpace(box.DisplayName) ? box.AgentName : box.DisplayName,
+                    StatusLabel = label,
+                    StatusBg = bg,
+                    StatusFg = fg,
+                    PageLabel = $"P{box.PageIndex + 1}",
+                    Summary = box.Summary,
+                    Box = box
+                });
+            }
+
+            var match = _agentItems.FirstOrDefault(a => a.AgentName.Equals(_selectedAgentName, StringComparison.OrdinalIgnoreCase))
+                        ?? _agentItems.FirstOrDefault();
+            if (match is not null)
+            {
+                _selectedAgentName = match.AgentName;
+                AgentListBox.SelectedItem = match;
+                PopulateAgentInspector(match.Box);
+            }
+        }
+        finally
+        {
+            _suppressAgentEvents = false;
+        }
+    }
+
+    private void AgentListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressAgentEvents || !IsLoaded) return;
+        if (AgentListBox.SelectedItem is AgentListItemVm vm)
+        {
+            _selectedAgentName = vm.AgentName;
+            PopulateAgentInspector(vm.Box);
+            RenderAgentOverlays();
+        }
+    }
+
+    private AgentRegionBox? GetSelectedAgentBox() =>
+        _currentResult.AgentRegions.FirstOrDefault(b => b.AgentName.Equals(_selectedAgentName, StringComparison.OrdinalIgnoreCase));
+
+    private void PopulateAgentInspector(AgentRegionBox box)
+    {
+        if (SelectedAgentTitleText is null) return;
+        _suppressAgentEvents = true;
+        try
+        {
+            SelectedAgentTitleText.Text = string.IsNullOrWhiteSpace(box.DisplayName) ? box.AgentName : box.DisplayName;
+            SelectedAgentBoxCoordsText.Text = string.Create(CultureInfo.InvariantCulture,
+                $"Page {box.PageIndex + 1} · [{box.X1:0.00}, {box.Y1:0.00}] → [{box.X2:0.00}, {box.Y2:0.00}] · {box.SourceEngine}");
+            SelectedAgentFormulaBox.Text = box.FormulaText;
+            if (!string.IsNullOrWhiteSpace(box.IssueText))
+            {
+                SelectedAgentIssueText.Text = "⚠ " + box.IssueText;
+                SelectedAgentIssueText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                SelectedAgentIssueText.Text = string.Empty;
+                SelectedAgentIssueText.Visibility = Visibility.Collapsed;
+            }
+            RegionHintBox.Text = box.UserHint ?? string.Empty;
+
+            AgentPartyPropsPanel.Visibility = Visibility.Collapsed;
+            AgentHeaderPropsPanel.Visibility = Visibility.Collapsed;
+            AgentItemsPropsPanel.Visibility = Visibility.Collapsed;
+            AgentHsnPropsPanel.Visibility = Visibility.Collapsed;
+            AgentDiscountPropsPanel.Visibility = Visibility.Collapsed;
+            AgentFooterPropsPanel.Visibility = Visibility.Collapsed;
+            AgentQrPropsPanel.Visibility = Visibility.Collapsed;
+
+            var name = (box.AgentName ?? string.Empty).ToLowerInvariant();
+            if (name == "supplier_identity")
+            {
+                AgentPartyPropsPanel.Visibility = Visibility.Visible;
+                AgentPartyNameBox.Text = _currentResult.Seller.Name;
+                AgentPartyGstinBox.Text = _currentResult.Seller.Gstin;
+                AgentPartyPanBox.Text = _currentResult.Seller.Pan;
+                AgentPartyPincodeBox.Text = _currentResult.Seller.Pincode;
+                AgentPartyAddressBox.Text = _currentResult.Seller.Address;
+            }
+            else if (name is "buyer_direction" or "buyer_identity")
+            {
+                AgentPartyPropsPanel.Visibility = Visibility.Visible;
+                AgentPartyNameBox.Text = _currentResult.Buyer.Name;
+                AgentPartyGstinBox.Text = _currentResult.Buyer.Gstin;
+                AgentPartyPanBox.Text = _currentResult.Buyer.Pan;
+                AgentPartyPincodeBox.Text = _currentResult.Buyer.Pincode;
+                AgentPartyAddressBox.Text = _currentResult.Buyer.Address;
+            }
+            else if (name == "invoice_header")
+            {
+                AgentHeaderPropsPanel.Visibility = Visibility.Visible;
+                AgentInvNoBox.Text = _currentResult.InvoiceNumber;
+                AgentInvDateBox.Text = _currentResult.InvoiceDate;
+                AgentPosBox.Text = _currentResult.PlaceOfSupply;
+                AgentDocTypeBox.Text = _currentResult.DocumentType;
+                AgentRcmCheck.IsChecked = _currentResult.ReverseCharge;
+            }
+            else if (name is "line_items" or "item_table" or "tax_summary_slab")
+            {
+                AgentItemsPropsPanel.Visibility = Visibility.Visible;
+                var isIncl = _currentResult.TaxBasis.Equals("Inclusive", StringComparison.OrdinalIgnoreCase);
+                TaxBasisInclusiveRadio.IsChecked = isIncl;
+                TaxBasisExclusiveRadio.IsChecked = !isIncl;
+            }
+            else if (name == "hsn_classification")
+            {
+                AgentHsnPropsPanel.Visibility = Visibility.Visible;
+                if (AgentHsnGrid.SelectedIndex < 0 && _rows.Count > 0)
+                    AgentHsnGrid.SelectedIndex = 0;
+                SyncHsnRateEditorFromGrid();
+            }
+            else if (name is "discount_charges" or "discount_roundoff")
+            {
+                AgentDiscountPropsPanel.Visibility = Visibility.Visible;
+                AgentInvDiscountBox.Text = _currentResult.InvoiceDiscount.ToString("0.00", CultureInfo.InvariantCulture);
+                AgentCreditNoteBox.Text = _currentResult.CreditNoteTotal.ToString("0.00", CultureInfo.InvariantCulture);
+                AgentRoundOffBox.Text = _currentResult.RoundOff.ToString("0.00", CultureInfo.InvariantCulture);
+                foreach (ComboBoxItem item in AgentDiscountModeCombo.Items)
+                {
+                    if (string.Equals(item.Content?.ToString(), _currentResult.DiscountMode, StringComparison.OrdinalIgnoreCase))
+                    {
+                        AgentDiscountModeCombo.SelectedItem = item;
+                        break;
+                    }
+                }
+            }
+            else if (name is "totals_words" or "footer_grand_total")
+            {
+                AgentFooterPropsPanel.Visibility = Visibility.Visible;
+                AgentFooterTotalBox.Text = _currentResult.InvoiceTotal.ToString("0.00", CultureInfo.InvariantCulture);
+            }
+            else if (name is "qr_authority" or "qr_cross_check")
+            {
+                AgentQrPropsPanel.Visibility = Visibility.Visible;
+                AgentQrSummaryText.Text = _currentResult.QrEvidence is { Detected: true } qr
+                    ? $"QR Seller: {qr.SellerGstin} | Buyer: {qr.BuyerGstin} | Doc: {qr.DocNo} | Date: {qr.DocDate} | Total: {qr.TotalValue:N2}"
+                    : "No e-Invoice QR detected on the current image.";
+            }
+        }
+        finally
+        {
+            _suppressAgentEvents = false;
+        }
+    }
+
+    private void SyncHsnRateEditorFromGrid()
+    {
+        if (AgentHsnGrid.SelectedItem is InvoiceLineItem row)
+        {
+            AgentGstRateCombo.Text = row.GstRate.ToString("0.##", CultureInfo.InvariantCulture);
+            AgentLockRateCheck.IsChecked = row.LockGstRate || row.GstRate == 0m;
+        }
+    }
+
+    private void AgentHsnGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressAgentEvents || !IsLoaded) return;
+        _suppressAgentEvents = true;
+        try { SyncHsnRateEditorFromGrid(); }
+        finally { _suppressAgentEvents = false; }
+    }
+
+    private void ApplyAgentParty_Click(object sender, RoutedEventArgs e)
+    {
+        var isBuyer = _selectedAgentName.Equals("buyer_direction", StringComparison.OrdinalIgnoreCase) ||
+                      _selectedAgentName.Equals("buyer_identity", StringComparison.OrdinalIgnoreCase);
+        var party = isBuyer ? _currentResult.Buyer : _currentResult.Seller;
+        party.Name = AgentPartyNameBox.Text.Trim();
+        party.Gstin = GstChecksumValidator.NormalizeGstin(AgentPartyGstinBox.Text);
+        party.Pan = AgentPartyPanBox.Text.Trim().ToUpperInvariant();
+        party.Pincode = AgentPartyPincodeBox.Text.Trim();
+        party.Address = AgentPartyAddressBox.Text.Trim();
+
+        AgentCalculationEngine.RecalculateFromOcrBase(_currentResult);
+        BindResult(_currentResult);
+        StatusFooterText.Text = $"Updated {(isBuyer ? "Buyer" : "Seller")} details & recalculated.";
+    }
+
+    private void ApplyAgentHeader_Click(object sender, RoutedEventArgs e)
+    {
+        _currentResult.InvoiceNumber = AgentInvNoBox.Text.Trim();
+        _currentResult.InvoiceDate = AgentInvDateBox.Text.Trim();
+        _currentResult.PlaceOfSupply = AgentPosBox.Text.Trim();
+        _currentResult.DocumentType = AgentDocTypeBox.Text.Trim();
+        _currentResult.ReverseCharge = AgentRcmCheck.IsChecked == true;
+        InvoiceMathVerifier.Verify(_currentResult);
+        BindResult(_currentResult);
+        StatusFooterText.Text = "Updated invoice header properties.";
+    }
+
+    private void TaxBasis_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_suppressAgentEvents || !IsLoaded) return;
+        var basis = TaxBasisInclusiveRadio.IsChecked == true ? "Inclusive" : "Exclusive";
+        AgentCalculationEngine.RecalculateFromOcrBase(_currentResult, basis);
+        BindResult(_currentResult);
+        StatusFooterText.Text = $"Recalculated invoice under Tax Basis = {basis}.";
+    }
+
+    private void SyncHeaderFromRows_Click(object sender, RoutedEventArgs e)
+    {
+        AgentCalculationEngine.RecalculateFromOcrBase(_currentResult);
+        BindResult(_currentResult);
+        StatusFooterText.Text = "Synced invoice header totals from active rows.";
+    }
+
+    private List<int> GetSelectedRowIndices(DataGrid grid)
+    {
+        var list = new List<int>();
+        foreach (var obj in grid.SelectedItems)
+        {
+            if (obj is InvoiceLineItem row)
+            {
+                var idx = _currentResult.Rows.IndexOf(row);
+                if (idx >= 0) list.Add(idx);
+            }
+        }
+        return list.Distinct().OrderBy(i => i).ToList();
+    }
+
+    private void AgentMergeRows_Click(object sender, RoutedEventArgs e)
+    {
+        var indices = GetSelectedRowIndices(AgentRowsGrid);
+        if (indices.Count < 2)
+        {
+            System.Windows.MessageBox.Show(this, "Hold Ctrl/Shift and select 2 or more rows in the table to merge them into one row.", "Merge Rows", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        if (AgentCalculationEngine.MergeRows(_currentResult, indices))
+        {
+            BindResult(_currentResult);
+            StatusFooterText.Text = $"Merged {indices.Count} rows into row #{indices[0] + 1}.";
+        }
+    }
+
+    private void AgentMarkFree_Click(object sender, RoutedEventArgs e) => UpdateSelectedRowsKind("FreeZeroValue");
+    private void AgentIgnoreRow_Click(object sender, RoutedEventArgs e) => UpdateSelectedRowsKind("IgnoredSummary");
+    private void AgentRestoreItem_Click(object sender, RoutedEventArgs e) => UpdateSelectedRowsKind("Item");
+
+    private void UpdateSelectedRowsKind(string rowKind)
+    {
+        var indices = GetSelectedRowIndices(AgentRowsGrid);
+        if (indices.Count == 0)
+        {
+            System.Windows.MessageBox.Show(this, "Select at least one row first.", "Row Classification", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        foreach (var idx in indices)
+            AgentCalculationEngine.SetRowKind(_currentResult, idx, rowKind);
+        BindResult(_currentResult);
+        StatusFooterText.Text = $"Classified {indices.Count} row(s) as {rowKind}.";
+    }
+
+    private void ApplyAgentGstRate_Click(object sender, RoutedEventArgs e)
+    {
+        if (!decimal.TryParse(AgentGstRateCombo.Text.Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out var rate) || rate < 0m)
+        {
+            System.Windows.MessageBox.Show(this, "Enter a valid non-negative GST rate (e.g. 0, 5, 12, 18, 28).", "GST %", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        var indices = GetSelectedRowIndices(AgentHsnGrid);
+        if (indices.Count == 0 && _currentResult.Rows.Count > 0)
+            indices.Add(0);
+        if (indices.Count == 0) return;
+
+        var lockRate = AgentLockRateCheck.IsChecked == true;
+        foreach (var idx in indices)
+            AgentCalculationEngine.SetRowGstRate(_currentResult, idx, rate, lockRate);
+        BindResult(_currentResult);
+        StatusFooterText.Text = $"Set {rate:0.##}% GST (locked={lockRate}) on {indices.Count} row(s) and recalculated from OCR base.";
+    }
+
+    private void ApplyAgentDiscount_Click(object sender, RoutedEventArgs e)
+    {
+        _currentResult.InvoiceDiscount = Math.Abs(ParseDec(AgentInvDiscountBox.Text));
+        _currentResult.DiscountMode = (AgentDiscountModeCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "PreTax";
+        _currentResult.CreditNoteTotal = Math.Abs(ParseDec(AgentCreditNoteBox.Text));
+        _currentResult.RoundOff = ParseDec(AgentRoundOffBox.Text);
+        AgentCalculationEngine.RecalculateFromOcrBase(_currentResult);
+        BindResult(_currentResult);
+        StatusFooterText.Text = "Applied discount & round-off adjustments.";
+    }
+
+    private void AutoSyncRoundOff_Click(object sender, RoutedEventArgs e)
+    {
+        AgentCalculationEngine.RecalculateFromOcrBase(_currentResult, syncRoundOff: true);
+        BindResult(_currentResult);
+        StatusFooterText.Text = $"Auto-synced Round Off = {_currentResult.RoundOff:+0.00;-0.00;0.00}.";
+    }
+
+    private void ApplyAgentFooter_Click(object sender, RoutedEventArgs e)
+    {
+        _currentResult.InvoiceTotal = ParseDec(AgentFooterTotalBox.Text);
+        AgentCalculationEngine.RecalculateFromOcrBase(_currentResult);
+        BindResult(_currentResult);
+        StatusFooterText.Text = $"Updated Grand Total = {_currentResult.InvoiceTotal:N2}.";
+    }
+
+    private void ApplyQrTruth_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentResult.QrEvidence is not { Detected: true } qr) return;
+        if (!string.IsNullOrWhiteSpace(qr.SellerGstin)) _currentResult.Seller.Gstin = qr.SellerGstin;
+        if (!string.IsNullOrWhiteSpace(qr.BuyerGstin)) _currentResult.Buyer.Gstin = qr.BuyerGstin;
+        if (!string.IsNullOrWhiteSpace(qr.DocNo)) _currentResult.InvoiceNumber = qr.DocNo;
+        if (qr.TotalValue > 0m) _currentResult.InvoiceTotal = qr.TotalValue;
+        AgentCalculationEngine.RecalculateFromOcrBase(_currentResult);
+        BindResult(_currentResult);
+        StatusFooterText.Text = "Applied e-Invoice QR authority.";
+    }
+
+    private async void ReocrThisRegion_Click(object sender, RoutedEventArgs e)
+    {
+        var box = GetSelectedAgentBox();
+        if (box is null) return;
+        box.UserHint = RegionHintBox.Text.Trim();
+        await ExecuteRegionReocrAsync([box]);
+    }
+
+    private async void ReocrAllChanged_Click(object sender, RoutedEventArgs e)
+    {
+        var cur = GetSelectedAgentBox();
+        if (cur is not null) cur.UserHint = RegionHintBox.Text.Trim();
+        var targets = _currentResult.AgentRegions.Where(b => b.IsModified).ToList();
+        if (targets.Count == 0 && cur is not null) targets.Add(cur);
+        if (targets.Count == 0) return;
+        await ExecuteRegionReocrAsync(targets);
+    }
+
+    private async Task ExecuteRegionReocrAsync(IReadOnlyList<AgentRegionBox> boxes)
+    {
+        if (!_runtime.IsReady)
+        {
+            System.Windows.MessageBox.Show(this, _runtime.Summary, "Runtime Missing", MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+        var items = boxes.Select(b => new AgentRegionReocrItem
+        {
+            AgentName = b.AgentName,
+            PageIndex = b.PageIndex,
+            X1 = b.X1,
+            Y1 = b.Y1,
+            X2 = b.X2,
+            Y2 = b.Y2,
+            UserHint = b.UserHint ?? string.Empty
+        }).ToList();
+
+        _runCts?.Cancel();
+        _runCts = new CancellationTokenSource();
+        SetBusy(true);
+        try
+        {
+            var baseReq = new InvoiceExtractionRequest
+            {
+                RequestId = _currentResult.RequestId,
+                ClientId = _launch.ClientId,
+                ClientName = _launch.ClientName,
+                ClientGstin = _launch.ClientGstin,
+                FinancialYear = _launch.FinancialYear,
+                ScanId = _launch.ScanId,
+                DirectionHint = _currentResult.Direction,
+                OutputPath = _lastSavedResultPath ?? string.Empty
+            };
+            var updated = await InvoiceExtractionOrchestrator.ReocrRegionsAsync(
+                _currentResult,
+                items,
+                baseReq,
+                _runtime,
+                (pct, msg) => Dispatcher.BeginInvoke(() =>
+                {
+                    WorkProgressBar.Value = Math.Clamp(pct, 0, 100);
+                    StatusFooterText.Text = msg;
+                }),
+                _runCts.Token);
+            BindResult(updated);
+            StatusFooterText.Text = $"Re-OCR'd {items.Count} region(s) only: {string.Join(", ", items.Select(i => i.AgentName))}.";
+        }
+        catch (OperationCanceledException)
+        {
+            StatusFooterText.Text = "Region Re-OCR cancelled.";
+        }
+        catch (Exception ex)
+        {
+            StatusFooterText.Text = "Region Re-OCR failed: " + ex.Message;
+            System.Windows.MessageBox.Show(this, ex.Message, "Region Re-OCR Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+    }
+
+    private void RenderAgentOverlays()
+    {
+        if (AgentOverlayCanvas is null || ShowAgentBoxesCheck is null) return;
+        AgentOverlayCanvas.Children.Clear();
+        if (ShowAgentBoxesCheck.IsChecked != true || PreviewImage?.Source is null)
+            return;
+
+        var w = AgentOverlayCanvas.ActualWidth > 4 ? AgentOverlayCanvas.ActualWidth : PreviewImage.ActualWidth;
+        var h = AgentOverlayCanvas.ActualHeight > 4 ? AgentOverlayCanvas.ActualHeight : PreviewImage.ActualHeight;
+        if (w <= 4 || h <= 4) return;
+
+        var activePage = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
+        foreach (var box in _currentResult.AgentRegions)
+        {
+            if (box.PageIndex != activePage && _currentResult.AgentRegions.Any(r => r.PageIndex == activePage))
+                continue;
+
+            var isSel = box.AgentName.Equals(_selectedAgentName, StringComparison.OrdinalIgnoreCase);
+            var rx1 = Math.Clamp(box.X1, 0.0, 0.99) * w;
+            var ry1 = Math.Clamp(box.Y1, 0.0, 0.99) * h;
+            var rx2 = Math.Clamp(box.X2, 0.01, 1.0) * w;
+            var ry2 = Math.Clamp(box.Y2, 0.01, 1.0) * h;
+            var rw = Math.Max(12.0, rx2 - rx1);
+            var rh = Math.Max(12.0, ry2 - ry1);
+
+            var strokeColor = isSel
+                ? MediaColor.FromRgb(37, 99, 235)
+                : box.IsModified
+                    ? MediaColor.FromRgb(217, 119, 6)
+                    : box.Passed
+                        ? MediaColor.FromRgb(22, 163, 74)
+                        : MediaColor.FromRgb(220, 38, 38);
+            var fillAlpha = (byte)(isSel ? 34 : 18);
+
+            var rect = new WpfShape.Rectangle
+            {
+                Width = rw,
+                Height = rh,
+                Stroke = new SolidColorBrush(strokeColor),
+                StrokeThickness = isSel ? 2.5 : 1.5,
+                Fill = new SolidColorBrush(MediaColor.FromArgb(fillAlpha, strokeColor.R, strokeColor.G, strokeColor.B)),
+                Tag = box,
+                Cursor = Cursors.SizeAll
+            };
+            Canvas.SetLeft(rect, rx1);
+            Canvas.SetTop(rect, ry1);
+            AgentOverlayCanvas.Children.Add(rect);
+
+            var pill = new Border
+            {
+                Background = new SolidColorBrush(strokeColor),
+                CornerRadius = new CornerRadius(3),
+                Padding = new Thickness(4, 1, 4, 1),
+                IsHitTestVisible = false,
+                Child = new TextBlock
+                {
+                    Text = box.AgentName,
+                    Foreground = Brushes.White,
+                    FontSize = 9.5,
+                    FontWeight = FontWeights.SemiBold
+                }
+            };
+            Canvas.SetLeft(pill, rx1 + 2);
+            Canvas.SetTop(pill, Math.Max(0, ry1 - 16));
+            AgentOverlayCanvas.Children.Add(pill);
+
+            if (isSel)
+            {
+                void AddHandle(double hx, double hy, OverlayDragMode mode, Cursor cur)
+                {
+                    var handle = new WpfShape.Rectangle
+                    {
+                        Width = 9,
+                        Height = 9,
+                        Fill = Brushes.White,
+                        Stroke = new SolidColorBrush(strokeColor),
+                        StrokeThickness = 1.5,
+                        Cursor = cur,
+                        Tag = (box, mode)
+                    };
+                    Canvas.SetLeft(handle, hx - 4.5);
+                    Canvas.SetTop(handle, hy - 4.5);
+                    AgentOverlayCanvas.Children.Add(handle);
+                }
+                AddHandle(rx1, ry1, OverlayDragMode.ResizeTL, Cursors.SizeNWSE);
+                AddHandle(rx1 + rw, ry1, OverlayDragMode.ResizeTR, Cursors.SizeNESW);
+                AddHandle(rx1, ry1 + rh, OverlayDragMode.ResizeBL, Cursors.SizeNESW);
+                AddHandle(rx1 + rw, ry1 + rh, OverlayDragMode.ResizeBR, Cursors.SizeNWSE);
+            }
+        }
+    }
+
+    private void AgentOverlayCanvas_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (ShowAgentBoxesCheck.IsChecked != true || PreviewImage?.Source is null) return;
+        _dragStartPt = e.GetPosition(AgentOverlayCanvas);
+
+        if (DrawAgentBoxBtn.IsChecked == true)
+        {
+            var box = GetSelectedAgentBox();
+            if (box is not null)
+            {
+                _dragBox = box;
+                _dragMode = OverlayDragMode.DrawNew;
+                _rubberBandRect = new WpfShape.Rectangle
+                {
+                    Stroke = new SolidColorBrush(MediaColor.FromRgb(37, 99, 235)),
+                    StrokeThickness = 2,
+                    StrokeDashArray = [4, 2],
+                    Fill = new SolidColorBrush(MediaColor.FromArgb(40, 37, 99, 235))
+                };
+                Canvas.SetLeft(_rubberBandRect, _dragStartPt.X);
+                Canvas.SetTop(_rubberBandRect, _dragStartPt.Y);
+                AgentOverlayCanvas.Children.Add(_rubberBandRect);
+                AgentOverlayCanvas.CaptureMouse();
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (e.OriginalSource is WpfShape.Rectangle hitRect)
+        {
+            if (hitRect.Tag is ValueTuple<AgentRegionBox, OverlayDragMode> handleInfo)
+            {
+                _dragBox = handleInfo.Item1;
+                _dragMode = handleInfo.Item2;
+                SelectAgentFromOverlay(_dragBox);
+                _origX1 = _dragBox.X1; _origY1 = _dragBox.Y1; _origX2 = _dragBox.X2; _origY2 = _dragBox.Y2;
+                AgentOverlayCanvas.CaptureMouse();
+                e.Handled = true;
+            }
+            else if (hitRect.Tag is AgentRegionBox clickedBox)
+            {
+                _dragBox = clickedBox;
+                _dragMode = OverlayDragMode.MoveBox;
+                SelectAgentFromOverlay(clickedBox);
+                _origX1 = clickedBox.X1; _origY1 = clickedBox.Y1; _origX2 = clickedBox.X2; _origY2 = clickedBox.Y2;
+                AgentOverlayCanvas.CaptureMouse();
+                e.Handled = true;
+            }
+        }
+    }
+
+    private void SelectAgentFromOverlay(AgentRegionBox box)
+    {
+        _selectedAgentName = box.AgentName;
+        if (MainRightTabs is not null && AgentModeTab is not null)
+            MainRightTabs.SelectedItem = AgentModeTab;
+        RefreshAgentListAndSelection();
+    }
+
+    private void AgentOverlayCanvas_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (_dragMode == OverlayDragMode.None || _dragBox is null || e.LeftButton != MouseButtonState.Pressed)
+            return;
+
+        var w = Math.Max(1.0, AgentOverlayCanvas.ActualWidth);
+        var h = Math.Max(1.0, AgentOverlayCanvas.ActualHeight);
+        var cur = e.GetPosition(AgentOverlayCanvas);
+
+        if (_dragMode == OverlayDragMode.DrawNew && _rubberBandRect is not null)
+        {
+            var x = Math.Clamp(Math.Min(_dragStartPt.X, cur.X), 0, w);
+            var y = Math.Clamp(Math.Min(_dragStartPt.Y, cur.Y), 0, h);
+            var x2 = Math.Clamp(Math.Max(_dragStartPt.X, cur.X), 0, w);
+            var y2 = Math.Clamp(Math.Max(_dragStartPt.Y, cur.Y), 0, h);
+            Canvas.SetLeft(_rubberBandRect, x);
+            Canvas.SetTop(_rubberBandRect, y);
+            _rubberBandRect.Width = Math.Max(4, x2 - x);
+            _rubberBandRect.Height = Math.Max(4, y2 - y);
+            return;
+        }
+
+        var dx = (cur.X - _dragStartPt.X) / w;
+        var dy = (cur.Y - _dragStartPt.Y) / h;
+        const double minSpan = 0.025;
+
+        if (_dragMode == OverlayDragMode.MoveBox)
+        {
+            var bw = _origX2 - _origX1;
+            var bh = _origY2 - _origY1;
+            var nx1 = Math.Clamp(_origX1 + dx, 0.0, 1.0 - bw);
+            var ny1 = Math.Clamp(_origY1 + dy, 0.0, 1.0 - bh);
+            _dragBox.X1 = nx1;
+            _dragBox.Y1 = ny1;
+            _dragBox.X2 = nx1 + bw;
+            _dragBox.Y2 = ny1 + bh;
+        }
+        else if (_dragMode == OverlayDragMode.ResizeTL)
+        {
+            _dragBox.X1 = Math.Clamp(_origX1 + dx, 0.0, _origX2 - minSpan);
+            _dragBox.Y1 = Math.Clamp(_origY1 + dy, 0.0, _origY2 - minSpan);
+        }
+        else if (_dragMode == OverlayDragMode.ResizeTR)
+        {
+            _dragBox.X2 = Math.Clamp(_origX2 + dx, _origX1 + minSpan, 1.0);
+            _dragBox.Y1 = Math.Clamp(_origY1 + dy, 0.0, _origY2 - minSpan);
+        }
+        else if (_dragMode == OverlayDragMode.ResizeBL)
+        {
+            _dragBox.X1 = Math.Clamp(_origX1 + dx, 0.0, _origX2 - minSpan);
+            _dragBox.Y2 = Math.Clamp(_origY2 + dy, _origY1 + minSpan, 1.0);
+        }
+        else if (_dragMode == OverlayDragMode.ResizeBR)
+        {
+            _dragBox.X2 = Math.Clamp(_origX2 + dx, _origX1 + minSpan, 1.0);
+            _dragBox.Y2 = Math.Clamp(_origY2 + dy, _origY1 + minSpan, 1.0);
+        }
+
+        if (Math.Abs(cur.X - _dragStartPt.X) > 3 || Math.Abs(cur.Y - _dragStartPt.Y) > 3)
+            _dragBox.IsModified = true;
+        RenderAgentOverlays();
+    }
+
+    private void AgentOverlayCanvas_MouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_dragMode == OverlayDragMode.None) return;
+        AgentOverlayCanvas.ReleaseMouseCapture();
+
+        var w = Math.Max(1.0, AgentOverlayCanvas.ActualWidth);
+        var h = Math.Max(1.0, AgentOverlayCanvas.ActualHeight);
+        var cur = e.GetPosition(AgentOverlayCanvas);
+
+        if (_dragMode == OverlayDragMode.DrawNew && _dragBox is not null)
+        {
+            if (_rubberBandRect is not null)
+            {
+                AgentOverlayCanvas.Children.Remove(_rubberBandRect);
+                _rubberBandRect = null;
+            }
+            var x1 = Math.Clamp(Math.Min(_dragStartPt.X, cur.X) / w, 0.0, 0.98);
+            var y1 = Math.Clamp(Math.Min(_dragStartPt.Y, cur.Y) / h, 0.0, 0.98);
+            var x2 = Math.Clamp(Math.Max(_dragStartPt.X, cur.X) / w, x1 + 0.03, 1.0);
+            var y2 = Math.Clamp(Math.Max(_dragStartPt.Y, cur.Y) / h, y1 + 0.03, 1.0);
+            _dragBox.PageIndex = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
+            _dragBox.X1 = x1; _dragBox.Y1 = y1; _dragBox.X2 = x2; _dragBox.Y2 = y2;
+            _dragBox.IsModified = true;
+            DrawAgentBoxBtn.IsChecked = false;
+        }
+
+        _dragMode = OverlayDragMode.None;
+        _dragBox = null;
+        RefreshAgentListAndSelection();
+        RenderAgentOverlays();
+    }
+}

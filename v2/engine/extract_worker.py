@@ -518,6 +518,19 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
                 "suspectFieldsRemaining": [],
                 "elapsedSec": 0.0,
             }
+    try:
+        from region_locator import locate_agent_regions
+
+        cache_p = Path(args.cache_dir) if getattr(args, "cache_dir", None) else (Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "aah_ivc_cache")
+        payload["agentRegions"] = locate_agent_regions(
+            [str(p) for p in (p2_paths or raw_pages)],
+            payload.get("canonical") or {},
+            audit=payload.get("audit") or {},
+            qr_info=payload.get("qrInfo") or {},
+            cache_dir=cache_p,
+        )
+    except Exception:
+        payload.setdefault("agentRegions", [])
     payload["elapsedSec"] = round(time.perf_counter() - t_start, 2)
     return payload
 
@@ -527,6 +540,7 @@ def main() -> int:
     parser.add_argument("--input", action="append", help="Source image or PDF (repeatable)")
     parser.add_argument("--output", help="Output worker JSON path")
     parser.add_argument("--batch-json", help="Optional JSON file listing batch invoice jobs to pipeline continuously")
+    parser.add_argument("--reocr-region", help="JSON request path for cropping and re-OCR'ing adjusted agent region(s)")
     parser.add_argument("--work-dir", help="Scratch directory for intermediate rendered/preprocessed pages")
     parser.add_argument("--cache-dir", help="Optional shared directory for SHA-256 OCR cache and warm daemon socket")
     parser.add_argument("--mode", default="auto", choices=["auto", "fast", "hybrid", "qwen"])
@@ -617,6 +631,58 @@ def main() -> int:
         emit_progress(args.progress, 100, f"Batch complete ({len(jobs)} bills) in {summary['totalElapsedSec']}s (llamaBoots={summary['llamaBootCount']})")
         return 0 if all(j.error is None for j in jobs) else 2
 
+    if args.reocr_region:
+        from hybrid_merger import run_user_region_reocr
+
+        req_path = Path(args.reocr_region).resolve()
+        req_obj = json.loads(req_path.read_text(encoding="utf-8-sig"))
+        wo_path_str = str(req_obj.get("workerOutputPath") or "").strip()
+        wo_path = Path(wo_path_str) if wo_path_str else None
+        if wo_path is not None and wo_path.is_file():
+            wo = json.loads(wo_path.read_text(encoding="utf-8-sig"))
+        else:
+            imgs = [str(p) for p in (req_obj.get("imagePaths") or []) if str(p).strip()]
+            wo = {
+                "schema": "AAH-INVOICEVISION-WORKER-V1",
+                "engineUsed": "UserRegionReOCR",
+                "preprocessedImages": imgs,
+                "renderedPageImages": imgs,
+                "qrInfo": req_obj.get("qrInfo") or {},
+                "canonical": req_obj.get("canonical") or {},
+                "audit": req_obj.get("audit") or {},
+                "rawOcrText": str(req_obj.get("rawOcrText") or ""),
+                "rawTablesHtml": req_obj.get("rawTablesHtml") or [],
+                "agentPipelineTrace": req_obj.get("agentPipelineTrace") or {},
+            }
+        work_p = Path(args.work_dir or req_obj.get("workDir") or req_path.parent).resolve()
+        work_p.mkdir(parents=True, exist_ok=True)
+        out_str = str(args.output or req_obj.get("outputPath") or wo_path_str or "").strip()
+        if not out_str:
+            raise ValueError("--output or request outputPath is required for --reocr-region")
+        eff_out = Path(out_str).resolve()
+        eff_out.parent.mkdir(parents=True, exist_ok=True)
+        emit_progress(args.progress, 25, "Cropping and re-OCR'ing selected invoice region(s)...")
+        res_reg = run_user_region_reocr(
+            wo,
+            list(req_obj.get("regions") or []),
+            llama_server=llama_srv,
+            qwen_model=(q_m_default if q_m_default.is_file() else q_txt_default),
+            qwen_mmproj=(q_mm_default if q_mm_default.is_file() else None),
+            work_dir=work_p,
+            client_gstin=str(req_obj.get("clientGstin") or args.client_gstin or ""),
+            direction=str(req_obj.get("direction") or args.direction or "Auto"),
+            memory_db=str(req_obj.get("memoryDb") or req_obj.get("memoryDbPath") or args.memory_db or ""),
+            threads=args.threads,
+            cache_dir=cache_dir,
+        )
+        if not res_reg.get("ok"):
+            raise RuntimeError(f"User region re-OCR failed: {res_reg.get('reason', 'unknown')}")
+        tmp_out = eff_out.with_suffix(".json.tmp")
+        tmp_out.write_text(json.dumps(wo, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_out, eff_out)
+        emit_progress(args.progress, 100, f"Region Re-OCR updated: {', '.join(res_reg.get('regionsUpdated') or [])}")
+        return 0
+
     if not args.input or not args.output:
         parser.error("--input and --output are required unless --batch-json or --daemon is specified")
 
@@ -663,6 +729,28 @@ def main() -> int:
                 except Exception:
                     pass
             os.close(fd)
+
+    def _refresh_payload_agent_regions(payload_dict: Dict[str, Any]) -> None:
+        try:
+            from region_locator import locate_agent_regions
+
+            imgs = [
+                str(p)
+                for p in (payload_dict.get("preprocessedImages") or payload_dict.get("renderedPageImages") or [])
+                if str(p).strip()
+            ]
+            tr = payload_dict.get("agentPipelineTrace") if isinstance(payload_dict.get("agentPipelineTrace"), dict) else {}
+            payload_dict["agentRegions"] = locate_agent_regions(
+                imgs,
+                payload_dict.get("canonical") or {},
+                audit=payload_dict.get("audit") or {},
+                agent_notes=tr.get("agentNotes") if isinstance(tr, dict) else None,
+                qr_info=payload_dict.get("qrInfo") or {},
+                cache_dir=cache_dir,
+                audit_child_agents=tr.get("auditChildAgents") if isinstance(tr, dict) else None,
+            )
+        except Exception:
+            payload_dict.setdefault("agentRegions", [])
 
     def _try_stage25_text_ai(payload_dict: Dict[str, Any], daemon_port: int = 0) -> bool:
         if mode not in ("auto", "hybrid"):
@@ -722,6 +810,7 @@ def main() -> int:
                     mmproj_path=mmproj_p if mmproj_p.is_file() else None,
                 )
             if res.get("fullyBalanced") or res.get("improved"):
+                _refresh_payload_agent_regions(payload_dict)
                 payload_dict["elapsedSec"] = round(float(payload_dict.get("elapsedSec") or 0.0) + (time.perf_counter() - t_tx0), 2)
                 tmp_path = out_path.with_suffix(".json.tmp")
                 tmp_path.write_text(json.dumps(payload_dict, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -749,6 +838,7 @@ def main() -> int:
                 threads=args.threads,
                 progress_cb=(lambda pct, msg: emit_progress(args.progress, pct, msg)),
             )
+        _refresh_payload_agent_regions(payload_dict)
         payload_dict["elapsedSec"] = round(float(payload_dict.get("elapsedSec") or 0.0) + (time.perf_counter() - t_esc0), 2)
         tmp_path = out_path.with_suffix(".json.tmp")
         tmp_path.write_text(json.dumps(payload_dict, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -818,6 +908,7 @@ def main() -> int:
                     threads=args.threads,
                     mmproj_path=mmproj_p if mmproj_p.is_file() else None,
                 )
+            _refresh_payload_agent_regions(payload_dict)
             payload_dict["elapsedSec"] = round(float(payload_dict.get("elapsedSec") or 0.0) + (time.perf_counter() - t_xv0), 2)
             tmp_path = out_path.with_suffix(".json.tmp")
             tmp_path.write_text(json.dumps(payload_dict, indent=2, ensure_ascii=False), encoding="utf-8")

@@ -21,7 +21,8 @@ internal static class Program
             ("InvoiceMathVerifier requires exact CGST == SGST on intra-state invoices", TestCgstSgstEqualityGate),
             ("InvoiceMathVerifier & Orchestrator enforce 0%-tax, row-vs-header tax, inclusive units, and worker blocking issues", TestStrictAuditAndWorkerBlockingGates),
             ("InvoiceMathVerifier accepts balanced QR total when unpriced free lines account for extra QR item count", TestQrFreeItemCountTolerance),
-            ("InvoiceLineItem raises INotifyPropertyChanged for UI edits and MathStatus updates", TestInvoiceLineItemNotifyPropertyChanged)
+            ("InvoiceLineItem raises INotifyPropertyChanged for UI edits and MathStatus updates", TestInvoiceLineItemNotifyPropertyChanged),
+            ("AgentCalculationEngine supports Exclusive/Inclusive toggle, 0% lock, row merge, free/ignored classification & address/PAN mapping", TestAgentCalculationEngineAndAddressPanMapping)
         };
 
         var passed = 0;
@@ -657,5 +658,114 @@ internal static class Program
               changed.Contains(nameof(InvoiceLineItem.LineTotal)) &&
               changed.Contains(nameof(InvoiceLineItem.MathStatus)),
             "Expected INotifyPropertyChanged notifications on editable InvoiceLineItem properties.");
+    }
+
+    private static void TestAgentCalculationEngineAndAddressPanMapping()
+    {
+        var seller = "29ABCDE1234F1Z" + GstChecksumValidator.ComputeCheckDigit("29ABCDE1234F1Z");
+        var buyer = "29KLMNO9876P1Z" + GstChecksumValidator.ComputeCheckDigit("29KLMNO9876P1Z");
+
+        // 1. Nilgiri scenario: Exclusive <-> Inclusive round-trip from OcrBaseAmount without compounding
+        var res = new InvoiceExtractionResult
+        {
+            InvoiceNumber = "NIL-100",
+            InvoiceDate = "2026-11-30",
+            TaxBasis = "Exclusive",
+            Seller = new InvoicePartyInfo { Name = "Nilgiri Distributors", Gstin = seller, Address = "12 MG Road, Bengaluru 560001", Pincode = "560001" },
+            Buyer = new InvoicePartyInfo { Name = "Balaji Trading Co.", Gstin = buyer },
+            InvoiceTotal = 1180m,
+            Rows =
+            [
+                new InvoiceLineItem
+                {
+                    LineNumber = 1,
+                    Description = "Sample Item",
+                    HsnSac = "1905",
+                    Taxable = 1000m,
+                    OcrBaseAmount = 1000m,
+                    GstRate = 18m,
+                    Cgst = 90m,
+                    Sgst = 90m,
+                    LineTotal = 1180m
+                }
+            ]
+        };
+        AgentCalculationEngine.BuildOrRefreshAgentViews(res);
+        Check(res.AgentRegions.Count == 9, $"Expected 9 agent views, got {res.AgentRegions.Count}");
+        Check(!string.IsNullOrWhiteSpace(res.Seller.Pan) && res.Seller.Pan == "ABCDE1234F", "Seller PAN should be derived from GSTIN");
+
+        // Switch to Inclusive then back to Exclusive -> must return cleanly to 1000 + 90 + 90 = 1180
+        AgentCalculationEngine.RecalculateFromOcrBase(res, "Inclusive");
+        Check(res.TaxBasis == "Inclusive" && Math.Abs(res.Rows[0].LineTotal - 1000m) <= 0.01m, "Inclusive mode should treat OcrBaseAmount 1000 as gross");
+        AgentCalculationEngine.RecalculateFromOcrBase(res, "Exclusive");
+        Check(res.TaxBasis == "Exclusive" && res.TaxableTotal == 1000m && res.CgstTotal == 90m && res.SgstTotal == 90m && res.Verification.IsBalanced,
+            "Switching back to Exclusive must restore exact 1000 taxable + 180 GST without drift");
+
+        // 2. Explicit 0% override locks rate and zeroes tax
+        AgentCalculationEngine.SetRowGstRate(res, 0, 0m, lockRate: true);
+        res.InvoiceTotal = 1000m;
+        AgentCalculationEngine.RecalculateFromOcrBase(res);
+        Check(res.Rows[0].GstRate == 0m && res.Rows[0].LockGstRate && res.CgstTotal == 0m && res.SgstTotal == 0m && res.Verification.IsBalanced,
+            "0% locked rate must keep tax at 0.00 and pass verification");
+
+        // 3. Multi-row merge + FreeZeroValue / IgnoredSummary classification
+        var mergeRes = new InvoiceExtractionResult
+        {
+            InvoiceNumber = "MRG-1",
+            InvoiceDate = "2026-11-30",
+            TaxBasis = "Exclusive",
+            Seller = new InvoicePartyInfo { Name = "Seller", Gstin = seller },
+            Buyer = new InvoicePartyInfo { Name = "Buyer", Gstin = buyer },
+            InvoiceTotal = 1050m,
+            Rows =
+            [
+                new InvoiceLineItem { LineNumber = 1, Description = "Ragi", HsnSac = "1102", Taxable = 1000m, OcrBaseAmount = 1000m, GstRate = 5m, Cgst = 25m, Sgst = 25m, LineTotal = 1050m },
+                new InvoiceLineItem { LineNumber = 2, Description = "Flour 5kg", Taxable = 0m, OcrBaseAmount = 0m, GstRate = 0m, LineTotal = 0m },
+                new InvoiceLineItem { LineNumber = 3, Description = "Scheme Promo", Taxable = 10m, OcrBaseAmount = 10m, GstRate = 0m, LineTotal = 10m },
+                new InvoiceLineItem { LineNumber = 4, Description = "SubTotal Junk", Taxable = 1000m, OcrBaseAmount = 1000m, GstRate = 0m, LineTotal = 1000m }
+            ]
+        };
+        Check(AgentCalculationEngine.MergeRows(mergeRes, [0, 1]), "MergeRows should merge continuation row");
+        Check(mergeRes.Rows.Count == 3 && mergeRes.Rows[0].Description.Contains("Flour 5kg", StringComparison.Ordinal), "Merged description must combine lines");
+        AgentCalculationEngine.SetRowKind(mergeRes, 1, "FreeZeroValue");
+        AgentCalculationEngine.SetRowKind(mergeRes, 2, "IgnoredSummary");
+        Check(mergeRes.Verification.IsBalanced && mergeRes.TaxableTotal == 1000m && mergeRes.InvoiceTotal == 1050m,
+            "FreeZeroValue + IgnoredSummary must balance invoice at 1050: " + string.Join("; ", mergeRes.Verification.Errors.Concat(mergeRes.Verification.Warnings)));
+
+        // 4. Worker payload round-trip maps seller address/pan/pincode & agentRegions
+        var wJson = JsonSerializer.Serialize(new
+        {
+            engineUsed = "LightOnOCR-2-1B-P2",
+            elapsedSec = 1.5,
+            qrInfo = new { },
+            agentRegions = new[]
+            {
+                new { agentName = "supplier_identity", displayName = "Supplier", pageIndex = 0, x1 = 0.05, y1 = 0.05, x2 = 0.50, y2 = 0.25, passed = true, summary = "OK" }
+            },
+            canonical = new
+            {
+                documentType = "Tax Invoice",
+                invoiceNumber = "INV-99",
+                invoiceDate = "2026-11-30",
+                taxBasis = "Exclusive",
+                seller = new { name = "ABC FOODS", gstin = seller, address = "44 Bazaar St, Mysuru 570001", pan = "ABCDE1234F", pincode = "570001" },
+                buyer = new { name = "BALAJI", gstin = buyer },
+                taxableTotal = 100m,
+                cgstTotal = 0m,
+                sgstTotal = 0m,
+                igstTotal = 0m,
+                invoiceTotal = 100m,
+                rows = new[]
+                {
+                    new { description = "GRAIN", hsnSac = "1001", taxable = 100m, ocrBaseAmount = 100m, gstRate = 0m, ocrRawGstRate = 0m, gstRateSource = "explicit_zero", lockGstRate = true, rowKind = "Item", lineTotal = 100m }
+                }
+            }
+        });
+        var conv = InvoiceExtractionOrchestrator.ConvertWorkerPayloadToResult(wJson, new InvoiceExtractionRequest { ClientGstin = buyer }, []);
+        InvoiceMathVerifier.Verify(conv);
+        AgentCalculationEngine.BuildOrRefreshAgentViews(conv);
+        Check(conv.Seller.Address == "44 Bazaar St, Mysuru 570001" && conv.Seller.Pincode == "570001" && conv.Seller.Pan == "ABCDE1234F", "Converted Seller Address/PIN/PAN mismatch");
+        Check(conv.Rows[0].LockGstRate && conv.Rows[0].GstRateSource == "explicit_zero", "Explicit 0% metadata must round-trip");
+        Check(conv.AgentRegions.Any(r => r.AgentName == "supplier_identity" && Math.Abs(r.X1 - 0.05) < 0.001), "AgentRegion coordinates must round-trip");
     }
 }
