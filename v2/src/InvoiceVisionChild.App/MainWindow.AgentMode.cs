@@ -622,8 +622,27 @@ public partial class MainWindow
                     FontWeight = FontWeights.SemiBold
                 }
             };
-            Canvas.SetLeft(pill, Math.Clamp(rx1 + 2, 0, Math.Max(0, w - 40)));
-            Canvas.SetTop(pill, Math.Max(0, ry1 - 16));
+            var rotNorm = (((int)Math.Round(rotAngle)) % 360 + 360) % 360;
+            if (rotNorm == 270)
+            {
+                Canvas.SetLeft(pill, Math.Min(Math.Max(0, w - 18), Math.Max(0, rx2)));
+                Canvas.SetTop(pill, Math.Clamp(ry1 + 2, 0, Math.Max(0, h - 65)));
+            }
+            else if (rotNorm == 90)
+            {
+                Canvas.SetLeft(pill, Math.Max(0, rx1 - 16));
+                Canvas.SetTop(pill, Math.Clamp(ry2 - 65, 0, Math.Max(0, h - 20)));
+            }
+            else if (rotNorm == 180)
+            {
+                Canvas.SetLeft(pill, Math.Clamp(rx2 - 75, 0, Math.Max(0, w - 40)));
+                Canvas.SetTop(pill, Math.Clamp(ry2 + 1, 0, Math.Max(0, h - 18)));
+            }
+            else
+            {
+                Canvas.SetLeft(pill, Math.Clamp(rx1 + 2, 0, Math.Max(0, w - 40)));
+                Canvas.SetTop(pill, Math.Max(0, ry1 - 16));
+            }
             AgentOverlayCanvas.Children.Add(pill);
 
             if (isSel)

@@ -795,7 +795,8 @@ internal static class Program
                     extractedBy = "LightOnOCR-2-1B-P2",
                     subAgent = "line_items (Category Sub-Agent)",
                     childAgent = "audit_line_items [PASS · 0.05ms]",
-                    provenanceChain = "Engine: LightOnOCR-2-1B-P2 -> Sub-Agent: line_items (Category Sub-Agent) -> Child Audit: audit_line_items [PASS · 0.05ms]"
+                    provenanceChain = "Engine: LightOnOCR-2-1B-P2 -> Sub-Agent: line_items (Category Sub-Agent) -> Child Audit: audit_line_items [PASS · 0.05ms]",
+                    detectedOrientationDeg = 270
                 },
                 new
                 {
@@ -837,6 +838,7 @@ internal static class Program
         Check(liBox.HasRegion && liBox.IsUserDrawn, "line_items HasRegion/IsUserDrawn must round-trip");
         Check(liBox.ExtractedBy == "LightOnOCR-2-1B-P2" && liBox.SubAgent.Contains("Category Sub-Agent") && liBox.ChildAgent.Contains("audit_line_items [PASS"),
             "Real provenance fields must be preserved without overwriting");
+        Check(liBox.DetectedOrientationDeg == 270, "DetectedOrientationDeg must round-trip cleanly");
         Check(!qrBox.HasRegion && qrBox.ExtractedBy == "Not Detected", "Absent QR must stay HasRegion=false and Not Detected");
     }
 }

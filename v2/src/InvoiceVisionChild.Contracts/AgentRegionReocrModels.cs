@@ -31,6 +31,9 @@ public sealed class AgentRegionBox
     [JsonPropertyName("isUserDrawn")]
     public bool IsUserDrawn { get; set; }
 
+    [JsonPropertyName("detectedOrientationDeg")]
+    public int DetectedOrientationDeg { get; set; }
+
     [JsonPropertyName("passed")]
     public bool Passed { get; set; } = true;
 

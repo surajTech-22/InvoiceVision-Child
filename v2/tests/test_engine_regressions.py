@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.4")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.5")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -2492,6 +2492,108 @@ class EngineRegressionTests(unittest.TestCase):
             self.assertEqual(rw["gstRateSource"], "tax_summary_hsn")
         self.assertAlmostEqual(float(canon["taxableTotal"]), 13047.32, places=2)
         self.assertAlmostEqual(float(canon["invoiceTotal"]), 13700.0, places=2)
+
+    def test_v2105_region_locator_disjoint_and_table_span(self) -> None:
+        import region_locator
+
+        def box(txt: str, x1: float, y1: float, x2: float, y2: float) -> dict:
+            return {"text": txt, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cx": (x1 + x2) / 2.0, "cy": (y1 + y2) / 2.0}
+
+        # Synthetic upright multi-row invoice with split Seller GSTIN, dotted HSN, 1-decimal & integer amounts,
+        # and summary/discount/grand-total blocks below the table.
+        boxes = [
+            # Seller block (top-left)
+            box("SELLER", 0.05, 0.04, 0.14, 0.06),
+            box("SK", 0.05, 0.07, 0.09, 0.09),
+            box("AGENCIES", 0.10, 0.07, 0.22, 0.09),
+            box("GSTIN", 0.05, 0.10, 0.12, 0.12),
+            box("29ACVPA2511P1", 0.13, 0.10, 0.27, 0.12),
+            box("Z7", 0.275, 0.10, 0.30, 0.12),
+            # Buyer block (top-middle)
+            box("BUYER", 0.36, 0.04, 0.44, 0.06),
+            box("BALAJI", 0.36, 0.07, 0.45, 0.09),
+            box("TRADING", 0.46, 0.07, 0.56, 0.09),
+            box("29ABZPB5530G1ZE", 0.36, 0.10, 0.54, 0.12),
+            # Header (top-right)
+            box("INV", 0.68, 0.04, 0.73, 0.06),
+            box("W108613G26006696", 0.74, 0.04, 0.94, 0.06),
+            box("Date", 0.68, 0.07, 0.73, 0.09),
+            box("16-10-2026", 0.74, 0.07, 0.88, 0.09),
+            # Table Header
+            box("Description", 0.05, 0.24, 0.22, 0.26),
+            box("HSN", 0.35, 0.24, 0.42, 0.26),
+            box("Qty", 0.48, 0.24, 0.53, 0.26),
+            box("Rate", 0.56, 0.24, 0.62, 0.26),
+            box("SalVal", 0.66, 0.24, 0.74, 0.26),
+            box("Total", 0.85, 0.24, 0.93, 0.26),
+            # Row 1
+            box("STR", 0.05, 0.29, 0.10, 0.31),
+            box("100", 0.11, 0.29, 0.16, 0.31),
+            box("Rs40", 0.17, 0.29, 0.23, 0.31),
+            box("3401.11.90", 0.34, 0.29, 0.44, 0.31),
+            box("168", 0.48, 0.29, 0.53, 0.31),
+            box("35.93", 0.56, 0.29, 0.62, 0.31),
+            box("5579", 0.66, 0.29, 0.73, 0.31),
+            box("5857.74", 0.85, 0.29, 0.94, 0.31),
+            # Row 2 (second item row must stay inside line_items)
+            box("DET", 0.05, 0.35, 0.10, 0.37),
+            box("SOAP", 0.11, 0.35, 0.18, 0.37),
+            box("34011190", 0.34, 0.35, 0.44, 0.37),
+            box("24", 0.48, 0.35, 0.52, 0.37),
+            box("40.0", 0.56, 0.35, 0.62, 0.37),
+            box("960.0", 0.66, 0.35, 0.73, 0.37),
+            box("1008.0", 0.85, 0.35, 0.94, 0.37),
+            # Lower Summary Block
+            box("Taxable", 0.05, 0.52, 0.15, 0.54),
+            box("6539.00", 0.18, 0.52, 0.27, 0.54),
+            box("CGST", 0.05, 0.55, 0.12, 0.57),
+            box("163.5", 0.18, 0.55, 0.26, 0.57),
+            box("SGST", 0.05, 0.58, 0.12, 0.60),
+            box("163.5", 0.18, 0.58, 0.26, 0.60),
+            # Discount & Round off (right side)
+            box("Discount", 0.38, 0.52, 0.48, 0.54),
+            box("459.0", 0.50, 0.52, 0.57, 0.54),
+            box("RoundOff", 0.38, 0.56, 0.48, 0.58),
+            box("0.26", 0.50, 0.56, 0.56, 0.58),
+            # Grand Total (far right)
+            box("GrandTotal", 0.68, 0.55, 0.80, 0.57),
+            box("6866.00", 0.82, 0.55, 0.94, 0.57),
+        ]
+        canon = {
+            "direction": "Purchase",
+            "invoiceNumber": "W108613G26006696",
+            "invoiceDate": "16-10-2026",
+            "seller": {"name": "SK AGENCIES", "gstin": "29ACVPA2511P1Z7"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": "29ABZPB5530G1ZE"},
+            "taxableTotal": 6539.0,
+            "cgstTotal": 163.5,
+            "sgstTotal": 163.5,
+            "igstTotal": 0.0,
+            "invoiceDiscount": 459.0,
+            "roundOff": 0.26,
+            "invoiceTotal": 6866.0,
+            "rows": [
+                {"description": "STR 100 Rs40", "hsnSac": "34011190", "taxable": 5579.0, "gstRate": 5.0, "lineTotal": 5857.74},
+                {"description": "DET SOAP", "hsnSac": "34011190", "taxable": 960.0, "gstRate": 5.0, "lineTotal": 1008.0},
+            ],
+        }
+        orig_detect = region_locator._detect_word_boxes
+        try:
+            region_locator._detect_word_boxes = lambda _p, cache_dir=None: (1600, 1200, boxes)
+            regs = region_locator.locate_agent_regions([__file__], canon, audit={"fully_balanced": True}, qr_info={})
+            by_ag = {r["agentName"]: r for r in regs}
+            self.assertEqual(by_ag["supplier_identity"]["detectedOrientationDeg"], 0)
+            self.assertTrue(by_ag["hsn_classification"]["hasRegion"])
+            self.assertGreaterEqual(by_ag["hsn_classification"]["x1"], 0.30)
+            self.assertLessEqual(by_ag["hsn_classification"]["x2"], 0.48)
+            self.assertLessEqual(by_ag["line_items"]["y2"], 0.46)
+            self.assertGreaterEqual(by_ag["line_items"]["y2"], 0.36)
+            self.assertGreaterEqual(by_ag["tax_summary_slab"]["y1"], 0.49)
+            self.assertLessEqual(by_ag["tax_summary_slab"]["x2"], 0.36)
+            self.assertLessEqual(by_ag["discount_charges"]["x2"], 0.65)
+            self.assertGreaterEqual(by_ag["totals_words"]["x1"], 0.65)
+        finally:
+            region_locator._detect_word_boxes = orig_detect
 
 
 if __name__ == "__main__":

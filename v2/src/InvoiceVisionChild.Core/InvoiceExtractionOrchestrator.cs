@@ -434,6 +434,7 @@ public static class InvoiceExtractionOrchestrator
                     Y2 = y2,
                     HasRegion = hasReg,
                     IsUserDrawn = ReadBool(regEl, "isUserDrawn"),
+                    DetectedOrientationDeg = regEl.TryGetProperty("detectedOrientationDeg", out var od) && od.TryGetInt32(out var odVal) ? odVal : 0,
                     Passed = !regEl.TryGetProperty("passed", out var pEl) || pEl.ValueKind == JsonValueKind.True,
                     Summary = ReadStr(regEl, "summary"),
                     IssueText = ReadStr(regEl, "issueText"),
@@ -812,6 +813,8 @@ public static class InvoiceExtractionOrchestrator
                 targetBox.Y2 = prevBox.Y2;
                 targetBox.HasRegion = prevBox.HasRegion;
                 targetBox.IsUserDrawn = prevBox.IsUserDrawn;
+                if (targetBox.DetectedOrientationDeg == 0 && prevBox.DetectedOrientationDeg != 0)
+                    targetBox.DetectedOrientationDeg = prevBox.DetectedOrientationDeg;
                 if (!string.IsNullOrWhiteSpace(prevBox.ExtractedBy))
                     targetBox.ExtractedBy = prevBox.ExtractedBy;
                 if (!string.IsNullOrWhiteSpace(prevBox.SubAgent))

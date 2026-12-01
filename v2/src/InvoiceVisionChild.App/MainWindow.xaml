@@ -4,6 +4,7 @@
         Title="InvoiceVision Child v2 — GST OCR &amp; Verification Studio"
         Height="860" Width="1460" MinHeight="680" MinWidth="1060"
         WindowStartupLocation="CenterScreen"
+        KeyDown="MainWindow_KeyDown"
         Icon="Assets\InvoiceVisionChild.ico"
         Background="{StaticResource BgBrush}">
     <Grid Margin="10">
@@ -24,7 +25,7 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="InvoiceVision Child" FontSize="17" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                     <Border Background="#DBEAFE" CornerRadius="4" Padding="6,2" Margin="8,0,0,0" VerticalAlignment="Center">
-                        <TextBlock Text="v2.10.4 · LightOn 1B + Table Helper + Qwen3-VL-4B" FontSize="11" FontWeight="SemiBold" Foreground="#1E40AF"/>
+                        <TextBlock Text="v2.10.5 · LightOn 1B + Table Helper + Qwen3-VL-4B" FontSize="11" FontWeight="SemiBold" Foreground="#1E40AF"/>
                     </Border>
                     <TextBlock x:Name="ClientContextBadge" Text="" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="10,0,0,0" VerticalAlignment="Center"/>
                 </StackPanel>
@@ -34,7 +35,8 @@
                     <Button Content="+ Folder" Click="AddFolder_Click" Margin="0,0,10,0"/>
                     <Button x:Name="RunHybridBtn" Content="Extract (Hybrid Auto)" Click="RunHybrid_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,6,0"/>
                     <Button x:Name="RunFastBtn" Content="Fast (LightOn 1B)" Click="RunFast_Click" Margin="0,0,6,0"/>
-                    <Button x:Name="CancelRunBtn" Content="Cancel" Click="CancelRun_Click" IsEnabled="False" Margin="0,0,10,0"/>
+                    <Button x:Name="CancelRunBtn" Content="Cancel" Click="CancelRun_Click" IsEnabled="False" Margin="0,0,8,0"/>
+                    <ToggleButton x:Name="FullScreenBtn" Content="⛶ Full Screen" Click="FullScreenBtn_Click" ToolTip="Toggle Full Screen Window (F11)" Padding="8,4" Margin="0,0,8,0"/>
                     <Button x:Name="SaveResultBtn" Content="Save JSON" Click="SaveResult_Click" Margin="0,0,6,0"/>
                     <Button x:Name="SavePassAahBtn" Content="Save &amp; Pass to AAH" Click="SaveResult_Click" Background="#059669" Foreground="White" BorderBrush="#047857" Padding="10,5"/>
                 </StackPanel>
@@ -44,9 +46,9 @@
         <!-- Main Split Workspace -->
         <Grid Grid.Row="1">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="43*" MinWidth="360"/>
-                <ColumnDefinition Width="6"/>
-                <ColumnDefinition Width="57*" MinWidth="540"/>
+                <ColumnDefinition x:Name="LeftPhotoCol" Width="43*" MinWidth="360"/>
+                <ColumnDefinition x:Name="MainSplitterCol" Width="6"/>
+                <ColumnDefinition x:Name="RightReviewCol" Width="57*" MinWidth="540"/>
             </Grid.ColumnDefinitions>
 
             <!-- Left Source Image Pane -->
@@ -71,7 +73,8 @@
                         <RadioButton x:Name="FitViewRadio" Content="Fit" IsChecked="True" Checked="ZoomMode_Changed" Margin="0,0,8,2" VerticalAlignment="Center"/>
                         <RadioButton x:Name="ActualViewRadio" Content="100% Zoom" Checked="ZoomMode_Changed" Margin="0,0,10,2" VerticalAlignment="Center"/>
                         <Button Content="↺ -90°" Click="RotateLeft_Click" Padding="7,2" Margin="0,0,4,2"/>
-                        <Button Content="↻ +90°" Click="RotateRight_Click" Padding="7,2" Margin="0,0,8,2"/>
+                        <Button Content="↻ +90°" Click="RotateRight_Click" Padding="7,2" Margin="0,0,6,2"/>
+                        <ToggleButton x:Name="PhotoFullScreenBtn" Content="⛶ Expand Photo" Click="PhotoFullScreenBtn_Click" ToolTip="Expand photo to full window width (Esc to restore)" Padding="7,2" Margin="0,0,8,2"/>
                         <CheckBox x:Name="ShowAgentBoxesCheck" Content="Agent Boxes" IsChecked="True" Checked="ShowAgentBoxes_Changed" Unchecked="ShowAgentBoxes_Changed" VerticalAlignment="Center" Margin="0,0,6,2"/>
                         <CheckBox x:Name="SelectedOnlyBoxCheck" Content="Selected Only" IsChecked="False" Checked="ShowAgentBoxes_Changed" Unchecked="ShowAgentBoxes_Changed" VerticalAlignment="Center" Margin="0,0,6,2" ToolTip="Show only the currently selected agent box on the photo"/>
                         <ToggleButton x:Name="DrawAgentBoxBtn" Content="Draw Box" Padding="8,2" Margin="0,0,4,2" Checked="DrawAgentBoxBtn_Changed" Unchecked="DrawAgentBoxBtn_Changed"/>
@@ -82,7 +85,7 @@
                     <Border Grid.Row="2" Background="#0F172A" CornerRadius="6">
                         <Grid>
                             <TextBlock x:Name="NoImageHint" Text="Add an invoice photo or PDF (or launch from AAH Phone Link)" Foreground="#94A3B8" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" Margin="20"/>
-                            <ScrollViewer x:Name="ImageScroller" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                            <ScrollViewer x:Name="ImageScroller" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Disabled" SizeChanged="ImageScroller_SizeChanged">
                                 <Grid x:Name="ImageStageGrid" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="6">
                                     <Grid.LayoutTransform>
                                         <RotateTransform x:Name="ImageRotateTransform" Angle="0"/>
@@ -102,10 +105,10 @@
                 </Grid>
             </Border>
 
-            <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="Transparent"/>
+            <GridSplitter x:Name="MainGridSplitter" Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="Transparent"/>
 
             <!-- Right Extracted & Verification Pane -->
-            <Border Grid.Column="2" Background="{StaticResource CardBrush}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="8" Padding="8">
+            <Border x:Name="RightReviewBorder" Grid.Column="2" Background="{StaticResource CardBrush}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="8" Padding="8">
                 <TabControl x:Name="MainRightTabs" SelectionChanged="MainRightTabs_SelectionChanged">
                     <TabItem Header="Invoice Review">
                         <Grid Margin="4">

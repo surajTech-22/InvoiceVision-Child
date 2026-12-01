@@ -40,6 +40,14 @@ public partial class MainWindow : Window
     private bool _suppressAgentEvents;
     private string? _lastSavedResultPath;
     private string? _activeDisplayedImagePath;
+    private bool _userManualRotation;
+    private bool _isWindowFullScreen;
+    private bool _isPhotoFullScreen;
+    private WindowState _savedWindowState = WindowState.Normal;
+    private WindowStyle _savedWindowStyle = WindowStyle.SingleBorderWindow;
+    private ResizeMode _savedResizeMode = ResizeMode.CanResize;
+    private GridLength _savedLeftColWidth = new(43, GridUnitType.Star);
+    private GridLength _savedRightColWidth = new(57, GridUnitType.Star);
 
     public MainWindow(LaunchOptions launch, OcrRuntimePaths runtime)
     {
@@ -77,7 +85,17 @@ public partial class MainWindow : Window
             TryLoadExistingResult(_launch.ResultPath);
         }
 
+        Loaded += MainWindow_Loaded;
         Closing += (_, _) => _runCts?.Cancel();
+    }
+
+    private void MainWindow_Loaded(object sender, RoutedEventArgs e)
+    {
+        AutoSelectMatchingPageView();
+        ApplyAutoRotationForCurrentPage();
+        ShowSelectedPreview();
+        ApplyZoomMode();
+        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     private void TryLoadExistingResult(string path)
@@ -264,7 +282,11 @@ public partial class MainWindow : Window
             foreach (var r in result.Rows) _rows.Add(r);
 
             RefreshComputedDisplays();
+            _userManualRotation = false;
             AutoSelectMatchingPageView();
+            ApplyAutoRotationForCurrentPage();
+            ShowSelectedPreview();
+            ApplyZoomMode();
             RefreshAgentListAndSelection();
             RenderAgentOverlays();
 
@@ -441,44 +463,224 @@ public partial class MainWindow : Window
     private void InputSelector_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!IsLoaded) return;
-        ImageRotateTransform.Angle = 0;
+        _userManualRotation = false;
+        ApplyAutoRotationForCurrentPage();
         ShowSelectedPreview();
+        ApplyZoomMode();
     }
 
     private void PageViewSelector_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!IsLoaded) return;
         ShowSelectedPreview();
+        ApplyZoomMode();
     }
 
     private void RotateLeft_Click(object sender, RoutedEventArgs e)
     {
+        _userManualRotation = true;
         ImageRotateTransform.Angle = (ImageRotateTransform.Angle + 270) % 360;
-        RenderAgentOverlays();
+        ApplyZoomMode();
+        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     private void RotateRight_Click(object sender, RoutedEventArgs e)
     {
+        _userManualRotation = true;
         ImageRotateTransform.Angle = (ImageRotateTransform.Angle + 90) % 360;
-        RenderAgentOverlays();
+        ApplyZoomMode();
+        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     private void ZoomMode_Changed(object sender, RoutedEventArgs e)
     {
-        if (PreviewImage is null || ImageStageGrid is null) return;
-        if (ActualViewRadio.IsChecked == true)
+        if (!IsLoaded) return;
+        ApplyZoomMode();
+        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void ImageScroller_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!IsLoaded) return;
+        if (FitViewRadio?.IsChecked == true)
         {
+            ApplyZoomMode();
+            Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
+        }
+    }
+
+    private void ApplyAutoRotationForCurrentPage()
+    {
+        if (_userManualRotation || ImageRotateTransform is null) return;
+        var activePage = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
+        var deg = _currentResult.AgentRegions
+            .Where(r => r.PageIndex == activePage && r.HasRegion)
+            .Select(r => r.DetectedOrientationDeg)
+            .FirstOrDefault(d => d is 90 or 180 or 270);
+        if (deg == 0)
+        {
+            deg = _currentResult.AgentRegions
+                .Where(r => r.PageIndex == activePage)
+                .Select(r => r.DetectedOrientationDeg)
+                .FirstOrDefault(d => d is 90 or 180 or 270);
+        }
+        ImageRotateTransform.Angle = ((deg % 360) + 360) % 360;
+    }
+
+    private void ApplyZoomMode()
+    {
+        if (PreviewImage is null || ImageStageGrid is null || ImageScroller is null) return;
+        if (ActualViewRadio?.IsChecked == true)
+        {
+            ImageScroller.HorizontalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto;
+            ImageScroller.VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto;
             PreviewImage.Stretch = Stretch.None;
+            PreviewImage.Width = double.NaN;
+            PreviewImage.Height = double.NaN;
             ImageStageGrid.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
             ImageStageGrid.VerticalAlignment = System.Windows.VerticalAlignment.Top;
+            return;
+        }
+
+        ImageScroller.HorizontalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Disabled;
+        ImageScroller.VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Disabled;
+        PreviewImage.Stretch = Stretch.Uniform;
+        ImageStageGrid.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
+        ImageStageGrid.VerticalAlignment = System.Windows.VerticalAlignment.Center;
+
+        if (PreviewImage.Source is BitmapSource bmp && ImageScroller.ViewportWidth > 32 && ImageScroller.ViewportHeight > 32)
+        {
+            var angle = (((int)Math.Round(ImageRotateTransform?.Angle ?? 0.0)) % 360 + 360) % 360;
+            var swapped = angle == 90 || angle == 270;
+            var availW = Math.Max(100.0, ImageScroller.ViewportWidth - 16.0);
+            var availH = Math.Max(100.0, ImageScroller.ViewportHeight - 16.0);
+            var preW = swapped ? availH : availW;
+            var preH = swapped ? availW : availH;
+            var imgW = Math.Max(1.0, (double)bmp.PixelWidth);
+            var imgH = Math.Max(1.0, (double)bmp.PixelHeight);
+            var scale = Math.Min(preW / imgW, preH / imgH);
+            PreviewImage.Width = Math.Floor(imgW * scale);
+            PreviewImage.Height = Math.Floor(imgH * scale);
         }
         else
         {
-            PreviewImage.Stretch = Stretch.Uniform;
-            ImageStageGrid.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
-            ImageStageGrid.VerticalAlignment = System.Windows.VerticalAlignment.Center;
+            PreviewImage.Width = double.NaN;
+            PreviewImage.Height = double.NaN;
         }
-        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void FullScreenBtn_Click(object sender, RoutedEventArgs e)
+    {
+        SetWindowFullScreen(FullScreenBtn.IsChecked == true);
+    }
+
+    private void SetWindowFullScreen(bool enable)
+    {
+        if (_isWindowFullScreen == enable)
+        {
+            if (FullScreenBtn is not null) FullScreenBtn.IsChecked = enable;
+            return;
+        }
+
+        _isWindowFullScreen = enable;
+        if (FullScreenBtn is not null)
+        {
+            FullScreenBtn.IsChecked = enable;
+            FullScreenBtn.Content = enable ? "⛶ Exit Full Screen" : "⛶ Full Screen";
+        }
+
+        if (enable)
+        {
+            _savedWindowState = WindowState;
+            _savedWindowStyle = WindowStyle;
+            _savedResizeMode = ResizeMode;
+            WindowStyle = WindowStyle.None;
+            ResizeMode = ResizeMode.NoResize;
+            WindowState = WindowState.Normal;
+            WindowState = WindowState.Maximized;
+        }
+        else
+        {
+            WindowStyle = _savedWindowStyle;
+            ResizeMode = _savedResizeMode;
+            WindowState = _savedWindowState == WindowState.Minimized ? WindowState.Normal : _savedWindowState;
+        }
+
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            ApplyZoomMode();
+            RenderAgentOverlays();
+        }), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void PhotoFullScreenBtn_Click(object sender, RoutedEventArgs e)
+    {
+        SetPhotoFullScreen(PhotoFullScreenBtn.IsChecked == true);
+    }
+
+    private void SetPhotoFullScreen(bool enable)
+    {
+        if (_isPhotoFullScreen == enable)
+        {
+            if (PhotoFullScreenBtn is not null) PhotoFullScreenBtn.IsChecked = enable;
+            return;
+        }
+
+        _isPhotoFullScreen = enable;
+        if (PhotoFullScreenBtn is not null)
+        {
+            PhotoFullScreenBtn.IsChecked = enable;
+            PhotoFullScreenBtn.Content = enable ? "⛶ Restore Split" : "⛶ Expand Photo";
+        }
+
+        if (enable)
+        {
+            if (LeftPhotoCol.Width.Value > 0) _savedLeftColWidth = LeftPhotoCol.Width;
+            if (RightReviewCol.Width.Value > 0) _savedRightColWidth = RightReviewCol.Width;
+            RightReviewBorder.Visibility = Visibility.Collapsed;
+            MainGridSplitter.Visibility = Visibility.Collapsed;
+            MainSplitterCol.Width = new GridLength(0);
+            RightReviewCol.MinWidth = 0;
+            RightReviewCol.Width = new GridLength(0);
+            LeftPhotoCol.Width = new GridLength(1, GridUnitType.Star);
+        }
+        else
+        {
+            MainSplitterCol.Width = new GridLength(6);
+            RightReviewCol.MinWidth = 540;
+            LeftPhotoCol.Width = _savedLeftColWidth.Value > 0 ? _savedLeftColWidth : new GridLength(43, GridUnitType.Star);
+            RightReviewCol.Width = _savedRightColWidth.Value > 0 ? _savedRightColWidth : new GridLength(57, GridUnitType.Star);
+            MainGridSplitter.Visibility = Visibility.Visible;
+            RightReviewBorder.Visibility = Visibility.Visible;
+        }
+
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            ApplyZoomMode();
+            RenderAgentOverlays();
+        }), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
+
+    private void MainWindow_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == System.Windows.Input.Key.F11)
+        {
+            SetWindowFullScreen(!_isWindowFullScreen);
+            e.Handled = true;
+        }
+        else if (e.Key == System.Windows.Input.Key.Escape)
+        {
+            if (_isPhotoFullScreen)
+            {
+                SetPhotoFullScreen(false);
+                e.Handled = true;
+            }
+            else if (_isWindowFullScreen)
+            {
+                SetWindowFullScreen(false);
+                e.Handled = true;
+            }
+        }
     }
 
     private static (int Width, int Height)? TryReadImagePixelSize(string path)
@@ -566,6 +768,7 @@ public partial class MainWindow : Window
             PreviewImage.Source = bmp;
             NoImageHint.Visibility = Visibility.Collapsed;
             ImageMetaText.Text = $"{bmp.PixelWidth}×{bmp.PixelHeight} px · {Path.GetFileName(path)}";
+            ApplyZoomMode();
             Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
         }
         catch (Exception ex)
