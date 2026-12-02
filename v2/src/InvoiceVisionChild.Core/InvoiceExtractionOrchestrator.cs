@@ -243,6 +243,9 @@ public static class InvoiceExtractionOrchestrator
             InvoiceNumber = ReadStr(canon, "invoiceNumber"),
             InvoiceDate = ReadStr(canon, "invoiceDate"),
             PlaceOfSupply = ReadStr(canon, "placeOfSupply"),
+            Irn = ReadStr(canon, "irn"),
+            AckNo = ReadStr(canon, "ackNo"),
+            AckDate = ReadStr(canon, "ackDate"),
             ReverseCharge = ReadBool(canon, "reverseCharge"),
             TaxableTotal = ReadDec(canon, "taxableTotal"),
             DiscountTotal = ReadDec(canon, "discountTotal"),
@@ -289,6 +292,22 @@ public static class InvoiceExtractionOrchestrator
                 .Where(s => s.Length > 0)
                 .ToArray();
             result.QrEvidence = EInvoiceQrDecoder.TryDecode(rawCodes);
+        }
+
+        if (result.QrEvidence is { } qrEv)
+        {
+            if (string.IsNullOrWhiteSpace(result.Irn) && !string.IsNullOrWhiteSpace(qrEv.Irn))
+                result.Irn = qrEv.Irn;
+            if (!string.IsNullOrWhiteSpace(result.Irn) && string.IsNullOrWhiteSpace(qrEv.Irn))
+                qrEv.Irn = result.Irn;
+            if (string.IsNullOrWhiteSpace(result.AckNo) && !string.IsNullOrWhiteSpace(qrEv.AckNo))
+                result.AckNo = qrEv.AckNo;
+            if (!string.IsNullOrWhiteSpace(result.AckNo) && string.IsNullOrWhiteSpace(qrEv.AckNo))
+                qrEv.AckNo = result.AckNo;
+            if (string.IsNullOrWhiteSpace(result.AckDate) && !string.IsNullOrWhiteSpace(qrEv.AckDate))
+                result.AckDate = qrEv.AckDate;
+            if (!string.IsNullOrWhiteSpace(result.AckDate) && string.IsNullOrWhiteSpace(qrEv.AckDate))
+                qrEv.AckDate = result.AckDate;
         }
 
         if (canon.TryGetProperty("rows", out var rowsEl) && rowsEl.ValueKind == JsonValueKind.Array)
@@ -619,6 +638,9 @@ public static class InvoiceExtractionOrchestrator
             ["invoiceNumber"] = current.InvoiceNumber,
             ["invoiceDate"] = current.InvoiceDate,
             ["placeOfSupply"] = current.PlaceOfSupply,
+            ["irn"] = current.Irn,
+            ["ackNo"] = current.AckNo,
+            ["ackDate"] = current.AckDate,
             ["reverseCharge"] = current.ReverseCharge,
             ["taxBasis"] = current.TaxBasis,
             ["invoiceDiscount"] = current.InvoiceDiscount,

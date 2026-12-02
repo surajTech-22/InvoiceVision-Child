@@ -79,6 +79,10 @@ public static class EInvoiceQrDecoder
                 var itemCnt = ReadInt(target, "ItemCnt");
                 var mainHsn = ReadString(target, "MainHsnCode");
                 var irn = ReadString(target, "Irn");
+                var ackNo = ReadString(target, "AckNo");
+                var ackDt = NormalizeDate(ReadString(target, "AckDt"));
+                if (string.IsNullOrWhiteSpace(ackDt))
+                    ackDt = NormalizeDate(ReadString(target, "IrnDt"));
 
                 if (sellerGstin.Length == 0 && docNo.Length == 0 && irn.Length == 0)
                     return null;
@@ -87,6 +91,8 @@ public static class EInvoiceQrDecoder
                 {
                     Detected = true,
                     Irn = irn,
+                    AckNo = ackNo,
+                    AckDate = ackDt,
                     SellerGstin = sellerGstin,
                     BuyerGstin = buyerGstin,
                     DocNo = docNo,

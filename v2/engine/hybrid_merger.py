@@ -2013,6 +2013,64 @@ def _extract_clean_helper_tables(helper_text: str) -> List[str]:
     return tables
 
 
+_FOOTER_TABLE_MARKER_RE = re.compile(
+    r"(?:round\s*[-]?\s*off|net\s+amount\s+payable|net\s+invoice\s+am(?:oun)?t|grand\s+total|"
+    r"scheme\s+discount|total\s+scheme\s+discount|tax\s+summary|hsn\s*/\s*sac\s+summary|"
+    r"hsn[-\s]*wise\s+summary|amount\s+chargeable)",
+    re.IGNORECASE,
+)
+
+
+def _is_footer_or_summary_table(tbl_html: str) -> bool:
+    low = str(tbl_html or "").lower()
+    if not low:
+        return True
+    has_item_hdr = bool(_ITEM_TABLE_HDR_RE.search(tbl_html))
+    has_strong_item_cols = bool(
+        re.search(
+            r"<th[^>]*>[^<]*(?:sr\.?\s*no|sl\.?\s*no|sku\s+desc|description\s+of\s+goods|item\s+name|particulars)[^<]*</th>",
+            tbl_html,
+            re.IGNORECASE,
+        )
+    )
+    if _FOOTER_TABLE_MARKER_RE.search(low) and not has_strong_item_cols:
+        return True
+    if not has_item_hdr:
+        return True
+    return False
+
+
+def _preserve_trailing_footer_rows(target_tbl_html: str, replacement_html: str) -> str:
+    """If an OCR item table also swallowed trailing footer summary rows (Round Off, Net Payable, etc.),
+    preserve those rows cleanly below replacement_html when replacement_html does not already have them."""
+    if not _FOOTER_TABLE_MARKER_RE.search(target_tbl_html):
+        return ""
+    trs = list(re.finditer(r"<tr\b[^>]*>.*?</tr>", target_tbl_html, flags=re.IGNORECASE | re.DOTALL))
+    if not trs:
+        return ""
+    first_footer_idx: Optional[int] = None
+    for idx, m_tr in enumerate(trs):
+        # Never treat the header row itself as footer
+        if idx == 0 and "<th" in m_tr.group(0).lower():
+            continue
+        if _FOOTER_TABLE_MARKER_RE.search(m_tr.group(0)):
+            first_footer_idx = idx
+            break
+    if first_footer_idx is None:
+        return ""
+    rep_low = (replacement_html or "").lower()
+    kept_trs: List[str] = []
+    for m_tr in trs[first_footer_idx:]:
+        row_html = m_tr.group(0).strip()
+        m_kw = _FOOTER_TABLE_MARKER_RE.search(row_html)
+        if m_kw and m_kw.group(0).lower() in rep_low:
+            continue
+        kept_trs.append(row_html)
+    if not kept_trs:
+        return ""
+    return "<table><tbody>\n" + "\n".join(kept_trs) + "\n</tbody></table>"
+
+
 def splice_table_helper_html(base_page_text: str, helper_table_text: str) -> str:
     """Replace only the main item table in Main OCR page text while preserving surrounding headers and footers."""
     base_s = str(base_page_text or "")
@@ -2034,15 +2092,21 @@ def splice_table_helper_html(base_page_text: str, helper_table_text: str) -> str
         joined = "\n\n".join(helper_tables)
         return f"{base_s.rstrip()}\n\n{joined}".strip() if base_s.strip() else joined
 
+    non_footer_matches = [m for m in base_matches if not _is_footer_or_summary_table(m.group(0))]
+    cand_matches = non_footer_matches or base_matches
     target_m = max(
-        base_matches,
+        cand_matches,
         key=lambda m: (
+            1 if not _FOOTER_TABLE_MARKER_RE.search(m.group(0)) else 0,
             1 if _ITEM_TABLE_HDR_RE.search(m.group(0)) else 0,
             len(re.findall(r"<tr\b", m.group(0), flags=re.IGNORECASE)),
             len(m.group(0)),
         ),
     )
     replacement_html = "\n\n".join(helper_tables) if len(base_matches) == 1 else best_helper_tbl
+    preserved_footer_tbl = _preserve_trailing_footer_rows(target_m.group(0), replacement_html)
+    if preserved_footer_tbl:
+        replacement_html = f"{replacement_html}\n\n{preserved_footer_tbl}"
     return f"{base_s[:target_m.start()].rstrip()}\n\n{replacement_html}\n\n{base_s[target_m.end():].lstrip()}".strip()
 
 
@@ -2106,7 +2170,7 @@ def run_primary_table_analyzer_on_pages(
     qr_upi_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run GLM-OCR primary table analyzer + spatial OCR TableRowVerifier across all pages before sub-agents."""
-    from gst_math import audit_invoice_math, math_fitness
+    from gst_math import audit_invoice_math
     from gst_parser import parse_document_text_to_canonical
     from preprocess import crop_table_region
 
@@ -2201,8 +2265,14 @@ def run_primary_table_analyzer_on_pages(
 
     base_bal = bool(base_audit.get("fully_balanced"))
     cand_bal = bool(cand_audit.get("fully_balanced"))
+    base_tot = float(base_canon.get("invoiceTotal") or 0.0)
+    cand_tot = float(cand_canon.get("invoiceTotal") or 0.0)
+    base_ro = abs(float(base_canon.get("roundOff") or 0.0))
+    cand_ro = abs(float(cand_canon.get("roundOff") or 0.0))
+    lost_roundoff_or_total = (base_ro > 0.001 and cand_ro <= 0.001 and cand_tot < base_tot - 0.01) or (base_tot > 0.0 and cand_tot <= 0.0)
     adopt = bool(
         cand_rows > 0
+        and not lost_roundoff_or_total
         and (
             cand_fit >= base_fit
             or (cand_bal and not base_bal)
@@ -2375,6 +2445,12 @@ def apply_table_helper_to_worker_payload(
         cand_fit = math_fitness(cand_canon)
         cand_rows = len(cand_canon.get("rows") or [])
         base_rows = len(base_canon.get("rows") or [])
+        base_tot = float(base_canon.get("invoiceTotal") or 0.0)
+        cand_tot = float(cand_canon.get("invoiceTotal") or 0.0)
+        base_ro = abs(float(base_canon.get("roundOff") or 0.0))
+        cand_ro = abs(float(cand_canon.get("roundOff") or 0.0))
+        if (base_ro > 0.001 and cand_ro <= 0.001 and cand_tot < base_tot - 0.01) or (base_tot > 0.0 and cand_tot <= 0.0):
+            return {"improved": False, "skipped": False, "reason": "lost_footer_roundoff_or_total"}
         improved = bool(
             cand_fit > base_fit
             or (cand_audit.get("fully_balanced") and not base_audit.get("fully_balanced"))

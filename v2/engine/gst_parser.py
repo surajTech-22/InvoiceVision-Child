@@ -2379,6 +2379,74 @@ def extract_place_of_supply(lines: List[str]) -> str:
     return ""
 
 
+def extract_einvoice_details(raw_text: str, qr_einvoice: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
+    """Extract NIC e-Invoice IRN (64-char hex), Ack No, and normalized Ack Date from QR + printed OCR text."""
+    irn = ""
+    ack_no = ""
+    ack_date = ""
+
+    if isinstance(qr_einvoice, dict):
+        qr_irn = re.sub(r"[^0-9a-fA-F]", "", str(qr_einvoice.get("Irn") or qr_einvoice.get("irn") or "")).lower()
+        if re.fullmatch(r"[0-9a-f]{64}", qr_irn):
+            irn = qr_irn
+        qr_ack_no = re.sub(r"[^0-9]", "", str(qr_einvoice.get("AckNo") or qr_einvoice.get("ackNo") or ""))
+        if 10 <= len(qr_ack_no) <= 20:
+            ack_no = qr_ack_no
+        qr_dt = str(qr_einvoice.get("AckDt") or qr_einvoice.get("ackDate") or qr_einvoice.get("IrnDt") or "").strip()
+        if qr_dt:
+            norm_qdt = normalize_date(qr_dt)
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", norm_qdt):
+                ack_date = norm_qdt
+
+    clean_txt = re.sub(r"<[^>]+>", " ", str(raw_text or ""))
+    clean_txt = re.sub(r"\r\n?|\n", " ", clean_txt)
+    clean_txt = re.sub(r"\s+", " ", clean_txt)
+
+    if not irn and clean_txt:
+        for m_irn in re.finditer(r"\bIRN(?:\s*No\.?)?\s*[:\-]?\s*(.+)", clean_txt, re.IGNORECASE):
+            tail = m_irn.group(1).strip()
+            if not tail or re.match(r"^(?:N/?A|NIL|NONE|ACK|DATE)\b", tail, re.IGNORECASE):
+                continue
+            hex_parts: List[str] = []
+            for tok in tail.split():
+                tok_clean = tok.strip(".,;:|()[]")
+                if re.fullmatch(r"[0-9a-fA-F\-]{3,}", tok_clean):
+                    hex_parts.append(re.sub(r"[^0-9a-fA-F]", "", tok_clean).lower())
+                    joined = "".join(hex_parts)
+                    if len(joined) == 64:
+                        if re.search(r"[0-9]", joined) and re.search(r"[a-f]", joined):
+                            irn = joined
+                        break
+                    if len(joined) > 64:
+                        break
+                else:
+                    break
+            if irn:
+                break
+
+    if not ack_no and clean_txt:
+        m_ack = re.search(
+            r"\b(?:Ack(?:nowledgement)?\.?\s*No\.?|IRN\s*Ack\.?\s*No\.?)\s*[:\-]?\s*([0-9]{10,20})\b",
+            clean_txt,
+            re.IGNORECASE,
+        )
+        if m_ack:
+            ack_no = m_ack.group(1).strip()
+
+    if clean_txt:
+        m_dt = re.search(
+            r"\b(?:Ack(?:nowledgement)?\.?\s*Date|IRN\s*Ack\.?\s*Date)\s*[:\-]?\s*([0-9]{1,2}[\-/.\s]+(?:[0-9]{1,2}|[A-Za-z]{3,9})[\-/.\s]+\d{2,4}|[0-9]{4}[\-/]\d{1,2}[\-/]\d{1,2})\b",
+            clean_txt,
+            re.IGNORECASE,
+        )
+        if m_dt:
+            norm_dt = normalize_date(m_dt.group(1).strip())
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", norm_dt):
+                ack_date = norm_dt
+
+    return {"irn": irn, "ackNo": ack_no, "ackDate": ack_date}
+
+
 def detect_document_type(lines: List[str], qr_einvoice: Optional[Dict[str, Any]] = None) -> str:
     doc_typ = str((qr_einvoice or {}).get("DocTyp") or "").strip().upper()
     if doc_typ == "CRN":
@@ -3972,6 +4040,7 @@ def parse_document_text_to_canonical(
         elif abs((computed_no_ro + round_off) - inv_total) > 0.25 and abs((computed_no_ro - round_off) - inv_total) <= 0.25:
             round_off = -round_off
 
+    einv_details = extract_einvoice_details(raw_text, qr_einvoice)
     raw_dict = {
         "seller": {"name": seller_name, "gstin": seller_gstin, "address": seller_address, "pan": seller_pan, "pincode": seller_pincode},
         "buyer": {"name": buyer_name, "gstin": buyer_gstin, "address": buyer_address, "pan": buyer_pan, "pincode": buyer_pincode},
@@ -3979,6 +4048,9 @@ def parse_document_text_to_canonical(
         "invoiceDate": inv_date,
         "documentType": detect_document_type(first_page_lines if len(page_texts) > 1 else plain_lines, qr_einvoice),
         "placeOfSupply": extract_place_of_supply(header_scope_lines),
+        "irn": einv_details["irn"],
+        "ackNo": einv_details["ackNo"],
+        "ackDate": einv_details["ackDate"],
         "reverseCharge": bool(re.search(r"Reverse\s+Charge\s*[:\-]?\s*Yes\b", plain, re.IGNORECASE)),
         "taxBasis": "Inclusive" if table_is_inclusive else "Exclusive",
         "invoiceDiscount": round2(pre_tax_disc),
@@ -4324,6 +4396,13 @@ def normalize_canonical_dict(
     if len(b_pan) != 10 and len(b_gstin) == 15:
         b_pan = b_gstin[2:12]
 
+    einv_norm = extract_einvoice_details(eff_raw_text, qr_einvoice)
+    obj_irn = re.sub(r"[^0-9a-fA-F]", "", str(obj.get("irn") or "")).lower()
+    irn_val = obj_irn if re.fullmatch(r"[0-9a-f]{64}", obj_irn) else einv_norm["irn"]
+    ack_no_val = str(obj.get("ackNo") or "").strip() or einv_norm["ackNo"]
+    ack_dt_raw = str(obj.get("ackDate") or "").strip()
+    ack_dt_val = normalize_date(ack_dt_raw) if ack_dt_raw else einv_norm["ackDate"]
+
     canon = {
         "seller": {"name": seller_name_val, "gstin": s_gstin, "address": s_addr, "pan": s_pan, "pincode": s_pin},
         "buyer": {"name": buyer_name_val, "gstin": b_gstin, "address": b_addr, "pan": b_pan, "pincode": b_pin},
@@ -4331,6 +4410,9 @@ def normalize_canonical_dict(
         "invoiceDate": inv_date,
         "documentType": str(obj.get("documentType") or "Tax Invoice").strip() or "Tax Invoice",
         "placeOfSupply": str(obj.get("placeOfSupply") or "").strip(),
+        "irn": irn_val,
+        "ackNo": ack_no_val,
+        "ackDate": ack_dt_val,
         "reverseCharge": bool(obj.get("reverseCharge", False)),
         "taxBasis": str(obj.get("taxBasis") or ("Inclusive" if raw_meta.get("table_is_incl") else "Exclusive")),
         "invoiceDiscount": round2(clean_num(obj.get("invoiceDiscount"))),

@@ -231,7 +231,15 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
         }
     if agent_name == "qr_authority":
         qr_e = (ctx.qr_info or {}).get("einvoice") or {}
-        exact = [str(x).strip() for x in (qr_e.get("irn") or canon.get("irn"), qr_e.get("ackNo") or canon.get("ackNo")) if str(x or "").strip()]
+        exact = [
+            str(x).strip()
+            for x in (
+                qr_e.get("Irn") or qr_e.get("irn") or canon.get("irn"),
+                qr_e.get("AckNo") or qr_e.get("ackNo") or canon.get("ackNo"),
+                canon.get("ackDate"),
+            )
+            if str(x or "").strip()
+        ]
         return {
             "bandHint": "qr",
             "exactStrings": exact,
@@ -239,6 +247,8 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             "anchorLabels": ["irn", "ack no", "ack date", "e-invoice"],
             "amounts": [],
             "hsnCodes": [],
+            "qrBoxNorm": (ctx.qr_info or {}).get("qr_box_norm"),
+            "qrPageIndex": (ctx.qr_info or {}).get("qr_page_index"),
         }
     return {"bandHint": "auto", "exactStrings": [], "addressSegments": [], "anchorLabels": [], "amounts": [], "hsnCodes": []}
 
@@ -247,9 +257,10 @@ def discover_bill_categories(ctx: InvoiceWorkContext) -> List[str]:
     """Dynamically determine which category sub-agents this specific bill requires."""
     raw = ctx.raw_ocr_text or ""
     low = raw.lower()
+    canon = ctx.canonical or {}
     cats: List[str] = ["supplier_identity", "buyer_direction", "invoice_header"]
 
-    if (ctx.qr_info or {}).get("einvoice") or (ctx.qr_info or {}).get("upi_meta") or "irn" in low:
+    if (ctx.qr_info or {}).get("einvoice") or (ctx.qr_info or {}).get("upi_meta") or canon.get("irn") or "irn" in low:
         cats.append("qr_authority")
 
     if len(ctx.page_texts) > 1 or re.search(r"page\s+\d+\s+of\s+[2-9]", low):
@@ -317,9 +328,13 @@ def _agent_mem_load(ctx: InvoiceWorkContext, agent_name: str, gstin: str) -> Dic
 def _handle_qr_authority(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     qr_einv = (ctx.qr_info or {}).get("einvoice") or {}
     qr_upi = (ctx.qr_info or {}).get("upi_meta") or {}
+    canon = ctx.canonical or {}
     note: Dict[str, Any] = {
         "hasEinvoiceQr": bool(qr_einv),
         "hasUpiQr": bool(qr_upi),
+        "irn": str(canon.get("irn") or qr_einv.get("Irn") or ""),
+        "ackNo": str(canon.get("ackNo") or qr_einv.get("AckNo") or ""),
+        "ackDate": str(canon.get("ackDate") or ""),
         "docNo": str(qr_einv.get("DocNo") or ""),
         "totInvVal": clean_num(qr_einv.get("TotInvVal")),
         "sellerGstin": str(qr_einv.get("SellerGstin") or ""),

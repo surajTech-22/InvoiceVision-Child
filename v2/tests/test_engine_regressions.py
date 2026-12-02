@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.6")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.7")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -1500,6 +1500,7 @@ class EngineRegressionTests(unittest.TestCase):
             self.assertLess(elapsed, 0.2)
             self.assertIn("tableHelperReady", snap)
             self.assertIn("tableHelperDownloading", snap)
+            self.assertEqual(snap.get("schedulerMode"), "role_grouped")
             self.assertTrue(snap["swapping"])
             self.assertEqual(snap["targetRole"], "qwen")
         finally:
@@ -2872,6 +2873,202 @@ Net Amount Payable 7515.00"""
                 self.assertEqual(by_b["totals_words"]["zoneMethod"], "heuristic_fallback")
             finally:
                 region_locator._detect_word_boxes = orig_detect
+
+    def test_v2107_roundoff_splice_and_primary_analyzer_no_importerror(self) -> None:
+        import json
+        from unittest import mock
+        import batch_manager
+        import hybrid_merger
+
+        # 1. Footer table with Round Off 0.25 & Net Amount Payable 7515.00 must NEVER be overwritten
+        item_tbl = "<table><thead><tr><th>Sr. No.</th><th>SKU Description</th><th>Taxable Value</th><th>Net Amount</th></tr></thead><tbody><tr><td>1</td><td>CDC 100 NF</td><td>2207.06</td><td>2317.42</td></tr></tbody></table>"
+        footer_tbl = "<table><tbody><tr><td>Net Invoice Amount</td><td>7514.75</td></tr><tr><td>Round Off</td><td>0.25</td></tr><tr><td>Net Amount Payable</td><td>7515.00</td></tr></tbody></table>"
+        base_page = f"Header text\n\n{item_tbl}\n\n{footer_tbl}\n\nSignature"
+        helper_tbl = "<table><thead><tr><th>Sr. No.</th><th>SKU Description</th><th>Taxable Value</th><th>Net Amount</th></tr></thead><tbody><tr><td>1</td><td>CDC 100 NF</td><td>2207.06</td><td>2317.42</td></tr><tr><td>2</td><td>SF 11+2</td><td>2680.75</td><td>2814.79</td></tr></tbody></table>"
+        spliced = hybrid_merger.splice_table_helper_html(base_page, helper_tbl)
+        self.assertIn("Round Off", spliced)
+        self.assertIn("7515.00", spliced)
+        self.assertIn("2814.79", spliced)
+
+        # Also preserve trailing footer rows embedded inside a single item table
+        combined_tbl = "<table><thead><tr><th>Sr. No.</th><th>SKU Description</th><th>Taxable</th></tr></thead><tbody><tr><td>1</td><td>ITEM A</td><td>100.00</td></tr><tr><td>Round Off</td><td></td><td>0.25</td></tr><tr><td>Net Amount Payable</td><td></td><td>105.00</td></tr></tbody></table>"
+        spliced_single = hybrid_merger.splice_table_helper_html(combined_tbl, helper_tbl)
+        self.assertIn("Round Off", spliced_single)
+        self.assertIn("105.00", spliced_single)
+
+        # 2. run_primary_table_analyzer_on_pages must not raise ImportError on math_fitness
+        class _FakeSrv:
+            def chat_image_stream(self, *args, **kwargs):
+                return {"text": helper_tbl}
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            from PIL import Image
+            img_p = td_p / "p1.png"
+            Image.new("RGB", (400, 600), "white").save(img_p)
+            res = hybrid_merger.run_primary_table_analyzer_on_pages(
+                p2_paths=[img_p],
+                page_texts=[base_page],
+                work_dir=td_p / "work",
+                server_session=_FakeSrv(),
+            )
+            self.assertTrue(res.get("ran"))
+
+            # 3. _table_one_job caches sidecar even when adopted=False
+            mgr = batch_manager.ManagerAgent(
+                llama_server=td_p / "llama-server.exe",
+                lighton_model=td_p / "LightOnOCR-2-1B-Q8_0.gguf",
+                lighton_mmproj=td_p / "mmproj.gguf",
+                paddlex_cache=td_p / "pdx",
+                cache_dir=td_p / "cache",
+                threads=4,
+            )
+            try:
+                job = batch_manager.BatchJob(
+                    invoice_id="TEST-SIDE-1",
+                    input_paths=[img_p],
+                    output_path=td_p / "out.json",
+                    work_dir=td_p / "work2",
+                    mode="hybrid",
+                )
+                pkt = {
+                    "job": job,
+                    "p2_paths": [img_p],
+                    "page_shas": ["abc12345def"],
+                    "page_texts": [base_page],
+                    "combined_ocr": base_page,
+                    "has_cached_override": False,
+                    "cache_hit": False,
+                    "qr_info": {},
+                    "document_index": {},
+                }
+                while not mgr._q_dispatch.empty():
+                    mgr._q_dispatch.get_nowait()
+                fake_no_adopt = {"ran": True, "adopted": False, "changed_pages": 0, "page_texts": [base_page], "verifier_reports": [{"pageIndex": 0, "status": "ok"}], "reason": "kept_lighton_base"}
+                with mock.patch.object(batch_manager, "get_remote_gpu_config", return_value={"url": "http://127.0.0.1:8081", "apiKey": "", "health": {"tableHelperReady": True, "coResidencyEnabled": True}}):
+                    with mock.patch.object(batch_manager, "RemoteLlamaSession", return_value=mock.MagicMock()):
+                        with mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages", return_value=fake_no_adopt):
+                            mgr._table_one_job(pkt)
+                mgr._q_dispatch.get(timeout=1.0)
+                sidecars = list((td_p / "cache" / "ocr_cache").glob("*_tbl_v2107.json"))
+                self.assertEqual(len(sidecars), 1)
+                sc_data = json.loads(sidecars[0].read_text(encoding="utf-8"))
+                self.assertFalse(sc_data["adopted"])
+            finally:
+                mgr.shutdown()
+
+    def test_v2107_einvoice_irn_ack_extraction_and_page2_roundoff_box(self) -> None:
+        import re
+        from gst_parser import extract_einvoice_details, parse_document_text_to_canonical
+        import region_locator
+
+        raw_tally = """
+        e-Invoice
+        <td>IRN : 532957155a3992bcc-<br>dae178b2d2224add6-de063feac9ebba7afd-9578604a0395<br>Ack No. : 112632873254738<br>Ack Date: 8-Oct-26</td>
+        """
+        det = extract_einvoice_details(raw_tally)
+        self.assertEqual(det["irn"], "532957155a3992bccdae178b2d2224add6de063feac9ebba7afd9578604a0395")
+        self.assertEqual(det["ackNo"], "112632873254738")
+        self.assertEqual(det["ackDate"], "2026-10-08")
+
+        det_na = extract_einvoice_details("IRN No: NA\nAck.No :\nIRN :")
+        self.assertEqual(det_na["irn"], "")
+        self.assertEqual(det_na["ackNo"], "")
+
+        canon = parse_document_text_to_canonical(raw_tally)
+        self.assertEqual(canon["irn"], det["irn"])
+        self.assertEqual(canon["ackNo"], "112632873254738")
+        self.assertEqual(canon["ackDate"], "2026-10-08")
+
+        # Page 2 tilted Round Off split across 2 vertical lines inside primaryTableBox
+        def rbox(t, u1, v1, u2, v2):
+            return {
+                "text": t,
+                "low": t.lower(),
+                "norm": re.sub(r"[^a-z0-9]", "", t.lower()),
+                "x1": u1, "y1": v1, "x2": u2, "y2": v2,
+                "u1": u1, "v1": v1, "u2": u2, "v2": v2,
+                "uc": 0.5 * (u1 + u2), "vc": 0.5 * (v1 + v2),
+            }
+
+        hdr = [rbox("Description of Goods", 0.06, 0.34, 0.37, 0.39), rbox("Rate per Amount", 0.64, 0.375, 0.89, 0.423)]
+        ro_lbl = rbox("Round Off", 0.11, 0.407, 0.29, 0.445)
+        ro_amt = rbox("0.08", 0.835, 0.447, 0.907, 0.478)
+        tot_lbl = rbox("Total", 0.11, 0.48, 0.20, 0.51)
+        tot_amt = rbox("48,000.00", 0.80, 0.48, 0.91, 0.51)
+        pg2 = {
+            "pageIndex": 1,
+            "orient": "0",
+            "readingBoxes": hdr + [ro_lbl, ro_amt, tot_lbl, tot_amt],
+            "lines": [
+                {"v1": 0.34, "v2": 0.423, "vc": 0.381, "text": "Description of Goods Rate per Amount", "low": "description of goods rate per amount", "norm": "descriptionofgoodsrateperamount", "boxes": hdr},
+                {"v1": 0.407, "v2": 0.445, "vc": 0.426, "text": "Round Off", "low": "round off", "norm": "roundoff", "boxes": [ro_lbl]},
+                {"v1": 0.447, "v2": 0.478, "vc": 0.462, "text": "0.08", "low": "0.08", "norm": "008", "boxes": [ro_amt]},
+                {"v1": 0.48, "v2": 0.51, "vc": 0.495, "text": "Total 48,000.00", "low": "total 48,000.00", "norm": "total4800000", "boxes": [tot_lbl, tot_amt]},
+            ],
+            "primaryTableBox": (0.049, 0.2989, 0.903, 0.452),
+            "secondaryTableBox": None,
+        }
+        disc_res = region_locator._locate_footer_discount_box(pg2, {"roundOff": 0.08, "invoiceDiscount": 0.0})
+        self.assertIsNotNone(disc_res)
+        self.assertGreaterEqual(disc_res[0][2], 0.88)
+
+        irn_b = rbox("IRN : 532957155a3992bccdae178b2d2224add6de063feac9ebba7afd9578604a0395", 0.06, 0.27, 0.45, 0.31)
+        ack_b = rbox("Ack No. : 112632873254738", 0.06, 0.32, 0.35, 0.35)
+        pg_irn = {"pageIndex": 0, "readingBoxes": [irn_b, ack_b]}
+        qr_txt_uv = region_locator._locate_qr_authority_text_box(pg_irn, {"irn": det["irn"], "ackNo": "112632873254738"})
+        self.assertIsNotNone(qr_txt_uv)
+
+    def test_v2107_gpu_role_scheduler_grouping_and_fairness(self) -> None:
+        import gpu_worker_server
+        import threading
+        import time
+
+        sched = gpu_worker_server._GpuRoleScheduler(initial_group="small", max_group_streak=3)
+        order = []
+        lock = threading.Lock()
+        first_entered = threading.Event()
+        release_first = threading.Event()
+
+        def run_first():
+            with sched.slot("ocr"):
+                with lock:
+                    order.append("ocr_0")
+                first_entered.set()
+                release_first.wait(timeout=2.0)
+
+        t0 = threading.Thread(target=run_first)
+        t0.start()
+        self.assertTrue(first_entered.wait(timeout=1.0))
+
+        threads = []
+        # Enqueue qwen first while ocr_0 is busy, then enqueue two more small requests
+        def make_worker(tag, role):
+            def _w():
+                with sched.slot(role):
+                    time.sleep(0.01)
+                    with lock:
+                        order.append(tag)
+            return threading.Thread(target=_w)
+
+        tq = make_worker("qwen_1", "qwen")
+        t_th1 = make_worker("th_1", "table_helper")
+        t_ocr2 = make_worker("ocr_2", "ocr")
+        t_ocr3 = make_worker("ocr_3", "ocr")
+        tq.start()
+        time.sleep(0.02)
+        t_th1.start()
+        t_ocr2.start()
+        t_ocr3.start()
+        time.sleep(0.02)
+
+        release_first.set()
+        for t in (t0, tq, t_th1, t_ocr2, t_ocr3):
+            t.join(timeout=3.0)
+
+        # ocr_0 ran (streak=1), then th_1 and ocr_2 ran BEFORE qwen_1 (streak reached 3), then qwen_1 ran (no starvation!)
+        self.assertEqual(order[:4], ["ocr_0", "th_1", "ocr_2", "qwen_1"])
+        self.assertIn("ocr_3", order)
 
 
 if __name__ == "__main__":

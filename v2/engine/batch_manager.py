@@ -762,11 +762,24 @@ class ManagerAgent:
                 sidecar_path: Optional[Path] = None
                 if len(page_shas) == len(p2_paths) and page_shas:
                     tbl_key = hashlib.sha256(("|".join(page_shas)).encode("utf-8")).hexdigest()[:24]
-                    sidecar_path = self.ocr_cache_dir / f"{tbl_key}_tbl_v2106.json"
+                    sidecar_path = self.ocr_cache_dir / f"{tbl_key}_tbl_v2107.json"
                 if pkt.get("cache_hit") and sidecar_path is not None and sidecar_path.is_file():
                     try:
                         sc = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                        sc_adopted = bool(sc.get("adopted", True))
                         sc_pages = sc.get("page_texts")
+                        if not sc_adopted:
+                            pkt["table_verifier_reports"] = list(sc.get("verifier_reports") or [])
+                            pkt["table_analyzer_ran"] = True
+                            self.tracker.record_child_agent(
+                                job.invoice_id,
+                                "TABLE_ANALYZER",
+                                "glm_primary_table_cache",
+                                0.0,
+                                detail={"cacheHit": True, "adopted": False},
+                            )
+                            self._q_dispatch.put(pkt)
+                            return
                         if isinstance(sc_pages, list) and len(sc_pages) == len(page_texts):
                             pkt["page_texts"] = [str(x or "") for x in sc_pages]
                             pkt["combined_ocr"] = "\n\n<!-- PAGE BREAK -->\n\n".join(pkt["page_texts"])
@@ -806,33 +819,35 @@ class ManagerAgent:
                             client_gstin=job.client_gstin,
                             direction=job.direction,
                             qr_einvoice=qr_info.get("einvoice"),
-                            qr_upi_meta=qr_info.get("upi"),
+                            qr_upi_meta=qr_info.get("upi_meta"),
                         ),
                     )
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     if isinstance(th_res, dict) and th_res.get("ran"):
                         pkt["table_analyzer_ran"] = True
                         pkt["table_verifier_reports"] = list(th_res.get("verifier_reports") or [])
-                        if th_res.get("adopted") and isinstance(th_res.get("page_texts"), list):
+                        sc_adopted = bool(th_res.get("adopted")) and isinstance(th_res.get("page_texts"), list)
+                        if sc_adopted:
                             pkt["page_texts"] = th_res["page_texts"]
                             pkt["combined_ocr"] = "\n\n<!-- PAGE BREAK -->\n\n".join(th_res["page_texts"])
-                            if sidecar_path is not None:
-                                try:
-                                    sidecar_path.parent.mkdir(parents=True, exist_ok=True)
-                                    tmp_sc = sidecar_path.with_suffix(".tmp")
-                                    tmp_sc.write_text(
-                                        json.dumps(
-                                            {
-                                                "page_texts": th_res["page_texts"],
-                                                "verifier_reports": pkt["table_verifier_reports"],
-                                            },
-                                            ensure_ascii=False,
-                                        ),
-                                        encoding="utf-8",
-                                    )
-                                    os.replace(tmp_sc, sidecar_path)
-                                except Exception:
-                                    pass
+                        if sidecar_path is not None:
+                            try:
+                                sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+                                tmp_sc = sidecar_path.with_suffix(".tmp")
+                                tmp_sc.write_text(
+                                    json.dumps(
+                                        {
+                                            "adopted": sc_adopted,
+                                            "page_texts": th_res["page_texts"] if sc_adopted else None,
+                                            "verifier_reports": pkt["table_verifier_reports"],
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                    encoding="utf-8",
+                                )
+                                os.replace(tmp_sc, sidecar_path)
+                            except Exception:
+                                pass
                         self.tracker.record_child_agent(
                             job.invoice_id,
                             "TABLE_ANALYZER",
@@ -1053,6 +1068,19 @@ class ManagerAgent:
                         )
                         issues_low = " ".join(audit.get("blocking_issues") or []).lower()
                         raw_low = (ctx.raw_ocr_text or "").lower()
+                        page_shas = list(pkt.get("page_shas") or [])
+                        if (
+                            len(page_shas) == 1
+                            and len(ctx.page_texts) == 1
+                            and str(ctx.page_texts[0] or "").strip()
+                            and len(ctx.canonical.get("rows") or []) >= 1
+                            and float(ctx.canonical.get("invoiceTotal") or 0.0) > 0.0
+                            and (audit.get("fully_balanced") or not audit.get("truncated"))
+                        ):
+                            try:
+                                self._write_ocr_cache(page_shas[0], ctx.page_texts[0], "band_recovered", False)
+                            except Exception:
+                                pass
 
                 # Verify whole-rupee Net Payable box via bottom 28% strip if Amount-in-Words is exact whole rupees
                 # while extracted invoiceTotal kept paise and no explicit Round Off line was detected.
@@ -1256,6 +1284,7 @@ class ManagerAgent:
                 "passCount": ctx.pass_no,
                 "cacheHit": bool(pkt.get("cache_hit")),
                 "tableAnalyzerRan": bool(pkt.get("table_analyzer_ran")),
+                "tableAnalyzerError": str(pkt.get("table_analyzer_error") or ""),
                 "tableVerifierReports": pkt.get("table_verifier_reports") or [],
                 "finishReasons": pkt.get("finish_reasons", []),
                 "savedAgentMemories": saved_agents,

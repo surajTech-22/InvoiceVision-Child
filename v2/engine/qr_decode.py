@@ -80,32 +80,83 @@ def parse_einvoice_jwt(raw_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _scan_array(img_bgr: np.ndarray, qr_det: cv2.QRCodeDetector, use_cv2: bool = True) -> List[str]:
-    found: List[str] = []
+def _scan_array_with_boxes(
+    img_bgr: np.ndarray,
+    qr_det: cv2.QRCodeDetector,
+    use_cv2: bool = True,
+) -> List[tuple[str, Optional[tuple[float, float, float, float]]]]:
+    """Return list of (decoded_text, norm_box_in_img_bgr) pairs."""
+    found: List[tuple[str, Optional[tuple[float, float, float, float]]]] = []
+    h, w = img_bgr.shape[:2]
     try:
         for res in zxingcpp.read_barcodes(img_bgr, try_rotate=True, try_downscale=True):
-            if res.text:
-                found.append(res.text)
+            if not res.text:
+                continue
+            box_norm: Optional[tuple[float, float, float, float]] = None
+            try:
+                pos = res.position
+                xs = [
+                    float(pos.top_left.x) / max(1, w),
+                    float(pos.top_right.x) / max(1, w),
+                    float(pos.bottom_right.x) / max(1, w),
+                    float(pos.bottom_left.x) / max(1, w),
+                ]
+                ys = [
+                    float(pos.top_left.y) / max(1, h),
+                    float(pos.top_right.y) / max(1, h),
+                    float(pos.bottom_right.y) / max(1, h),
+                    float(pos.bottom_left.y) / max(1, h),
+                ]
+                bx1, by1 = max(0.0, min(xs)), max(0.0, min(ys))
+                bx2, by2 = min(1.0, max(xs)), min(1.0, max(ys))
+                if bx2 > bx1 + 0.005 and by2 > by1 + 0.005:
+                    box_norm = (round(bx1, 4), round(by1, 4), round(bx2, 4), round(by2, 4))
+            except Exception:
+                box_norm = None
+            found.append((res.text, box_norm))
     except Exception:
         pass
     if not use_cv2 or found:
         return found
     try:
-        ok, decoded_info, _, _ = qr_det.detectAndDecodeMulti(img_bgr)
+        ok, decoded_info, pts, _ = qr_det.detectAndDecodeMulti(img_bgr)
         if ok and decoded_info is not None:
-            for item in decoded_info:
-                if item:
-                    found.append(item)
+            for idx_d, item in enumerate(decoded_info):
+                if not item:
+                    continue
+                box_norm = None
+                try:
+                    if pts is not None and idx_d < len(pts):
+                        poly = pts[idx_d]
+                        xs = [float(p[0]) / max(1, w) for p in poly]
+                        ys = [float(p[1]) / max(1, h) for p in poly]
+                        box_norm = (round(max(0.0, min(xs)), 4), round(max(0.0, min(ys)), 4), round(min(1.0, max(xs)), 4), round(min(1.0, max(ys)), 4))
+                except Exception:
+                    box_norm = None
+                found.append((item, box_norm))
     except Exception:
         pass
     if not found:
         try:
-            val, _, _ = qr_det.detectAndDecode(img_bgr)
+            val, poly, _ = qr_det.detectAndDecode(img_bgr)
             if val:
-                found.append(val)
+                box_norm = None
+                try:
+                    if poly is not None and len(poly) > 0:
+                        arr_pts = poly[0] if len(poly.shape) == 3 else poly
+                        xs = [float(p[0]) / max(1, w) for p in arr_pts]
+                        ys = [float(p[1]) / max(1, h) for p in arr_pts]
+                        box_norm = (round(max(0.0, min(xs)), 4), round(max(0.0, min(ys)), 4), round(min(1.0, max(xs)), 4), round(min(1.0, max(ys)), 4))
+                except Exception:
+                    box_norm = None
+                found.append((val, box_norm))
         except Exception:
             pass
     return found
+
+
+def _scan_array(img_bgr: np.ndarray, qr_det: cv2.QRCodeDetector, use_cv2: bool = True) -> List[str]:
+    return [txt for txt, _ in _scan_array_with_boxes(img_bgr, qr_det, use_cv2=use_cv2)]
 
 
 def _prep_variants(crop_bgr: np.ndarray, heavy: bool = False) -> List[tuple]:
@@ -117,7 +168,7 @@ def _prep_variants(crop_bgr: np.ndarray, heavy: bool = False) -> List[tuple]:
     if heavy:
         _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         out.append(("otsu", cv2.cvtColor(otsu, cv2.COLOR_GRAY2BGR)))
-        if max(h, w) < 1800:
+        if max(h, w) <= 2200:
             up2 = cv2.resize(crop_bgr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
             out.append(("up2", up2))
             up2_gray = cv2.cvtColor(up2, cv2.COLOR_BGR2GRAY)
@@ -129,6 +180,7 @@ def _prep_variants(crop_bgr: np.ndarray, heavy: bool = False) -> List[tuple]:
 def _decode_single(image_path: str) -> Dict[str, Any]:
     pil_img = ImageOps.exif_transpose(Image.open(image_path)).convert("RGB")
     img_bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+    full_h, full_w = img_bgr.shape[:2]
 
     state_lock = threading.Lock()
     stop_event = threading.Event()
@@ -138,18 +190,34 @@ def _decode_single(image_path: str) -> Dict[str, Any]:
     upi_codes: List[str] = []
     upi_meta: Optional[Dict[str, Any]] = None
     decode_pass = None
+    qr_box_norm: Optional[List[float]] = None
 
-    def try_region(region_name: str, region_bgr: np.ndarray, heavy: bool = False) -> bool:
-        nonlocal einvoice, upi_meta, decode_pass
+    def try_region(
+        region_name: str,
+        region_bgr: np.ndarray,
+        heavy: bool = False,
+        roi_frac: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
+    ) -> bool:
+        nonlocal einvoice, upi_meta, decode_pass, qr_box_norm
         if stop_event.is_set():
             return False
         qr_det = cv2.QRCodeDetector()
+        rx1, ry1, rx2, ry2 = roi_frac
         for vname, var in _prep_variants(region_bgr, heavy=heavy):
             if stop_event.is_set():
                 return False
-            texts = _scan_array(var, qr_det, use_cv2=(not heavy))
-            for t in texts:
+            hits = _scan_array_with_boxes(var, qr_det, use_cv2=(not heavy))
+            for t, local_box in hits:
                 parsed = parse_einvoice_jwt(t)
+                mapped_box: Optional[List[float]] = None
+                if local_box is not None:
+                    lx1, ly1, lx2, ly2 = local_box
+                    mapped_box = [
+                        round(max(0.0, min(1.0, rx1 + lx1 * (rx2 - rx1))), 4),
+                        round(max(0.0, min(1.0, ry1 + ly1 * (ry2 - ry1))), 4),
+                        round(max(0.0, min(1.0, rx1 + lx2 * (rx2 - rx1))), 4),
+                        round(max(0.0, min(1.0, ry1 + ly2 * (ry2 - ry1))), 4),
+                    ]
                 with state_lock:
                     if t not in seen_texts:
                         seen_texts.add(t)
@@ -161,27 +229,31 @@ def _decode_single(image_path: str) -> Dict[str, Any]:
                     if parsed and einvoice is None:
                         einvoice = parsed
                         decode_pass = f"{region_name}:{vname}"
+                        if mapped_box is not None:
+                            qr_box_norm = mapped_box
                         stop_event.set()
                         return True
         return False
 
     # Fast path: zxingcpp.read_barcodes(try_rotate=True) natively checks 0/90/180/270 in C++
-    if not try_region("full_rot0", img_bgr, heavy=False):
-        h, w = img_bgr.shape[:2]
-        # Wave 1: lightweight quadrant scan across natural orientation (all 4 angles handled by try_rotate=True)
+    if not try_region("full_rot0", img_bgr, heavy=False, roi_frac=(0.0, 0.0, 1.0, 1.0)):
+        h, w = full_h, full_w
+        # Wave 1: lightweight quadrant + top strip scan across natural orientation
         quads = [
-            ("quad_tr", img_bgr[0:int(h * 0.50), int(w * 0.50):w]),
-            ("quad_br", img_bgr[int(h * 0.50):h, int(w * 0.50):w]),
-            ("quad_tl", img_bgr[0:int(h * 0.50), 0:int(w * 0.50)]),
-            ("quad_bl", img_bgr[int(h * 0.50):h, 0:int(w * 0.50)]),
-            ("quad_mid_r", img_bgr[int(h * 0.15):int(h * 0.65), int(w * 0.45):w]),
+            ("quad_tr", img_bgr[0:int(h * 0.50), int(w * 0.50):w], (0.50, 0.0, 1.0, 0.50)),
+            ("quad_br", img_bgr[int(h * 0.50):h, int(w * 0.50):w], (0.50, 0.50, 1.0, 1.0)),
+            ("quad_tl", img_bgr[0:int(h * 0.50), 0:int(w * 0.50)], (0.0, 0.0, 0.50, 0.50)),
+            ("quad_bl", img_bgr[int(h * 0.50):h, 0:int(w * 0.50)], (0.0, 0.50, 0.50, 1.0)),
+            ("quad_mid_r", img_bgr[int(h * 0.15):int(h * 0.65), int(w * 0.45):w], (0.45, 0.15, 1.0, 0.65)),
+            ("top_50", img_bgr[0:int(h * 0.50), 0:w], (0.0, 0.0, 1.0, 0.50)),
         ]
-        with ThreadPoolExecutor(max_workers=5, thread_name_prefix="QRChild") as pool:
-            for f in [pool.submit(try_region, rn, reg, False) for rn, reg in quads]:
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="QRChild") as pool:
+            for f in [pool.submit(try_region, rn, reg, False, rf) for rn, reg, rf in quads]:
                 f.result()
             if not stop_event.is_set():
-                # Wave 2: upscaled/otsu zxingcpp pass on corner quadrants
-                for f in [pool.submit(try_region, rn, reg, True) for rn, reg in quads[:4]]:
+                # Wave 2: upscaled/otsu zxingcpp pass on top header strip and corner quadrants
+                heavy_rois = [quads[5], quads[0], quads[2], quads[1], quads[3]]
+                for f in [pool.submit(try_region, rn, reg, True, rf) for rn, reg, rf in heavy_rois]:
                     f.result()
             if not stop_event.is_set() and "zxingcpp" not in globals():
                 # Wave 3: rotated quadrants fallback ONLY when zxingcpp native try_rotate is unavailable
@@ -207,6 +279,7 @@ def _decode_single(image_path: str) -> Dict[str, Any]:
         "upi_meta": upi_meta,
         "einvoice": einvoice,
         "decode_pass": decode_pass,
+        "qr_box_norm": qr_box_norm,
     }
 
 
@@ -222,7 +295,9 @@ def decode_qr_from_image(image_path: str, extra_paths: Optional[List[str]] = Non
     einvoice: Optional[Dict[str, Any]] = None
     upi_meta: Optional[Dict[str, Any]] = None
     decode_pass = None
-    for r in results:
+    qr_box_norm: Optional[List[float]] = None
+    qr_page_index: Optional[int] = None
+    for p_idx, r in enumerate(results):
         for code in r["raw_codes"]:
             if code not in all_raw:
                 all_raw.append(code)
@@ -234,6 +309,8 @@ def decode_qr_from_image(image_path: str, extra_paths: Optional[List[str]] = Non
         if r["einvoice"] and einvoice is None:
             einvoice = r["einvoice"]
             decode_pass = r["decode_pass"]
+            qr_box_norm = r.get("qr_box_norm")
+            qr_page_index = p_idx
     return {
         "image": os.path.basename(image_path),
         "einvoice_found": einvoice is not None,
@@ -243,4 +320,6 @@ def decode_qr_from_image(image_path: str, extra_paths: Optional[List[str]] = Non
         "raw_codes": all_raw,
         "upi_ignored_count": len(all_upi),
         "other_qr_count": max(0, len(all_raw) - len(all_upi) - (1 if einvoice else 0)),
+        "qr_box_norm": qr_box_norm,
+        "qr_page_index": qr_page_index,
     }

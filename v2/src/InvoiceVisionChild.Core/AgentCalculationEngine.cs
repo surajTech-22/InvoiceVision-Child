@@ -524,15 +524,32 @@ public static class AgentCalculationEngine
                 {
                     var totalOk = qr.TotalValue <= 0m || Math.Abs(qr.TotalValue - result.InvoiceTotal) <= 1.00m;
                     var sgOk = string.IsNullOrWhiteSpace(qr.SellerGstin) || qr.SellerGstin.Equals(result.Seller.Gstin, StringComparison.OrdinalIgnoreCase);
+                    var irnEff = !string.IsNullOrWhiteSpace(result.Irn) ? result.Irn : qr.Irn;
+                    var ackNoEff = !string.IsNullOrWhiteSpace(result.AckNo) ? result.AckNo : qr.AckNo;
+                    var ackDateEff = !string.IsNullOrWhiteSpace(result.AckDate) ? result.AckDate : qr.AckDate;
                     box.Passed = totalOk && sgOk;
                     box.Summary = $"QR Detected · Doc={qr.DocNo} · Total={qr.TotalValue:N2}";
                     box.IssueText = !totalOk ? $"QR total {qr.TotalValue:N2} != {result.InvoiceTotal:N2}" : (!sgOk ? $"QR Seller {qr.SellerGstin} != {result.Seller.Gstin}" : string.Empty);
-                    box.FormulaText = $"IRN={qr.Irn}\nSellerGSTIN={qr.SellerGstin} | BuyerGSTIN={qr.BuyerGstin} | DocNo={qr.DocNo} | DocDate={qr.DocDate} | Total={qr.TotalValue:N2} | ItemCount={qr.ItemCount}";
+                    box.FormulaText = $"IRN={irnEff}\nAckNo={ackNoEff} | AckDate={ackDateEff}\nSellerGSTIN={qr.SellerGstin} | BuyerGSTIN={qr.BuyerGstin} | DocNo={qr.DocNo} | DocDate={qr.DocDate} | Total={qr.TotalValue:N2} | ItemCount={qr.ItemCount}";
                     box.Properties["detected"] = "true";
+                    box.Properties["irn"] = irnEff;
+                    box.Properties["ackNo"] = ackNoEff;
+                    box.Properties["ackDate"] = ackDateEff;
                     box.Properties["qrTotal"] = qr.TotalValue.ToString("0.00", inv);
                     box.Properties["qrSellerGstin"] = qr.SellerGstin;
                     box.Properties["qrBuyerGstin"] = qr.BuyerGstin;
                     box.Properties["qrDocNo"] = qr.DocNo;
+                }
+                else if (!string.IsNullOrWhiteSpace(result.Irn))
+                {
+                    box.Passed = true;
+                    box.Summary = $"e-Invoice IRN: {result.Irn[..Math.Min(12, result.Irn.Length)]}..." + (string.IsNullOrWhiteSpace(result.AckNo) ? string.Empty : $" · Ack# {result.AckNo}");
+                    box.IssueText = string.Empty;
+                    box.FormulaText = $"IRN={result.Irn}\nAckNo={result.AckNo} | AckDate={result.AckDate} (extracted from printed e-Invoice header)";
+                    box.Properties["detected"] = "false";
+                    box.Properties["irn"] = result.Irn;
+                    box.Properties["ackNo"] = result.AckNo;
+                    box.Properties["ackDate"] = result.AckDate;
                 }
                 else
                 {

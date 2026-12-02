@@ -281,9 +281,21 @@ public partial class MainWindow
             else if (name is "qr_authority" or "qr_cross_check")
             {
                 AgentQrPropsPanel.Visibility = Visibility.Visible;
-                AgentQrSummaryText.Text = _currentResult.QrEvidence is { Detected: true } qr
-                    ? $"QR Seller: {qr.SellerGstin} | Buyer: {qr.BuyerGstin} | Doc: {qr.DocNo} | Date: {qr.DocDate} | Total: {qr.TotalValue:N2}"
-                    : "No e-Invoice QR detected on the current image.";
+                if (_currentResult.QrEvidence is { Detected: true } qr)
+                {
+                    var irnEff = !string.IsNullOrWhiteSpace(_currentResult.Irn) ? _currentResult.Irn : qr.Irn;
+                    var ackNoEff = !string.IsNullOrWhiteSpace(_currentResult.AckNo) ? _currentResult.AckNo : qr.AckNo;
+                    var ackDtEff = !string.IsNullOrWhiteSpace(_currentResult.AckDate) ? _currentResult.AckDate : qr.AckDate;
+                    AgentQrSummaryText.Text = $"IRN: {irnEff}\nAck No: {ackNoEff} | Ack Date: {ackDtEff} | QR Doc: {qr.DocNo} | Total: {qr.TotalValue:N2}";
+                }
+                else if (!string.IsNullOrWhiteSpace(_currentResult.Irn))
+                {
+                    AgentQrSummaryText.Text = $"IRN: {_currentResult.Irn}\nAck No: {_currentResult.AckNo} | Ack Date: {_currentResult.AckDate}";
+                }
+                else
+                {
+                    AgentQrSummaryText.Text = "No e-Invoice QR or IRN detected on the current image.";
+                }
             }
         }
         finally

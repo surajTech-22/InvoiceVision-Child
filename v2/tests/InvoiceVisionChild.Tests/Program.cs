@@ -840,5 +840,34 @@ internal static class Program
             "Real provenance fields must be preserved without overwriting");
         Check(liBox.DetectedOrientationDeg == 270, "DetectedOrientationDeg must round-trip cleanly");
         Check(!qrBox.HasRegion && qrBox.ExtractedBy == "Not Detected", "Absent QR must stay HasRegion=false and Not Detected");
+
+        // 6. e-Invoice IRN, AckNo, and AckDate map cleanly both from QR+OCR and from OCR fallback alone
+        var ocrOnlyIrnJson = JsonSerializer.Serialize(new
+        {
+            engineUsed = "LightOnOCR-2-1B-P2",
+            elapsedSec = 1.9,
+            qrInfo = new { },
+            canonical = new
+            {
+                documentType = "Tax Invoice",
+                invoiceNumber = "CF/26-27/1681",
+                invoiceDate = "2026-10-09",
+                irn = "08e18bddcda8294c0a2dc5122dbd5c5b05e2ba37246e3cb53e8726529a2e91a1",
+                ackNo = "112632897763375",
+                ackDate = "2026-10-09",
+                taxBasis = "Inclusive",
+                seller = new { name = "NILGIRI COFFEE", gstin = seller },
+                buyer = new { name = "BALAJI", gstin = buyer },
+                taxableTotal = 100m,
+                invoiceTotal = 100m,
+                rows = new[] { new { description = "COFFEE", hsnSac = "090111", taxable = 100m, gstRate = 0m, lineTotal = 100m } }
+            }
+        });
+        var einvOcrOnly = InvoiceExtractionOrchestrator.ConvertWorkerPayloadToResult(ocrOnlyIrnJson, new InvoiceExtractionRequest { ClientGstin = buyer }, []);
+        AgentCalculationEngine.BuildOrRefreshAgentViews(einvOcrOnly);
+        Check(einvOcrOnly.Irn == "08e18bddcda8294c0a2dc5122dbd5c5b05e2ba37246e3cb53e8726529a2e91a1", "Top-level OCR-only IRN must round-trip");
+        Check(einvOcrOnly.AckNo == "112632897763375" && einvOcrOnly.AckDate == "2026-10-09", "AckNo and AckDate must round-trip");
+        var qrAgentOcrOnly = einvOcrOnly.AgentRegions.First(r => r.AgentName == "qr_authority");
+        Check(qrAgentOcrOnly.Properties.TryGetValue("irn", out var propIrn) && propIrn == einvOcrOnly.Irn, "qr_authority agent properties must include OCR-fallback IRN");
     }
 }

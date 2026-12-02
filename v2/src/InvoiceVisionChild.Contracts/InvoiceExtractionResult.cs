@@ -61,6 +61,15 @@ public sealed class InvoiceExtractionResult
     [JsonPropertyName("placeOfSupply")]
     public string PlaceOfSupply { get; set; } = string.Empty;
 
+    [JsonPropertyName("irn")]
+    public string Irn { get; set; } = string.Empty;
+
+    [JsonPropertyName("ackNo")]
+    public string AckNo { get; set; } = string.Empty;
+
+    [JsonPropertyName("ackDate")]
+    public string AckDate { get; set; } = string.Empty;
+
     [JsonPropertyName("reverseCharge")]
     public bool ReverseCharge { get; set; }
 
@@ -333,6 +342,12 @@ public sealed class EInvoiceQrInfo
 
     [JsonPropertyName("irn")]
     public string Irn { get; set; } = string.Empty;
+
+    [JsonPropertyName("ackNo")]
+    public string AckNo { get; set; } = string.Empty;
+
+    [JsonPropertyName("ackDate")]
+    public string AckDate { get; set; } = string.Empty;
 
     [JsonPropertyName("sellerGstin")]
     public string SellerGstin { get; set; } = string.Empty;

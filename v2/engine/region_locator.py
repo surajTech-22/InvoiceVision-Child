@@ -193,12 +193,58 @@ def _detect_qr_box(img_path: Path) -> Optional[Tuple[float, float, float, float]
     if img is None or img.size == 0:
         return None
     h, w = img.shape[:2]
+
+    def _is_einvoice_payload(txt: str) -> bool:
+        s = str(txt or "")
+        return ("eyJ" in s or "SellerGstin" in s or '"Irn"' in s) and not s.lower().startswith("upi://")
+
+    def _from_zxing_pos(pos: Any, roi_x: float, roi_y: float, roi_w: float, roi_h: float, scale: float) -> Optional[Tuple[float, float, float, float]]:
+        try:
+            pts_raw = (pos.top_left, pos.top_right, pos.bottom_right, pos.bottom_left)
+            xs = [(roi_x + float(p.x) / max(1e-6, scale)) / max(1, w) for p in pts_raw]
+            ys = [(roi_y + float(p.y) / max(1e-6, scale)) / max(1, h) for p in pts_raw]
+            x1, y1 = max(0.0, min(xs)), max(0.0, min(ys))
+            x2, y2 = min(1.0, max(xs)), min(1.0, max(ys))
+            if x2 > x1 + 0.008 and y2 > y1 + 0.008:
+                return (round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4))
+        except Exception:
+            pass
+        return None
+
+    try:
+        import zxingcpp  # type: ignore
+
+        for res in zxingcpp.read_barcodes(img, try_rotate=True, try_downscale=True):
+            if _is_einvoice_payload(getattr(res, "text", "")):
+                box = _from_zxing_pos(res.position, 0.0, 0.0, float(w), float(h), 1.0)
+                if box is not None:
+                    return box
+
+        # Upscaled top-50% & right-50% ROIs recover dense NIC JWT QRs (e.g. Nilgiri CF/26-27/1681)
+        rois = [
+            (0, 0, w, max(64, int(h * 0.50))),
+            (max(0, int(w * 0.45)), 0, w, max(64, int(h * 0.55))),
+            (0, max(0, int(h * 0.50)), w, h),
+        ]
+        for rx1, ry1, rx2, ry2 in rois:
+            crop = img[ry1:ry2, rx1:rx2]
+            if crop is None or crop.size == 0:
+                continue
+            up2 = cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            for res in zxingcpp.read_barcodes(up2, try_rotate=True, try_downscale=True):
+                if _is_einvoice_payload(getattr(res, "text", "")):
+                    box = _from_zxing_pos(res.position, float(rx1), float(ry1), float(rx2 - rx1), float(ry2 - ry1), 2.0)
+                    if box is not None:
+                        return box
+    except Exception:
+        pass
+
     try:
         det = cv2.QRCodeDetector()
         ok, decoded, pts, _ = det.detectAndDecodeMulti(img)
         if ok and pts is not None:
             for d_str, poly in zip(decoded, pts):
-                if "eyJ" in str(d_str or "") or "SellerGstin" in str(d_str or ""):
+                if _is_einvoice_payload(d_str):
                     xs = [float(p[0]) / max(1, w) for p in poly]
                     ys = [float(p[1]) / max(1, h) for p in poly]
                     return (
@@ -210,6 +256,36 @@ def _detect_qr_box(img_path: Path) -> Optional[Tuple[float, float, float, float]
     except Exception:
         pass
     return None
+
+
+def _locate_qr_authority_text_box(
+    pg: Dict[str, Any],
+    canonical: Dict[str, Any],
+) -> Optional[Tuple[float, float, float, float]]:
+    """Fallback reading-coord box around printed IRN / Ack No / Ack Date when QR barcode pixels fail."""
+    irn = str(canonical.get("irn") or "").strip().lower()
+    ack_no = str(canonical.get("ackNo") or "").strip()
+    r_boxes = pg.get("readingBoxes") or []
+    hits: List[Dict[str, Any]] = []
+    for rb in r_boxes:
+        if rb["v1"] > 0.55:
+            continue
+        tn = rb["norm"]
+        low = rb["low"]
+        is_hit = (
+            "irn" in tn
+            or "ackno" in tn
+            or "ackdate" in tn
+            or "einvoice" in tn
+            or (len(irn) >= 24 and (irn[:14] in tn or irn[-14:] in tn))
+            or (len(ack_no) >= 10 and ack_no in tn)
+        )
+        if is_hit and not any(k in low for k in ("irn no: na", "irn: na")):
+            hits.append(rb)
+    if not hits:
+        return None
+    hits = _cluster_filter(hits, max_v_gap=0.06, max_u_gap=0.45)
+    return _union_reading_boxes(hits, pad_u=0.008, pad_v=0.005)
 
 
 def _norm_alnum(text: str) -> str:
@@ -1471,10 +1547,18 @@ def _locate_footer_discount_box(
     ro = float(canonical.get("roundOff") or 0.0)
     disc = float(canonical.get("invoiceDiscount") or 0.0)
     amt_pats = _compile_amount_patterns([abs(x) for x in (ro, disc) if abs(x) > 0.001])
-    for ln in lines:
-        if ln["v1"] < v_floor - 0.02:
-            continue
+    is_cont_page = int(pg.get("pageIndex") or 0) > 0
+    for idx, ln in enumerate(lines):
         norm = ln["norm"]
+        has_round = "roundoff" in norm or "rounding" in norm
+        # Page 2 continuation tables can hold a single 'Round Off' body row inside primaryTableBox (e.g. Hariisarvothama #03),
+        # and slightly tilted headers can overlap v1 by ~2% against hdr_bot.
+        if has_round:
+            min_v_ok = 0.30 if is_cont_page else (v_floor - 0.035)
+            if ln["vc"] < min_v_ok:
+                continue
+        elif ln["v1"] < v_floor - 0.02:
+            continue
         if any(k in norm for k in ("schemediscount", "totalschemediscount", "bngws", "roundoff", "rounding", "lessdisc", "tradedisc", "cashdisc", "schemedisc", "totaldisc", "invdisc")):
             if "creditadj" in norm and "round" not in norm and "scheme" not in norm:
                 continue
@@ -1486,6 +1570,19 @@ def _locate_footer_discount_box(
                 lbl_b = [b for b in row_cells if any(k in b["low"] for k in ("round", "off", "rounding"))]
                 anchor_u = max((b["u2"] for b in lbl_b), default=0.0)
                 amt_b = [b for b in row_cells if b["u1"] >= anchor_u - 0.02 and (any(p.search(b["text"]) for p in amt_pats) or re.match(r"^\s*[-+]?0?\.\d{2}\s*$", b["text"]))]
+                if not amt_b and lbl_b:
+                    lbl_vc = sum(b["vc"] for b in lbl_b) / len(lbl_b)
+                    for nb_i in (idx + 1, idx - 1):
+                        if 0 <= nb_i < len(lines) and abs(lines[nb_i]["vc"] - lbl_vc) <= 0.045:
+                            nb_cells = [b for b in lines[nb_i]["boxes"] if not any(rj in b["norm"] for rj in reject_toks)]
+                            cand_amt = [
+                                b for b in nb_cells
+                                if (b["u1"] >= anchor_u - 0.02 or b["uc"] >= 0.72)
+                                and (any(p.search(b["text"]) for p in amt_pats) or re.match(r"^\s*[-+]?0?\.\d{2}\s*$", b["text"]))
+                            ]
+                            if cand_amt:
+                                amt_b = cand_amt
+                                break
                 row_kept = lbl_b + amt_b
             elif any(k in norm for k in ("schemedisc", "totaldisc", "invdisc", "cashdisc")) and not any(k in norm for k in ("bngws", "schemediscount", "totalschemediscount")):
                 anch_u = min((b["u1"] for b in row_cells if any(k in b["norm"] for k in ("scheme", "totaldisc", "invdisc", "cashdisc"))), default=0.0)
@@ -1508,7 +1605,8 @@ def _locate_footer_discount_box(
             matches.extend(row_kept)
     if not matches:
         return None
-    matches = _cluster_filter(matches, max_v_gap=0.06, max_u_gap=0.25)
+    has_round_match = any("round" in b["low"] for b in matches)
+    matches = _cluster_filter(matches, max_v_gap=0.06, max_u_gap=0.78 if has_round_match else 0.25)
     uv = _union_reading_boxes(matches, pad_u=0.008, pad_v=0.006)
     return (uv, 1.5 + 0.15 * len(matches)) if uv is not None else None
 
@@ -1663,14 +1761,29 @@ def locate_agent_regions_from_agents(
 
         if ag == "qr_authority":
             best_p, best_uv, best_conf = 0, None, 0.0
-            for pg in pages_idx:
-                p_path = Path(pg["imagePath"]) if pg.get("imagePath") else None
-                if qr_info.get("einvoice") and p_path is not None and p_path.is_file():
-                    q_img = _detect_qr_box(p_path)
-                    if q_img is not None:
-                        q_uv = _image_box_to_reading(q_img[0], q_img[1], q_img[2], q_img[3], pg["orient"])
-                        best_p, best_uv, best_conf = pg["pageIndex"], q_uv, 0.95
-                        break
+            has_irn = bool(qr_info.get("einvoice") or canonical.get("irn"))
+            if has_irn:
+                for pg in pages_idx:
+                    p_path = Path(pg["imagePath"]) if pg.get("imagePath") else None
+                    if p_path is not None and p_path.is_file():
+                        q_img = _detect_qr_box(p_path)
+                        if q_img is not None:
+                            q_uv = _image_box_to_reading(q_img[0], q_img[1], q_img[2], q_img[3], pg["orient"])
+                            best_p, best_uv, best_conf = pg["pageIndex"], q_uv, 0.96
+                            break
+                if best_uv is None and isinstance(spans.get("qrBoxNorm"), (list, tuple)) and len(spans["qrBoxNorm"]) == 4:
+                    q_p = int(spans.get("qrPageIndex") or 0)
+                    target_pg = pages_idx[q_p] if 0 <= q_p < len(pages_idx) else pg0
+                    qb = spans["qrBoxNorm"]
+                    best_p = target_pg["pageIndex"]
+                    best_uv = _image_box_to_reading(float(qb[0]), float(qb[1]), float(qb[2]), float(qb[3]), target_pg["orient"])
+                    best_conf = 0.90
+                if best_uv is None:
+                    for pg in pages_idx:
+                        txt_uv = _locate_qr_authority_text_box(pg, canonical)
+                        if txt_uv is not None:
+                            best_p, best_uv, best_conf = pg["pageIndex"], txt_uv, 0.85
+                            break
             if best_uv is not None:
                 results[ag] = (best_p, best_uv, best_conf)
             continue
@@ -1965,7 +2078,8 @@ def locate_agent_regions(
     first_img = Path(pg0["imagePath"]) if pg0.get("imagePath") else None
     boxes: List[Dict[str, Any]] = pg0["rawBoxes"]
     qr_box_img: Optional[Tuple[float, float, float, float]] = None
-    if qr_info.get("einvoice") and first_img is not None and first_img.is_file():
+    has_irn_or_qr = bool(qr_info.get("einvoice") or canonical.get("irn"))
+    if has_irn_or_qr and first_img is not None and first_img.is_file():
         qr_box_img = _detect_qr_box(first_img)
 
     orient = pg0["orient"]
@@ -2439,13 +2553,20 @@ def locate_agent_regions(
     qwen_esc = bool(trace.get("qwenEscalated")) or ("Qwen" in str(engine_used or "")) or bool(two_stage.get("stage2AiCrossChecked"))
 
     qr_page_idx = 0
-    if qr_box_img is None and qr_info.get("einvoice"):
+    if qr_box_img is None and has_irn_or_qr:
         for pg in pages_idx[1:]:
             p_path = Path(pg["imagePath"]) if pg.get("imagePath") else None
             if p_path is not None and p_path.is_file():
                 cand_qr = _detect_qr_box(p_path)
                 if cand_qr is not None:
                     qr_box_img = cand_qr
+                    qr_page_idx = pg["pageIndex"]
+                    break
+        if qr_box_img is None:
+            for pg in pages_idx:
+                txt_uv = _locate_qr_authority_text_box(pg, canonical)
+                if txt_uv is not None:
+                    qr_box_img = _reading_box_to_image(txt_uv[0], txt_uv[1], txt_uv[2], txt_uv[3], pg["orient"])
                     qr_page_idx = pg["pageIndex"]
                     break
 
@@ -2614,4 +2735,8 @@ def _summarize_agent(ag: str, canonical: Dict[str, Any], audit: Dict[str, Any], 
         return f"Taxable {float(canonical.get('taxableTotal') or 0):.2f} + Tax {float(canonical.get('cgstTotal') or 0)+float(canonical.get('sgstTotal') or 0)+float(canonical.get('igstTotal') or 0):.2f}"
     if ag == "totals_words":
         return f"Total {float(canonical.get('invoiceTotal') or 0):.2f} (Words {float(audit.get('amount_in_words') or 0):.2f})"
-    return "NIC QR Detected" if props.get("detected") == "true" else "No e-Invoice QR on invoice"
+    irn_s = str(canonical.get("irn") or "").strip()
+    if props.get("detected") == "true" or irn_s:
+        ack_s = str(canonical.get("ackNo") or "").strip()
+        return f"IRN {irn_s[:12]}..." + (f" · Ack# {ack_s}" if ack_s else "") if irn_s else "NIC QR Detected"
+    return "No e-Invoice QR on invoice"

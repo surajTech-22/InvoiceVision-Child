@@ -12,6 +12,7 @@ Designed for 6 GB VRAM / 8 GB RAM laptops (e.g. RTX 3050 Laptop GPU):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import http.client
 import json
@@ -25,12 +26,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-WORKER_VERSION = "2.10.6"
+WORKER_VERSION = "2.10.7"
 SMALL_CO_RESIDENT_ROLES = ("ocr", "table_helper")
 GLM_OCR_MODEL_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf"
 GLM_OCR_MMPROJ_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf"
@@ -522,6 +524,7 @@ class SingleSlotGpuSupervisor:
                 "tableHelperModel": Path(self.args.table_helper_model).name,
                 "tableHelperDownloadError": str(self.table_helper_download_error or ""),
                 "llamaServerFound": Path(self.args.llama_server).is_file(),
+                "schedulerMode": "role_grouped",
             }
             snap.update(self.machine_specs)
             return snap
@@ -563,6 +566,83 @@ def resolve_defaults() -> Dict[str, Path]:
     }
 
 
+def _normalize_role_name(role: str) -> str:
+    r_low = str(role or "").strip().lower()
+    if r_low in ("qwen", "vision", "text"):
+        return "qwen"
+    if r_low in ("table_helper", "table-helper", "table", "glm_ocr", "glm-ocr"):
+        return "table_helper"
+    return "ocr"
+
+
+def _vram_group_for_role(role: str) -> str:
+    return "qwen" if _normalize_role_name(role) == "qwen" else "small"
+
+
+class _GpuRoleScheduler:
+    """Groups co-resident 'small' requests (ocr + table_helper) together to eliminate 6GB VRAM swap thrashing,
+    while capping consecutive group streaks so 'qwen' requests never starve."""
+
+    def __init__(self, initial_group: str = "small", max_group_streak: int = 6) -> None:
+        self._cond = threading.Condition()
+        self._busy = False
+        self._current_group = initial_group if initial_group in ("small", "qwen") else "small"
+        self._active_group = ""
+        self._waiters: Dict[str, deque[threading.Event]] = {
+            "small": deque(),
+            "qwen": deque(),
+        }
+        self._group_streak = 0
+        self._max_group_streak = max(1, int(max_group_streak))
+
+    def _wake_next_locked(self) -> None:
+        if self._busy:
+            return
+        cur = self._current_group
+        other = "qwen" if cur == "small" else "small"
+        chosen = ""
+        if self._waiters[cur] and (not self._waiters[other] or self._group_streak < self._max_group_streak):
+            chosen = cur
+        elif self._waiters[other]:
+            chosen = other
+            self._current_group = other
+            self._group_streak = 0
+        elif self._waiters[cur]:
+            chosen = cur
+            self._group_streak = 0
+        if chosen:
+            ev = self._waiters[chosen].popleft()
+            self._busy = True
+            self._active_group = chosen
+            self._group_streak += 1
+            ev.set()
+
+    def acquire(self, role: str) -> None:
+        grp = _vram_group_for_role(role)
+        ev = threading.Event()
+        with self._cond:
+            self._waiters[grp].append(ev)
+            self._wake_next_locked()
+        ev.wait()
+
+    def release(self) -> None:
+        with self._cond:
+            self._busy = False
+            self._active_group = ""
+            self._wake_next_locked()
+
+    def __enter__(self) -> "_GpuRoleScheduler":
+        return self
+
+    @contextlib.contextmanager
+    def slot(self, role: str):
+        self.acquire(role)
+        try:
+            yield
+        finally:
+            self.release()
+
+
 def main() -> int:
     d = resolve_defaults()
     p = argparse.ArgumentParser(description="InvoiceVision-Child LAN Single-Slot GPU Worker")
@@ -602,7 +682,7 @@ def main() -> int:
     sup = SingleSlotGpuSupervisor(args)
     api_key = str(args.api_key or "").strip()
     stop_ev = threading.Event()
-    infer_serialize = threading.Lock()
+    scheduler = _GpuRoleScheduler(initial_group="small", max_group_streak=6)
 
     def _idle_reaper() -> None:
         while not stop_ev.wait(10.0):
@@ -652,7 +732,7 @@ def main() -> int:
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 req_json = json.loads(raw.decode("utf-8"))
                 role = str(req_json.pop("model_role", "ocr") or "ocr")
-                with infer_serialize:
+                with scheduler.slot(role):
                     with sup.state_lock:
                         sup.busy_requests += 1
                     try:
