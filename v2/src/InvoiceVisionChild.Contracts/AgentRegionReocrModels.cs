@@ -4,6 +4,9 @@ namespace InvoiceVisionChild.Contracts;
 
 public sealed class AgentRegionBox
 {
+    [JsonPropertyName("regionId")]
+    public string RegionId { get; set; } = string.Empty;
+
     [JsonPropertyName("agentName")]
     public string AgentName { get; set; } = string.Empty;
 
@@ -73,6 +76,9 @@ public sealed class AgentRegionBox
 
 public sealed class AgentRegionReocrItem
 {
+    [JsonPropertyName("regionId")]
+    public string RegionId { get; set; } = string.Empty;
+
     [JsonPropertyName("agentName")]
     public string AgentName { get; set; } = string.Empty;
 
@@ -174,6 +180,9 @@ public sealed class AgentRegionReocrRequest
 
     [JsonPropertyName("canonical")]
     public Dictionary<string, object?> Canonical { get; set; } = [];
+
+    [JsonPropertyName("engineUsed")]
+    public string EngineUsed { get; set; } = string.Empty;
 
     [JsonPropertyName("rawOcrText")]
     public string RawOcrText { get; set; } = string.Empty;

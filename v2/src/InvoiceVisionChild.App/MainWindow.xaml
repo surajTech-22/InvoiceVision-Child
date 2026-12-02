@@ -79,6 +79,7 @@
                         <CheckBox x:Name="SelectedOnlyBoxCheck" Content="Selected Only" IsChecked="False" Checked="ShowAgentBoxes_Changed" Unchecked="ShowAgentBoxes_Changed" VerticalAlignment="Center" Margin="0,0,6,2" ToolTip="Show only the currently selected agent box on the photo"/>
                         <ComboBox x:Name="DrawTargetAgentCombo" Width="168" DisplayMemberPath="DisplayName" SelectedValuePath="AgentName" SelectionChanged="DrawTargetAgentCombo_SelectionChanged" Margin="0,0,4,2" ToolTip="Select target agent/zone before clicking Draw Box"/>
                         <ToggleButton x:Name="DrawAgentBoxBtn" Content="Draw Box" Padding="8,2" Margin="0,0,4,2" Checked="DrawAgentBoxBtn_Changed" Unchecked="DrawAgentBoxBtn_Changed"/>
+                        <ToggleButton x:Name="AddExtraBoxBtn" Content="+ Add Box" Padding="7,2" Margin="0,0,4,2" Checked="AddExtraBoxBtn_Changed" Unchecked="AddExtraBoxBtn_Changed" ToolTip="Draw an additional region box for the selected agent (e.g., multiple discount areas)"/>
                         <Button x:Name="ClearBoxBtn" Content="Clear Box" Click="ClearSelectedBox_Click" Padding="6,2" Margin="0,0,8,2" ToolTip="Remove box overlay for the selected agent"/>
                         <TextBlock x:Name="ImageMetaText" Text="No file selected" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,0,2"/>
                     </WrapPanel>
@@ -451,26 +452,37 @@
                                         </StackPanel>
                                     </Border>
 
-                                    <!-- Discount & Round-Off Panel -->
+                                    <!-- Discount & Scheme Panel -->
                                     <Border x:Name="AgentDiscountPropsPanel" Visibility="Collapsed" BorderBrush="#BFDBFE" Background="#EFF6FF" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
                                         <StackPanel>
-                                            <TextBlock Text="Discounts, Credit Note &amp; Round-Off Properties" FontWeight="Bold" FontSize="12.5" Foreground="#1E3A8A" Margin="0,0,0,6"/>
+                                            <TextBlock Text="Discounts, Scheme &amp; Credit Note Properties" FontWeight="Bold" FontSize="12.5" Foreground="#1E3A8A" Margin="0,0,0,6"/>
                                             <WrapPanel Margin="0,0,0,6">
                                                 <TextBlock Text="Inv Discount:" VerticalAlignment="Center" Margin="0,0,4,4"/>
-                                                <TextBox x:Name="AgentInvDiscountBox" Width="76" Padding="4,2" Margin="0,0,10,4"/>
+                                                <TextBox x:Name="AgentInvDiscountBox" Width="82" Padding="4,2" Margin="0,0,10,4"/>
                                                 <TextBlock Text="Mode:" VerticalAlignment="Center" Margin="0,0,4,4"/>
-                                                <ComboBox x:Name="AgentDiscountModeCombo" Width="95" Margin="0,0,10,4">
+                                                <ComboBox x:Name="AgentDiscountModeCombo" Width="95" SelectionChanged="AgentDiscountModeCombo_SelectionChanged" Margin="0,0,10,4">
                                                     <ComboBoxItem Content="PreTax"/>
                                                     <ComboBoxItem Content="PostTax"/>
                                                 </ComboBox>
                                                 <TextBlock Text="Credit Note:" VerticalAlignment="Center" Margin="0,0,4,4"/>
-                                                <TextBox x:Name="AgentCreditNoteBox" Width="76" Padding="4,2" Margin="0,0,10,4"/>
-                                                <TextBlock Text="Round Off:" VerticalAlignment="Center" Margin="0,0,4,4"/>
-                                                <TextBox x:Name="AgentRoundOffBox" Width="66" Padding="4,2" Margin="0,0,0,4"/>
+                                                <TextBox x:Name="AgentCreditNoteBox" Width="82" Padding="4,2" Margin="0,0,0,4"/>
                                             </WrapPanel>
                                             <WrapPanel>
-                                                <Button Content="Apply Discount &amp; Round-Off" Click="ApplyAgentDiscount_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,0"/>
-                                                <Button Content="Auto-Sync Round-Off to Printed Total" Click="AutoSyncRoundOff_Click" Padding="8,4"/>
+                                                <Button Content="Apply Discount &amp; Recalculate" Click="ApplyAgentDiscount_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,0"/>
+                                                <Button Content="+ Add Another Discount Box" Click="AddInspectorBoxBtn_Click" Padding="8,4"/>
+                                            </WrapPanel>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Round Off Panel (Separate Agent) -->
+                                    <Border x:Name="AgentRoundOffPropsPanel" Visibility="Collapsed" BorderBrush="#99F6E4" Background="#F0FDFA" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+                                        <StackPanel>
+                                            <TextBlock Text="Round Off Properties" FontWeight="Bold" FontSize="12.5" Foreground="#115E59" Margin="0,0,0,6"/>
+                                            <WrapPanel Margin="0,0,0,6">
+                                                <TextBlock Text="Round Off (signed):" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                                                <TextBox x:Name="AgentRoundOffBox" Width="82" Padding="4,2" Margin="0,0,10,4"/>
+                                                <Button Content="Apply Round Off" Click="ApplyAgentRoundOff_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,8,4"/>
+                                                <Button Content="Auto-Sync Round-Off to Printed Total" Click="AutoSyncRoundOff_Click" Padding="8,4" Margin="0,0,0,4"/>
                                             </WrapPanel>
                                         </StackPanel>
                                     </Border>
@@ -505,6 +517,7 @@
                                             <TextBox x:Name="RegionHintBox" Padding="6,4" Margin="0,0,0,6" ToolTip="Optional instruction for VLM (e.g. 'GST rate is 0% not 5%' or 'read street address under seller name')"/>
                                             <WrapPanel>
                                                 <Button x:Name="DrawInspectorBoxBtn" Content="Draw / Mark Box on Photo" Click="DrawInspectorBoxBtn_Click" Padding="8,4" Margin="0,0,6,4"/>
+                                                <Button x:Name="AddInspectorBoxBtn" Content="+ Add Another Box" Click="AddInspectorBoxBtn_Click" Padding="8,4" Margin="0,0,6,4"/>
                                                 <Button x:Name="ReocrRegionBtn" Content="Re-OCR This Region" Click="ReocrThisRegion_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,6,4"/>
                                                 <Button x:Name="ReocrAllChangedBtn" Content="Re-OCR All Changed Boxes" Click="ReocrAllChanged_Click" Padding="8,4" Margin="0,0,10,4"/>
                                                 <Button x:Name="AgentSavePassBtn" Content="Save &amp; Pass to AAH" Click="SaveResult_Click" Background="#059669" Foreground="White" BorderBrush="#047857" Padding="10,4" Margin="0,0,0,4"/>

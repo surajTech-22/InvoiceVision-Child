@@ -173,19 +173,33 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
     elif agent_name == "discount_charges":
         scheme_lines = [
             ln.strip() for ln in raw_txt.splitlines()
-            if re.search(r"(?:scheme\s*discount|bng\s*ws|total\s*scheme|disc(?:ount)?\s*allowed|round\s*off|rounding)", ln, re.IGNORECASE)
+            if re.search(r"(?:scheme\s*discount|bng\s*ws|total\s*scheme|disc(?:ount)?\s*allowed|cr\.?\s*note|credit\s*note)", ln, re.IGNORECASE)
         ][:10]
         amts = [
             abs(float(v))
-            for v in (canon.get("discountTotal"), canon.get("invoiceDiscount"), canon.get("roundOff"), canon.get("otherCharges"), canon.get("creditNoteTotal"))
+            for v in (canon.get("discountTotal"), canon.get("invoiceDiscount"), canon.get("otherCharges"), canon.get("creditNoteTotal"))
             if abs(float(v or 0.0)) > 0.001
         ]
         spans = {
             "bandHint": "footer",
             "exactStrings": scheme_lines,
             "addressSegments": [],
-            "anchorLabels": ["scheme discount", "total scheme discount", "discount", "round off", "rounding", "credit note"],
+            "anchorLabels": ["scheme discount", "total scheme discount", "discount", "credit note"],
             "amounts": amts,
+            "hsnCodes": [],
+        }
+    elif agent_name == "round_off":
+        ro_lines = [
+            ln.strip() for ln in raw_txt.splitlines()
+            if re.search(r"(?:round\s*[-]?\s*off|rounding)", ln, re.IGNORECASE)
+        ][:6]
+        ro_v = float(canon.get("roundOff") or 0.0)
+        spans = {
+            "bandHint": "footer",
+            "exactStrings": ro_lines,
+            "addressSegments": [],
+            "anchorLabels": ["round off", "round-off", "rounding"],
+            "amounts": [abs(ro_v)] if abs(ro_v) > 0.001 else [],
             "hsnCodes": [],
         }
     elif agent_name == "line_items":
@@ -301,8 +315,11 @@ def discover_bill_categories(ctx: InvoiceWorkContext) -> List[str]:
     if "hsn" in low or "sac" in low or re.search(r"\b\d{6,8}\b", raw):
         cats.append("hsn_classification")
 
-    if re.search(r"\b(?:disc|discount|sch|scheme|free|round\s*[-]?\s*off|credit\s*note|less\s*:)\b", low):
+    if re.search(r"\b(?:disc|discount|sch|scheme|free|credit\s*note|less\s*:)\b", low) or abs(float(canon.get("discountTotal") or canon.get("invoiceDiscount") or 0.0)) > 0.001:
         cats.append("discount_charges")
+
+    if re.search(r"(?:round\s*[-]?\s*off|rounding)", low) or abs(float(canon.get("roundOff") or 0.0)) > 0.001:
+        cats.append("round_off")
 
     if re.search(r"\b(?:cgst|sgst|utgst|igst|cess|tax\s*summary|taxable\s*value)\b", low):
         cats.append("tax_summary_slab")
@@ -524,7 +541,7 @@ def _handle_discount_charges(ctx: InvoiceWorkContext, bus: PeerBus, directive: O
     ro = round2(float(ctx.canonical.get("roundOff") or 0.0))
     cn = round2(float(ctx.canonical.get("creditNoteTotal") or 0.0))
     ctx.canonical["discountTotal"] = disc_tot
-    formula = f"LineDiscSum={disc_tot:.2f} | InvDisc={inv_disc:.2f} ({d_mode}) | CreditNote={cn:.2f} | RoundOff={ro:+.2f}"
+    formula = f"LineDiscSum={disc_tot:.2f} | InvDisc={inv_disc:.2f} ({d_mode}) | CreditNote={cn:.2f}"
     note = {
         "discountTotal": disc_tot,
         "invoiceDiscount": inv_disc,
@@ -536,11 +553,32 @@ def _handle_discount_charges(ctx: InvoiceWorkContext, bus: PeerBus, directive: O
             "invoiceDiscount": f"{inv_disc:.2f}",
             "discountMode": d_mode,
             "creditNoteTotal": f"{cn:.2f}",
-            "roundOff": f"{ro:.2f}",
         },
     }
     bus.publish("discount_charges", "line_items", "discount_summary", ctx.invoice_id, note, ctx.pass_no)
     bus.publish("discount_charges", "totals_words", "adjustments", ctx.invoice_id, note, ctx.pass_no)
+    return note
+
+
+def _handle_round_off(ctx: InvoiceWorkContext, bus: PeerBus, directive: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    ro = round2(float(ctx.canonical.get("roundOff") or 0.0))
+    tx = round2(float(ctx.canonical.get("taxableTotal") or 0.0))
+    tax = round2(
+        float(ctx.canonical.get("cgstTotal") or 0.0)
+        + float(ctx.canonical.get("sgstTotal") or 0.0)
+        + float(ctx.canonical.get("igstTotal") or 0.0)
+        + float(ctx.canonical.get("cessTotal") or 0.0)
+    )
+    cn = round2(float(ctx.canonical.get("creditNoteTotal") or 0.0))
+    post_d = round2(float(ctx.canonical.get("invoiceDiscount") or 0.0)) if str(ctx.canonical.get("discountMode") or "").lower() == "posttax" else 0.0
+    before_ro = round2(tx + tax - cn - post_d)
+    formula = f"CalcBeforeRO={before_ro:.2f} + RoundOff={ro:+.2f} = {round2(before_ro + ro):.2f}"
+    note = {
+        "roundOff": ro,
+        "formulaText": formula,
+        "properties": {"roundOff": f"{ro:.2f}"},
+    }
+    bus.publish("round_off", "totals_words", "round_off_adjustment", ctx.invoice_id, note, ctx.pass_no)
     return note
 
 
@@ -764,6 +802,7 @@ for _name, _fn in (
     ("invoice_header", _handle_invoice_header),
     ("multipage_continuity", _handle_multipage_continuity),
     ("discount_charges", _handle_discount_charges),
+    ("round_off", _handle_round_off),
     ("line_items", _handle_line_items),
     ("hsn_classification", _handle_hsn_classification),
     ("tax_summary_slab", _handle_tax_summary_slab),

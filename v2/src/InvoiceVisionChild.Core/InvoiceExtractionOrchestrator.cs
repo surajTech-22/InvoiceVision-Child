@@ -444,6 +444,7 @@ public static class InvoiceExtractionOrchestrator
                 if (string.IsNullOrWhiteSpace(extBy)) extBy = srcEng;
                 var box = new AgentRegionBox
                 {
+                    RegionId = ReadStr(regEl, "regionId"),
                     AgentName = ReadStr(regEl, "agentName"),
                     DisplayName = ReadStr(regEl, "displayName"),
                     PageIndex = regEl.TryGetProperty("pageIndex", out var pi) && pi.TryGetInt32(out var piVal) ? piVal : 0,
@@ -730,6 +731,8 @@ public static class InvoiceExtractionOrchestrator
             }).ToList(),
             ["taxableTotal"] = current.TaxableTotal,
             ["discountTotal"] = current.DiscountTotal,
+            ["invoiceDiscount"] = current.InvoiceDiscount,
+            ["discountMode"] = current.DiscountMode,
             ["cgstTotal"] = current.CgstTotal,
             ["sgstTotal"] = current.SgstTotal,
             ["igstTotal"] = current.IgstTotal,
@@ -750,6 +753,7 @@ public static class InvoiceExtractionOrchestrator
             ClientGstin = baseRequest.ClientGstin ?? string.Empty,
             Direction = baseRequest.DirectionHint ?? "Auto",
             Canonical = canonMap,
+            EngineUsed = current.EngineUsed ?? string.Empty,
             RawOcrText = current.RawOcrText ?? string.Empty,
             Regions = regions.ToList(),
             ExistingRegions = current.AgentRegions.ToList()
@@ -859,13 +863,36 @@ public static class InvoiceExtractionOrchestrator
         if (updated.QrEvidence is null && current.QrEvidence is not null)
             updated.QrEvidence = current.QrEvidence;
 
-        // Preserve any modified coordinates/hints on regions that were NOT part of this re-OCR call
-        var updatedSet = regions.Select(r => r.AgentName).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var prevBox in current.AgentRegions.Where(b => b.IsModified && !updatedSet.Contains(b.AgentName)))
+        // Preserve any modified coordinates/hints on regions that were NOT part of this re-OCR call (matching RegionId first for multi-box)
+        static string CanonAg(string s) => (s ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            var targetBox = updated.AgentRegions.FirstOrDefault(b => b.AgentName.Equals(prevBox.AgentName, StringComparison.OrdinalIgnoreCase));
+            "buyer_identity" => "buyer_direction",
+            "item_table" => "line_items",
+            "discount_roundoff" => "discount_charges",
+            "roundoff" or "rounding" => "round_off",
+            "footer_grand_total" => "totals_words",
+            "qr_cross_check" => "qr_authority",
+            var other => other
+        };
+        var updatedRegionIds = regions
+            .Select(r => r.RegionId?.Trim() ?? string.Empty)
+            .Where(s => !string.IsNullOrEmpty(s))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var updatedCanonSet = regions.Select(r => CanonAg(r.AgentName)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var prevBox in current.AgentRegions.Where(b => b.IsModified))
+        {
+            var prevRid = prevBox.RegionId?.Trim() ?? string.Empty;
+            var prevCanon = CanonAg(prevBox.AgentName);
+            var wasUpdated = (!string.IsNullOrEmpty(prevRid) && updatedRegionIds.Contains(prevRid))
+                || (string.IsNullOrEmpty(prevRid) && updatedCanonSet.Contains(prevCanon));
+            if (wasUpdated) continue;
+
+            AgentRegionBox? targetBox = !string.IsNullOrEmpty(prevRid)
+                ? updated.AgentRegions.FirstOrDefault(b => b.RegionId.Equals(prevRid, StringComparison.OrdinalIgnoreCase))
+                : updated.AgentRegions.FirstOrDefault(b => CanonAg(b.AgentName).Equals(prevCanon, StringComparison.OrdinalIgnoreCase));
             if (targetBox is not null)
             {
+                targetBox.RegionId = prevRid;
                 targetBox.PageIndex = prevBox.PageIndex;
                 targetBox.X1 = prevBox.X1;
                 targetBox.Y1 = prevBox.Y1;
@@ -886,27 +913,19 @@ public static class InvoiceExtractionOrchestrator
                 targetBox.UserHint = prevBox.UserHint;
                 targetBox.IsModified = true;
             }
+            else if (prevBox.HasRegion)
+            {
+                updated.AgentRegions.Add(prevBox);
+            }
         }
 
-        // Preserve pending learned labels from previously edited agents not touched in this call
-        static string CanonAg(string s) => (s ?? string.Empty).Trim().ToLowerInvariant() switch
-        {
-            "buyer_identity" => "buyer_direction",
-            "item_table" => "line_items",
-            "discount_roundoff" => "discount_charges",
-            "footer_grand_total" => "totals_words",
-            "qr_cross_check" => "qr_authority",
-            var other => other
-        };
-        var updatedCanonSet = regions.Select(r => CanonAg(r.AgentName)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // Accumulate pending learned labels across multi-box and sequential agent Re-OCR runs
         var mergedPending = updated.PendingLearnedLabels.ToList();
         var seenPending = mergedPending
             .Select(p => $"{CanonAg(p.AgentName)}|{p.FieldRole}|{p.LabelNorm}")
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var prevPend in current.PendingLearnedLabels)
         {
-            if (updatedCanonSet.Contains(CanonAg(prevPend.AgentName)))
-                continue;
             var keyP = $"{CanonAg(prevPend.AgentName)}|{prevPend.FieldRole}|{prevPend.LabelNorm}";
             if (seenPending.Add(keyP))
                 mergedPending.Add(prevPend);

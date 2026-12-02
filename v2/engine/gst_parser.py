@@ -3649,7 +3649,10 @@ def parse_document_text_to_canonical(
                     )
                     if not matched:
                         continue
-                    if l_ag == "discount_charges":
+                    if l_ag == "round_off":
+                        if round_off == 0.0 and abs(dv) <= 2.50:
+                            round_off = round2(dv)
+                    elif l_ag == "discount_charges":
                         if k_pct and l_role not in ("disc_pct",):
                             continue
                         if l_role in ("round_off", "roundoff"):

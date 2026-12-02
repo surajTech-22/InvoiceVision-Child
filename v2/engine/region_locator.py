@@ -20,7 +20,8 @@ AGENT_DISPLAY_NAMES = {
     "line_items": "Line Items & Table",
     "hsn_classification": "HSN & GST %",
     "tax_summary_slab": "Tax Summary & Slabs",
-    "discount_charges": "Discounts & Round Off",
+    "discount_charges": "Discounts & Scheme",
+    "round_off": "Round Off",
     "totals_words": "Totals & Words",
     "qr_authority": "NIC e-Invoice QR",
 }
@@ -33,6 +34,7 @@ AGENT_ORDER = [
     "hsn_classification",
     "tax_summary_slab",
     "discount_charges",
+    "round_off",
     "totals_words",
     "qr_authority",
 ]
@@ -1534,6 +1536,7 @@ def _locate_footer_tax_box(
 def _locate_footer_discount_box(
     pg: Dict[str, Any],
     canonical: Dict[str, Any],
+    include_roundoff: bool = True,
 ) -> Optional[Tuple[Tuple[float, float, float, float], float]]:
     lines = pg["lines"]
     prim_tbl = pg["primaryTableBox"]
@@ -1541,16 +1544,20 @@ def _locate_footer_discount_box(
     hdr_bot = max((b["v2"] for b in hdr_boxes), default=(prim_tbl[1] + 0.03 if prim_tbl else 0.34))
     sec_tbl = pg.get("secondaryTableBox") or _detect_secondary_tax_table_bounds(lines, hdr_bot + 0.020)
     v_floor = (prim_tbl[3] - 0.004) if prim_tbl is not None else 0.15
-    reject_toks = ("netamount", "netpayable", "grandtotal", "totaltax", "drnote", "crnote", "adjval", "creditadj", "openingbalance", "closingbalance", "cgst", "sgst", "igst", "amountinwords", "tcsbase", "hsncode", "taxable")
+    base_reject = ("netamount", "netpayable", "grandtotal", "totaltax", "drnote", "crnote", "adjval", "creditadj", "openingbalance", "closingbalance", "cgst", "sgst", "igst", "amountinwords", "tcsbase", "hsncode", "taxable")
+    reject_toks = base_reject if include_roundoff else (base_reject + ("roundoff", "rounding"))
 
     matches: List[Dict[str, Any]] = []
-    ro = float(canonical.get("roundOff") or 0.0)
+    ro = float(canonical.get("roundOff") or 0.0) if include_roundoff else 0.0
     disc = float(canonical.get("invoiceDiscount") or 0.0)
     amt_pats = _compile_amount_patterns([abs(x) for x in (ro, disc) if abs(x) > 0.001])
     is_cont_page = int(pg.get("pageIndex") or 0) > 0
+    scheme_kws = ("schemediscount", "totalschemediscount", "bngws", "lessdisc", "tradedisc", "cashdisc", "schemedisc", "totaldisc", "invdisc", "otherdisc", "dbdisc", "specialdisc")
     for idx, ln in enumerate(lines):
         norm = ln["norm"]
         has_round = "roundoff" in norm or "rounding" in norm
+        if has_round and not include_roundoff and not any(k in norm for k in scheme_kws):
+            continue
         # Page 2 continuation tables can hold a single 'Round Off' body row inside primaryTableBox (e.g. Hariisarvothama #03),
         # and slightly tilted headers can overlap v1 by ~2% against hdr_bot.
         if has_round:
@@ -1559,14 +1566,14 @@ def _locate_footer_discount_box(
                 continue
         elif ln["v1"] < v_floor - 0.02:
             continue
-        if any(k in norm for k in ("schemediscount", "totalschemediscount", "bngws", "roundoff", "rounding", "lessdisc", "tradedisc", "cashdisc", "schemedisc", "totaldisc", "invdisc")):
+        if any(k in norm for k in scheme_kws) or (include_roundoff and has_round):
             if "creditadj" in norm and "round" not in norm and "scheme" not in norm:
                 continue
             row_cells = [b for b in ln["boxes"] if not any(rj in b["norm"] for rj in reject_toks)]
             if not row_cells:
                 continue
             row_kept: List[Dict[str, Any]] = []
-            if "round" in norm:
+            if include_roundoff and "round" in norm:
                 lbl_b = [b for b in row_cells if any(k in b["low"] for k in ("round", "off", "rounding"))]
                 anchor_u = max((b["u2"] for b in lbl_b), default=0.0)
                 amt_b = [b for b in row_cells if b["u1"] >= anchor_u - 0.02 and (any(p.search(b["text"]) for p in amt_pats) or re.match(r"^\s*[-+]?0?\.\d{2}\s*$", b["text"]))]
@@ -1584,8 +1591,8 @@ def _locate_footer_discount_box(
                                 amt_b = cand_amt
                                 break
                 row_kept = lbl_b + amt_b
-            elif any(k in norm for k in ("schemedisc", "totaldisc", "invdisc", "cashdisc")) and not any(k in norm for k in ("bngws", "schemediscount", "totalschemediscount")):
-                anch_u = min((b["u1"] for b in row_cells if any(k in b["norm"] for k in ("scheme", "totaldisc", "invdisc", "cashdisc"))), default=0.0)
+            elif any(k in norm for k in ("schemedisc", "totaldisc", "invdisc", "cashdisc", "otherdisc", "dbdisc", "specialdisc")) and not any(k in norm for k in ("bngws", "schemediscount", "totalschemediscount")):
+                anch_u = min((b["u1"] for b in row_cells if any(k in b["norm"] for k in ("scheme", "totaldisc", "invdisc", "cashdisc", "otherdisc", "dbdisc", "specialdisc"))), default=0.0)
                 u_end = min((b["u1"] for b in ln["boxes"] if any(rj in b["norm"] for rj in ("netamount", "creditadj", "netpayable", "tcs"))), default=1.0)
                 row_kept = [b for b in row_cells if anch_u - 0.02 <= b["uc"] <= u_end - 0.005]
             else:
@@ -1609,6 +1616,63 @@ def _locate_footer_discount_box(
     matches = _cluster_filter(matches, max_v_gap=0.06, max_u_gap=0.78 if has_round_match else 0.25)
     uv = _union_reading_boxes(matches, pad_u=0.008, pad_v=0.006)
     return (uv, 1.5 + 0.15 * len(matches)) if uv is not None else None
+
+
+def _locate_footer_roundoff_box(
+    pg: Dict[str, Any],
+    canonical: Dict[str, Any],
+) -> Optional[Tuple[Tuple[float, float, float, float], float]]:
+    lines = pg["lines"]
+    prim_tbl = pg["primaryTableBox"]
+    v_floor = (prim_tbl[3] - 0.035) if prim_tbl is not None else 0.15
+    is_cont_page = int(pg.get("pageIndex") or 0) > 0
+    min_v_ok = 0.30 if is_cont_page else max(0.28, v_floor)
+    reject_toks = (
+        "netamount", "netpayable", "grandtotal", "taxable", "hsncode",
+        "totaltax", "cgst", "sgst", "igst", "amountinwords", "totalscheme", "schemedisc",
+    )
+    ro = abs(float(canonical.get("roundOff") or 0.0))
+    amt_pats = _compile_amount_patterns([ro] if ro > 0.001 else [])
+
+    best_group: Optional[Tuple[List[Dict[str, Any]], float]] = None
+    for idx, ln in enumerate(lines):
+        if ln["vc"] < min_v_ok:
+            continue
+        norm = ln["norm"]
+        if not ("roundoff" in norm or "rounding" in norm or re.search(r"\bround(?:ing)?\s*[-]?\s*off\b", ln["low"])):
+            continue
+        row_cells = [b for b in ln["boxes"] if not any(rj in b["norm"] for rj in reject_toks)]
+        lbl_b = [b for b in row_cells if any(k in b["low"] for k in ("round", "off", "rounding"))]
+        if not lbl_b:
+            continue
+        anchor_u = max(b["u2"] for b in lbl_b)
+        amt_b = [
+            b for b in row_cells
+            if b["u1"] >= anchor_u - 0.02
+            and (any(p.search(b["text"]) for p in amt_pats) or re.match(r"^\s*[-+(]?\s*0?\.\d{2}\)?-?\s*$", b["text"]))
+        ]
+        if not amt_b:
+            lbl_vc = sum(b["vc"] for b in lbl_b) / len(lbl_b)
+            for nb_i in (idx + 1, idx - 1):
+                if 0 <= nb_i < len(lines) and abs(lines[nb_i]["vc"] - lbl_vc) <= 0.045:
+                    nb_cells = [b for b in lines[nb_i]["boxes"] if not any(rj in b["norm"] for rj in reject_toks)]
+                    cand_amt = [
+                        b for b in nb_cells
+                        if (b["u1"] >= anchor_u - 0.02 or b["uc"] >= 0.72)
+                        and (any(p.search(b["text"]) for p in amt_pats) or re.match(r"^\s*[-+(]?\s*0?\.\d{2}\)?-?\s*$", b["text"]))
+                    ]
+                    if cand_amt:
+                        amt_b = cand_amt
+                        break
+        kept = lbl_b + amt_b
+        score = 2.0 + 0.2 * len(kept) + (0.8 if amt_b else 0.0)
+        if best_group is None or score > best_group[1]:
+            best_group = (kept, score)
+    if best_group is None:
+        return None
+    matches = _cluster_filter(best_group[0], max_v_gap=0.055, max_u_gap=0.80)
+    uv = _union_reading_boxes(matches, pad_u=0.008, pad_v=0.006)
+    return (uv, best_group[1]) if uv is not None else None
 
 
 def _locate_footer_totals_box(
@@ -1791,6 +1855,10 @@ def _locate_by_learned_labels(
                             continue
                         if any(k in rb["norm"] for k in ("netpayable", "grandtotal", "taxableamt", "cgst", "sgst", "igst")):
                             continue
+                        if target_ag == "discount_charges" and any(k in rb["norm"] for k in ("roundoff", "rounding")):
+                            continue
+                        if target_ag == "round_off" and any(k in rb["norm"] for k in ("scheme", "totaldisc", "otherdisc", "dbdisc")):
+                            continue
                         group.append(rb)
                         if re.search(r"\d", rb["text"]):
                             break
@@ -1856,7 +1924,7 @@ def locate_agent_regions_from_agents(
         return matched
 
     # Evaluate each agent
-    for ag in ("qr_authority", "supplier_identity", "buyer_direction", "invoice_header", "line_items", "hsn_classification", "tax_summary_slab", "discount_charges", "totals_words"):
+    for ag in ("qr_authority", "supplier_identity", "buyer_direction", "invoice_header", "line_items", "hsn_classification", "tax_summary_slab", "discount_charges", "round_off", "totals_words"):
         note = agent_notes.get(ag) if isinstance(agent_notes.get(ag), dict) else {}
         spans = note.get("evidenceSpans") if isinstance(note.get("evidenceSpans"), dict) else {}
         if not spans:
@@ -1977,7 +2045,7 @@ def locate_agent_regions_from_agents(
                 cand_l = _locate_by_learned_labels(pg, "discount_charges", learned_region_labels or [], canonical)
                 if cand_l is not None and (learned_best is None or cand_l[1] > learned_best[2]):
                     learned_best = (pg["pageIndex"], cand_l[0], cand_l[1])
-                cand = _locate_footer_discount_box(pg, canonical)
+                cand = _locate_footer_discount_box(pg, canonical, include_roundoff=False)
                 if cand is not None and (best is None or cand[1] > best[2]):
                     best = (pg["pageIndex"], cand[0], cand[1])
             if learned_best is not None and (
@@ -1987,6 +2055,23 @@ def locate_agent_regions_from_agents(
                 agent_notes.setdefault("_learnedZoneAgents", []).append(ag)
             elif best is not None:
                 results[ag] = (best[0], best[1], min(0.92, 0.55 + 0.1 * best[2]))
+            continue
+
+        if ag == "round_off":
+            best = None
+            learned_best = None
+            for pg in pages_idx:
+                cand_l = _locate_by_learned_labels(pg, "round_off", learned_region_labels or [], canonical)
+                if cand_l is not None and (learned_best is None or cand_l[1] > learned_best[2]):
+                    learned_best = (pg["pageIndex"], cand_l[0], cand_l[1])
+                cand = _locate_footer_roundoff_box(pg, canonical)
+                if cand is not None and (best is None or cand[1] > best[2]):
+                    best = (pg["pageIndex"], cand[0], cand[1])
+            if learned_best is not None and (best is None or abs(float(canonical.get("roundOff") or 0.0)) > 0.0):
+                results[ag] = (learned_best[0], learned_best[1], min(0.95, 0.55 + 0.1 * learned_best[2]))
+                agent_notes.setdefault("_learnedZoneAgents", []).append(ag)
+            elif best is not None:
+                results[ag] = (best[0], best[1], min(0.94, 0.55 + 0.1 * best[2]))
             continue
 
         if ag == "totals_words":
@@ -2111,10 +2196,10 @@ def _polish_method_b_multipage(
         if best_tax[0] > 0 or pg0.get("secondaryTableBox") is not None or cur_tax is None or cur_cnt < 2 or cur_area_bleed or best_tax[2] >= 2.2:
             out["tax_summary_slab"] = (best_tax[0], best_tax[1])
 
-    # 5. discount_charges: scan all pages & keep strictly off Net Amount / Total Tax / Dr.Note / AdjVal / CGST
+    # 5. discount_charges: scan all pages & keep strictly off Net Amount / Total Tax / Dr.Note / AdjVal / CGST / Round Off
     best_disc = None
     for pg in pages_idx:
-        cand = _locate_footer_discount_box(pg, canonical)
+        cand = _locate_footer_discount_box(pg, canonical, include_roundoff=False)
         if cand is not None and (best_disc is None or cand[1] > best_disc[2]):
             best_disc = (pg["pageIndex"], cand[0], cand[1])
     if best_disc is not None:
@@ -2122,10 +2207,21 @@ def _polish_method_b_multipage(
         disc_bad = _contains_any_norm(
             cur_disc,
             r0,
-            ("netamount", "totaltax", "drnote", "crnote", "adjval", "creditadj", "tcs", "cgst", "sgst", "igst"),
+            ("netamount", "totaltax", "drnote", "crnote", "adjval", "creditadj", "tcs", "cgst", "sgst", "igst", "roundoff", "rounding"),
         )
         if best_disc[0] > 0 or cur_disc is None or disc_bad:
             out["discount_charges"] = (best_disc[0], best_disc[1])
+
+    # 5b. round_off: scan all pages independently of discount_charges
+    best_ro = None
+    for pg in pages_idx:
+        cand_ro = _locate_footer_roundoff_box(pg, canonical)
+        if cand_ro is not None and (best_ro is None or cand_ro[1] > best_ro[2]):
+            best_ro = (pg["pageIndex"], cand_ro[0], cand_ro[1])
+    if best_ro is not None:
+        cur_ro = out.get("round_off", (0, None))[1]
+        if best_ro[0] > 0 or cur_ro is None or best_ro[2] >= 2.0:
+            out["round_off"] = (best_ro[0], best_ro[1])
 
     # 6. totals_words: scan ALL pages (e.g. Page 2 of multi-page bills) & include Net Amount / Total above words
     best_tot = None
@@ -2406,7 +2502,6 @@ def locate_agent_regions(
     disc_amts = [
         float(canonical.get("invoiceDiscount") or 0.0),
         float(canonical.get("creditNoteTotal") or 0.0),
-        abs(float(canonical.get("roundOff") or 0.0)),
     ]
     disc_non_zero_pats = _compile_amount_patterns([v for v in disc_amts if v >= 0.05])
     disc_extra_reject = ("discamt", "otherdiscamt") if float(canonical.get("invoiceDiscount") or 0.0) <= 0.0 else ()
@@ -2417,7 +2512,7 @@ def locate_agent_regions(
             "totalscheme", "schemeamt", "schemedisc", "schemediscount",
             "specialdisc", "dbdisc", "otherdisc", "addlsalesdisc", "salesspecldisc",
             "discountallowed", "lessdiscount", "discamt", "otherdiscamt",
-            "roundoff", "crnote", "creditnote", "creditadj", "drnote", "dbnote",
+            "crnote", "creditnote", "creditadj", "drnote", "dbnote",
             "cdamt", "sramt",
         ],
         regex_patterns=disc_non_zero_pats,
@@ -2426,9 +2521,33 @@ def locate_agent_regions(
             "netamount", "netamt", "tcsbase", "nonproductdisc", "tcsus",
             "amountinwords", "amountchargeable", "rupeesonly", "taxableamt", "taxablevalue",
             "taxamount", "totaltaxamt", "gstinr", "materialvalue", "cgst", "sgst", "igst",
-            "thousand", "hundred", "rupees",
+            "thousand", "hundred", "rupees", "roundoff", "rounding",
         ),
     )
+
+    ro_val = abs(float(canonical.get("roundOff") or 0.0))
+    ro_pats = _compile_amount_patterns([ro_val] if ro_val >= 0.005 else [])
+    ro_raw = _match_boxes(
+        r_boxes,
+        v_range=(max(0.28, v_sum_floor - 0.06), 0.96),
+        phrase_norms=["roundoff", "rounding"],
+        reject_norms=sum_reject_base + (
+            "netpayable", "netamountpayable", "netamtpayable", "grandtotal", "netinvoiceamount",
+            "netamount", "netamt", "taxableamt", "taxablevalue", "cgst", "sgst", "igst",
+            "hsncode", "amountinwords", "totalscheme", "schemedisc", "otherdisc", "dbdisc",
+        ),
+    )
+    ro_anchors = _cluster_filter(ro_raw, max_v_gap=0.06, max_u_gap=0.78) if ro_raw else []
+    ro_full = _pull_same_row_values(
+        ro_anchors,
+        r_boxes,
+        exclude_boxes=disc_raw + tot_raw,
+        exclude_block_boxes=disc_raw + tot_raw,
+        max_right_gap=0.45,
+        max_left_gap=0.0,
+        reject_norms=sum_reject_base + ("netpayable", "netamtpayable", "grandtotal", "taxableamt", "cgst", "sgst", "igst", "totalscheme"),
+    ) if ro_anchors else []
+    ro_uv = _union_reading_boxes(ro_full, pad_u=0.008, pad_v=0.005) if ro_full else None
 
     tax_amts = [
         float(canonical.get("taxableTotal") or 0.0),
@@ -2631,21 +2750,31 @@ def locate_agent_regions(
     sum_boxes_map: Dict[str, Optional[Tuple[float, float, float, float]]] = {
         "tax_summary_slab": tax_uv,
         "discount_charges": disc_uv,
+        "round_off": ro_uv,
         "totals_words": tot_uv,
     }
     sum_anchors_map = {
         "tax_summary_slab": tax_anchors,
         "discount_charges": disc_full or disc_anchors,
+        "round_off": ro_full or ro_anchors,
         "totals_words": tot_anchors,
     }
     _trim_overlapping_regions(
         sum_boxes_map,
         sum_anchors_map,
-        [("tax_summary_slab", "discount_charges"), ("tax_summary_slab", "totals_words"), ("discount_charges", "totals_words")],
+        [
+            ("tax_summary_slab", "discount_charges"),
+            ("tax_summary_slab", "round_off"),
+            ("tax_summary_slab", "totals_words"),
+            ("discount_charges", "round_off"),
+            ("discount_charges", "totals_words"),
+            ("round_off", "totals_words"),
+        ],
         gap=0.004,
     )
     tax_uv = sum_boxes_map["tax_summary_slab"]
     disc_uv = sum_boxes_map["discount_charges"]
+    ro_uv = sum_boxes_map["round_off"]
     tot_uv = sum_boxes_map["totals_words"]
 
     uv_by_agent: Dict[str, Optional[Tuple[float, float, float, float]]] = {
@@ -2656,6 +2785,7 @@ def locate_agent_regions(
         "hsn_classification": hsn_uv,
         "tax_summary_slab": tax_uv,
         "discount_charges": disc_uv,
+        "round_off": ro_uv,
         "totals_words": tot_uv,
     }
 
@@ -2732,8 +2862,11 @@ def locate_agent_regions(
             ("supplier_identity", "invoice_header"),
             ("buyer_direction", "invoice_header"),
             ("tax_summary_slab", "discount_charges"),
+            ("tax_summary_slab", "round_off"),
             ("tax_summary_slab", "totals_words"),
+            ("discount_charges", "round_off"),
             ("discount_charges", "totals_words"),
+            ("round_off", "totals_words"),
         ):
             ma1 = method_a_map.get(ag1)
             ma2 = method_a_map.get(ag2)
@@ -2867,7 +3000,11 @@ def _summarize_agent(ag: str, canonical: Dict[str, Any], audit: Dict[str, Any], 
         return f"Slabs: {', '.join(rates) or '0%'}"
     if ag == "discount_charges":
         eff_disc = max(float(canonical.get("discountTotal") or 0.0), float(canonical.get("invoiceDiscount") or 0.0))
-        return f"Disc: {eff_disc:.2f} · RO: {float(canonical.get('roundOff') or 0):.2f}" if eff_disc > 0 else f"Disc: {eff_disc:.2f} · RO: {float(canonical.get('roundOff') or 0):+.2f}"
+        d_mode = str(canonical.get("discountMode") or "PreTax")
+        cn = float(canonical.get("creditNoteTotal") or 0.0)
+        return f"Disc: {eff_disc:.2f} ({d_mode}) · CN: {cn:.2f}" if cn > 0 else f"Disc: {eff_disc:.2f} ({d_mode})"
+    if ag == "round_off":
+        return f"Round Off: {float(canonical.get('roundOff') or 0.0):+.2f}"
     if ag == "tax_summary_slab":
         return f"Taxable {float(canonical.get('taxableTotal') or 0):.2f} + Tax {float(canonical.get('cgstTotal') or 0)+float(canonical.get('sgstTotal') or 0)+float(canonical.get('igstTotal') or 0):.2f}"
     if ag == "totals_words":

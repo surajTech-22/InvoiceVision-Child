@@ -721,7 +721,7 @@ def main() -> int:
             imgs = [str(p) for p in (req_obj.get("imagePaths") or []) if str(p).strip()]
             wo = {
                 "schema": "AAH-INVOICEVISION-WORKER-V1",
-                "engineUsed": "UserRegionReOCR",
+                "engineUsed": str(req_obj.get("engineUsed") or "LightOnOCR-2-1B-P2"),
                 "preprocessedImages": imgs,
                 "renderedPageImages": imgs,
                 "qrInfo": req_obj.get("qrInfo") or {},

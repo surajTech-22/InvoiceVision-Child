@@ -319,6 +319,9 @@ _CANONICAL_AGENT_MAP: Dict[str, str] = {
     "tax_summary_slab": "tax_summary_slab",
     "discount_charges": "discount_charges",
     "discount_roundoff": "discount_charges",
+    "round_off": "round_off",
+    "roundoff": "round_off",
+    "rounding": "round_off",
     "totals_words": "totals_words",
     "footer_grand_total": "totals_words",
     "qr_authority": "qr_authority",
@@ -389,7 +392,23 @@ def canonical_label_signature(label: str) -> str:
 
 
 def is_noise_region_label(label: str) -> bool:
-    norm = normalize_region_label(label)
+    raw = str(label or "").strip()
+    if raw.count("/") >= 2:
+        return True
+    low = re.sub(r"\s+", " ", raw.lower())
+    if any(
+        p in low
+        for p in (
+            "discount / scheme",
+            "credit note / round",
+            "grand total / net payable",
+            "read only",
+            "return json",
+            "invoice region",
+        )
+    ):
+        return True
+    norm = normalize_region_label(raw)
     if len(norm) < 3:
         return True
     if re.fullmatch(r"\d+", norm):
@@ -457,14 +476,15 @@ def find_canonical_label_owner(label_text: str) -> Optional[str]:
     ) or re.search(r"\b(?:cgst|sgst|utgst|igst|cess)\b", low) or sig in ("gst", "taxable_amount", "taxable_value"):
         return "tax_summary_slab"
 
-    # 5. Discounts, Schemes, Round-Off, Credit Note
+    # 5a. Round-Off (separate from Discounts & Scheme)
+    if any(p in low for p in ("round off", "round-off", "rounding")) or norm in ("roundoff", "rounding"):
+        return "round_off"
+
+    # 5b. Discounts, Schemes, Credit Note
     if any(
         p in low
         for p in (
             "discount",
-            "round off",
-            "round-off",
-            "rounding",
             "credit note",
             "cr note",
             "rebate",
@@ -515,8 +535,6 @@ def find_canonical_label_owner(label_text: str) -> Optional[str]:
     if any(p in low for p in ("seller", "sold by", "supplier")) or re.fullmatch(r"from\s*:?", low):
         return "supplier_identity"
 
-    if norm in ("roundoff", "rounding"):
-        return "discount_charges"
     return None
 
 

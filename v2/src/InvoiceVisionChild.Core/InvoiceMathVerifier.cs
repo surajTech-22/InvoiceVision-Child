@@ -237,7 +237,10 @@ public static class InvoiceMathVerifier
         if (result.IgstTotal == 0m && (result.CgstTotal > 0m || result.SgstTotal > 0m) && Math.Abs(result.CgstTotal - result.SgstTotal) > 0.005m)
             errors.Add($"CGST total ({result.CgstTotal:N2}) does not equal SGST total ({result.SgstTotal:N2}).");
 
-        var computedGrandTotal = result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal + result.RoundOff;
+        var postTaxDiscount = result.DiscountMode.Equals("PostTax", StringComparison.OrdinalIgnoreCase)
+            ? Math.Abs(result.InvoiceDiscount)
+            : 0m;
+        var computedGrandTotal = result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal - postTaxDiscount + result.RoundOff;
         if (result.InvoiceTotal <= 0m)
         {
             errors.Add("Invoice grand total is missing or zero.");
@@ -250,7 +253,9 @@ public static class InvoiceMathVerifier
         {
             var grandDiff = Math.Abs(computedGrandTotal - result.InvoiceTotal);
             if (grandDiff > 1.00m)
-                errors.Add($"Taxable + Taxes - CreditNote + RoundOff ({computedGrandTotal:N2}) does not equal Invoice Total ({result.InvoiceTotal:N2}, diff {grandDiff:N2}).");
+                errors.Add(postTaxDiscount > 0m
+                    ? $"Taxable + Taxes - CreditNote - PostTaxDiscount + RoundOff ({computedGrandTotal:N2}) does not equal Invoice Total ({result.InvoiceTotal:N2}, diff {grandDiff:N2})."
+                    : $"Taxable + Taxes - CreditNote + RoundOff ({computedGrandTotal:N2}) does not equal Invoice Total ({result.InvoiceTotal:N2}, diff {grandDiff:N2}).");
             else
                 passed.Add($"Invoice header total balanced ({result.InvoiceTotal:N2}).");
         }

@@ -33,6 +33,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<InvoiceLineItem> _rows = [];
     private readonly ObservableCollection<InvoiceGstSlab> _slabs = [];
     private readonly ObservableCollection<AgentListItemVm> _agentItems = [];
+    private readonly ObservableCollection<AgentListItemVm> _drawTargetItems = [];
 
     private InvoiceExtractionResult _currentResult = new();
     private CancellationTokenSource? _runCts;
@@ -57,13 +58,13 @@ public partial class MainWindow : Window
         _lastSavedResultPath = launch.ResultPath;
 
         var asmVer = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-        var verTag = asmVer is not null ? $"v{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "v2.10.8";
+        var verTag = asmVer is not null ? $"v{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "v2.10.9";
         VersionBadgeText.Text = $"{verTag} · LightOn 1B + GLM Table Analyzer + Qwen3-VL-4B";
 
         RowsGrid.ItemsSource = _rows;
         SlabsGrid.ItemsSource = _slabs;
         AgentListBox.ItemsSource = _agentItems;
-        DrawTargetAgentCombo.ItemsSource = _agentItems;
+        DrawTargetAgentCombo.ItemsSource = _drawTargetItems;
         AgentRowsGrid.ItemsSource = _rows;
         AgentHsnGrid.ItemsSource = _rows;
         AgentCalculationEngine.BuildOrRefreshAgentViews(_currentResult);

@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.8")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.9")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -2286,11 +2286,11 @@ class EngineRegressionTests(unittest.TestCase):
             self.assertIn("formulaText", cat_res)
             self.assertIn("properties", cat_res)
 
-            # 2. Region locator emits 9 agents with zero fake fallback zones on a blank image, and user_region_reocr updates ONLY target agent
+            # 2. Region locator emits 10 agents with zero fake fallback zones on a blank image, and user_region_reocr updates ONLY target agent
             img_p = td_p / "inv_page1.png"
             Image.new("RGB", (800, 1100), color=(255, 255, 255)).save(img_p, format="PNG")
             boxes = region_locator.locate_agent_regions([str(img_p)], canon_z, audit=canon_z.get("_audit"), cache_dir=td_p / "cache")
-            self.assertEqual(len(boxes), 9)
+            self.assertEqual(len(boxes), 10)
             names = {b["agentName"] for b in boxes}
             self.assertIn("supplier_identity", names)
             self.assertIn("hsn_classification", names)
@@ -3387,6 +3387,157 @@ Net Amount Payable 7515.00"""
                 self.assertTrue(out_doc["audit"]["fully_balanced"])
             finally:
                 mgr.shutdown()
+
+    def test_v2109_separate_discount_roundoff_multibox_and_cropped_only_reocr(self) -> None:
+        import json
+        from unittest import mock
+        from PIL import Image
+        import ai_self_learning
+        import region_locator
+
+        # 1. RapidOCR column-aware fallback skips Total Sch(%) 3.00 and recovers Total Sch(INR) 16.64 (and 16.64 subtotal dedup)
+        col_boxes = [
+            {"x1": 0.10, "y1": 0.10, "x2": 0.32, "y2": 0.22, "text": "Total Sch(%)"},
+            {"x1": 0.38, "y1": 0.10, "x2": 0.62, "y2": 0.22, "text": "Total Sch(INR)"},
+            {"x1": 0.66, "y1": 0.10, "x2": 0.90, "y2": 0.22, "text": "Other/DB Disc(INR)"},
+            {"x1": 0.12, "y1": 0.32, "x2": 0.28, "y2": 0.44, "text": "3.00"},
+            {"x1": 0.42, "y1": 0.32, "x2": 0.58, "y2": 0.44, "text": "16.64"},
+            {"x1": 0.70, "y1": 0.32, "x2": 0.86, "y2": 0.44, "text": "0.00"},
+            {"x1": 0.42, "y1": 0.72, "x2": 0.58, "y2": 0.86, "text": "16.64"},
+        ]
+        crop_txt = "Total Sch(%) Total Sch(INR) Other/DB Disc(INR)\n3.00 16.64 0.00\n16.64"
+        disc_val = hybrid_merger._extract_discount_rupee_from_crop(crop_txt, col_boxes, active_row_count=1)
+        self.assertAlmostEqual(disc_val, 16.64, places=2)
+
+        # 2. Prompt-echo filter rejects Qwen instructional phrase while positive round-off sign guard restores +0.08
+        self.assertTrue(ai_self_learning.is_noise_region_label("Discount / Scheme / Credit Note / Round-Off"))
+        cands = hybrid_merger._extract_candidate_labels_from_ocr_and_obj(
+            {"detectedLabels": ["Discount / Scheme / Credit Note / Round-Off", "Round Off"]},
+            "Round Off 0.08",
+        )
+        self.assertNotIn("Discount / Scheme / Credit Note / Round-Off", cands)
+        self.assertIn("Round Off", cands)
+        ro_pos, ro_pos_neg = hybrid_merger._extract_roundoff_from_crop("Round Off 0.08")
+        self.assertAlmostEqual(ro_pos, 0.08, places=2)
+        self.assertFalse(ro_pos_neg)
+        ro_neg, ro_is_neg = hybrid_merger._extract_roundoff_from_crop("Round Off (-) 0.08")
+        self.assertAlmostEqual(ro_neg, -0.08, places=2)
+        self.assertTrue(ro_is_neg)
+
+        # 3. 10 default agents split discount_charges and round_off cleanly
+        sid_gstin = "29BVZPC3601A1ZR"
+        raw_sid = f"""
+        SIDDAGANGA AGENCIES
+        GSTIN No : {sid_gstin}
+        BALAJI TRADING CO
+        GSTIN No : {CLIENT_GSTIN}
+        Bill No : 2603004307
+        Bill Date : 08.10.2026
+        <table>
+          <thead><tr><th>SL NO.</th><th>Item Description</th><th>HSN Code</th><th>Case/ Pcs</th><th>MRP ()</th><th>Rate (INR)</th><th>Gross Amt(INR)</th><th>Total Sch(%)</th><th>Total Sch(INR)</th><th>Other/DB Disc(INR)</th><th>GST (%)</th><th>Total Amt (INR)</th></tr></thead>
+          <tbody><tr><td>1</td><td>SAH MEN BR.CHARGE</td><td>33049910</td><td>0/72</td><td>10.00</td><td>7.70</td><td>554.70</td><td>3.00</td><td>16.64</td><td>0.00</td><td>18.00</td><td>634.92</td></tr></tbody>
+        </table>
+        <table><tbody>
+          <tr><td>Tax Amount (INR)</td><td>538.06</td><td>96.86</td><td>Net Payable Amt (INR)</td><td>635.00</td></tr>
+          <tr><td>Round Off</td><td>0.08</td></tr>
+        </tbody></table>
+        Amount In Words: Six Hundred Thirty Five Rupees
+        """
+        can = gst_parser.parse_document_text_to_canonical(raw_sid, known_client_gstin=CLIENT_GSTIN)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            img_p = td_p / "sid_v2109.png"
+            Image.new("RGB", (600, 900), (255, 255, 255)).save(img_p)
+
+            orig_det = region_locator._detect_word_boxes
+            try:
+                region_locator._detect_word_boxes = lambda _p, cache_dir=None: (1000, 1000, [
+                    {"x1": 0.10, "y1": 0.40, "x2": 0.65, "y2": 0.60, "text": "Total Sch(INR) 16.64"},
+                    {"x1": 0.70, "y1": 0.70, "x2": 0.90, "y2": 0.76, "text": "Round Off 0.08"},
+                    {"x1": 0.70, "y1": 0.78, "x2": 0.92, "y2": 0.86, "text": "Net Payable Amt (INR) 635.00"},
+                ])
+                init_regs = region_locator.locate_agent_regions([str(img_p)], can, audit=can["_audit"])
+                self.assertEqual(len(init_regs), 10)
+                self.assertTrue(any(r["agentName"] == "discount_charges" for r in init_regs))
+                self.assertTrue(any(r["agentName"] == "round_off" for r in init_regs))
+            finally:
+                region_locator._detect_word_boxes = orig_det
+
+            # 4. Multi-box discount sum + cropped-only Re-OCR (locate_agent_regions MUST NOT be called when existing_regions supplied)
+            existing_regions = [
+                {"agentName": "line_items", "displayName": "Line Items & Table", "regionId": "li_1", "pageIndex": 0, "x1": 0.05, "y1": 0.30, "x2": 0.88, "y2": 0.60, "hasRegion": True, "isUserDrawn": False, "passed": True},
+                {"agentName": "discount_charges", "displayName": "Discounts & Scheme", "regionId": "dc_1", "pageIndex": 0, "x1": 0.50, "y1": 0.35, "x2": 0.68, "y2": 0.55, "hasRegion": True, "isUserDrawn": True, "passed": True},
+                {"agentName": "totals_words", "displayName": "Totals & Words", "regionId": "tw_1", "pageIndex": 0, "x1": 0.62, "y1": 0.75, "x2": 0.92, "y2": 0.88, "hasRegion": True, "isUserDrawn": False, "passed": False},
+            ]
+            wo = {
+                "schema": "AAH-INVOICEVISION-WORKER-V1",
+                "engineUsed": "LightOnOCR-2-1B-P2",
+                "preprocessedImages": [str(img_p)],
+                "renderedPageImages": [str(img_p)],
+                "qrInfo": {},
+                "canonical": can,
+                "rawOcrText": raw_sid,
+                "agentRegions": existing_regions,
+                "agentPipelineTrace": {},
+            }
+            fake_sess = mock.MagicMock()
+            fake_sess.chat_image_stream.side_effect = [
+                {"text": json.dumps({"discountTotal": 10.00, "invoiceDiscount": 10.00, "discountMode": "PreTax", "detectedLabels": ["Total Sch(INR)", "Discount / Scheme / Credit Note / Round-Off"]})},
+                {"text": json.dumps({"discountTotal": 6.64, "invoiceDiscount": 6.64, "discountMode": "PreTax", "detectedLabels": ["Other/DB Disc(INR)"]})},
+            ]
+            with mock.patch.object(region_locator, "locate_agent_regions", side_effect=AssertionError("locate_agent_regions must NOT run during cropped Re-OCR")):
+                res_multi = hybrid_merger.run_user_region_reocr(
+                    wo,
+                    [
+                        {"agentName": "discount_charges", "regionId": "dc_1", "pageIndex": 0, "x1": 0.50, "y1": 0.35, "x2": 0.68, "y2": 0.55},
+                        {"agentName": "discount_charges", "regionId": "dc_2", "pageIndex": 0, "x1": 0.70, "y1": 0.35, "x2": 0.82, "y2": 0.55},
+                    ],
+                    llama_server=td_p / "llama-server.exe",
+                    qwen_model=td_p / "qwen.gguf",
+                    qwen_mmproj=None,
+                    work_dir=td_p / "reocr_multi",
+                    client_gstin=CLIENT_GSTIN,
+                    memory_db=str(td_p / "mem.db"),
+                    server_session=fake_sess,
+                    existing_regions=existing_regions,
+                )
+            self.assertTrue(res_multi["ok"])
+            self.assertAlmostEqual(res_multi["canonical"]["discountTotal"], 16.64, places=2)
+            self.assertAlmostEqual(res_multi["canonical"]["taxableTotal"], 538.06, places=2)
+            self.assertAlmostEqual(res_multi["canonical"]["cgstTotal"], 48.43, places=2)
+            self.assertAlmostEqual(res_multi["canonical"]["roundOff"], 0.08, places=2)
+            self.assertTrue(res_multi["audit"]["fully_balanced"])
+
+            dc_boxes = [r for r in res_multi["agentRegions"] if r["agentName"] == "discount_charges"]
+            self.assertEqual(len(dc_boxes), 2)
+            self.assertEqual({r["regionId"] for r in dc_boxes}, {"dc_1", "dc_2"})
+            tw_kept = next(r for r in res_multi["agentRegions"] if r["agentName"] == "totals_words")
+            self.assertAlmostEqual(tw_kept["x1"], 0.62, places=3)
+            self.assertFalse(tw_kept["isUserDrawn"])
+            pend_norms = {p["labelNorm"] for p in res_multi["pendingLearnedLabels"]}
+            self.assertNotIn("discountschemecreditnoteroundoff", pend_norms)
+
+            # 5. Re-OCR round_off separately with positive sign guard (Qwen hallucinates -0.08 -> crop has +0.08)
+            fake_ro = mock.MagicMock()
+            fake_ro.chat_image_stream.return_value = {
+                "text": json.dumps({"roundOff": -0.08, "detectedLabels": ["Round Off"]})
+            }
+            with mock.patch.object(hybrid_merger, "_rapidocr_boxes_fallback", return_value=("Round Off 0.08", [])), \
+                 mock.patch.object(region_locator, "locate_agent_regions", side_effect=AssertionError("locate_agent_regions must NOT run during cropped Re-OCR")):
+                res_ro = hybrid_merger.run_user_region_reocr(
+                    wo,
+                    [{"agentName": "round_off", "regionId": "ro_1", "pageIndex": 0, "x1": 0.65, "y1": 0.70, "x2": 0.90, "y2": 0.76}],
+                    llama_server=td_p / "llama-server.exe",
+                    qwen_model=td_p / "qwen.gguf",
+                    qwen_mmproj=None,
+                    work_dir=td_p / "reocr_ro",
+                    client_gstin=CLIENT_GSTIN,
+                    memory_db=str(td_p / "mem2.db"),
+                    server_session=fake_ro,
+                    existing_regions=existing_regions,
+                )
+            self.assertTrue(res_ro["ok"])
+            self.assertAlmostEqual(res_ro["canonical"]["roundOff"], 0.08, places=2)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ public static class AgentCalculationEngine
             "buyer_direction" or "buyer_identity" => "buyer_direction",
             "line_items" or "item_table" => "line_items",
             "discount_charges" or "discount_roundoff" => "discount_charges",
+            "round_off" or "roundoff" or "rounding" => "round_off",
             "totals_words" or "footer_grand_total" => "totals_words",
             "qr_authority" or "qr_cross_check" => "qr_authority",
             var other => other
@@ -30,7 +31,8 @@ public static class AgentCalculationEngine
         ("line_items", "Item Table & Row Structure"),
         ("hsn_classification", "HSN / SAC & GST % Rate"),
         ("tax_summary_slab", "Tax Summary & GST Slabs"),
-        ("discount_charges", "Discounts, Scheme & Round-Off"),
+        ("discount_charges", "Discounts & Scheme"),
+        ("round_off", "Round Off"),
         ("totals_words", "Grand Total & Amount in Words"),
         ("qr_authority", "e-Invoice QR Cross-Check"),
     ];
@@ -42,15 +44,16 @@ public static class AgentCalculationEngine
         var existingByName = result.AgentRegions
             .Where(r => !string.IsNullOrWhiteSpace(r.AgentName))
             .GroupBy(r => CanonicalAgentKey(r.AgentName), StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
 
-        var ordered = new List<AgentRegionBox>(DefaultAgents.Length);
+        var ordered = new List<AgentRegionBox>(DefaultAgents.Length + 4);
         foreach (var (name, displayName) in DefaultAgents)
         {
-            if (!existingByName.TryGetValue(name, out var box))
+            if (!existingByName.TryGetValue(name, out var boxesForAgent) || boxesForAgent.Count == 0)
             {
-                box = new AgentRegionBox
+                var blankBox = new AgentRegionBox
                 {
+                    RegionId = $"{name}#1",
                     AgentName = name,
                     DisplayName = displayName,
                     PageIndex = 0,
@@ -62,16 +65,27 @@ public static class AgentCalculationEngine
                     Y2 = 0.0,
                     SourceEngine = string.IsNullOrWhiteSpace(result.EngineUsed) ? "Auto" : result.EngineUsed,
                 };
+                blankBox.Properties ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                PopulateAgentDetails(result, blankBox);
+                ordered.Add(blankBox);
             }
             else
             {
-                box.AgentName = name;
+                for (var bi = 0; bi < boxesForAgent.Count; bi++)
+                {
+                    var box = boxesForAgent[bi];
+                    box.AgentName = name;
+                    if (string.IsNullOrWhiteSpace(box.RegionId))
+                        box.RegionId = $"{name}#{bi + 1}";
+                    var baseDisp = string.IsNullOrWhiteSpace(box.DisplayName) ? displayName : box.DisplayName;
+                    if (bi > 0 && !baseDisp.Contains('#', StringComparison.Ordinal))
+                        baseDisp = $"{displayName} #{bi + 1}";
+                    box.DisplayName = baseDisp;
+                    box.Properties ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    PopulateAgentDetails(result, box);
+                    ordered.Add(box);
+                }
             }
-            if (string.IsNullOrWhiteSpace(box.DisplayName))
-                box.DisplayName = displayName;
-            box.Properties ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            PopulateAgentDetails(result, box);
-            ordered.Add(box);
         }
 
         // Preserve any non-standard agent boxes if present
@@ -108,6 +122,11 @@ public static class AgentCalculationEngine
 
         var isInclusive = result.TaxBasis.Equals("Inclusive", StringComparison.OrdinalIgnoreCase);
         var isInterstate = IsInterstateTransaction(result);
+        var dMode = result.DiscountMode.Trim().Equals("PostTax", StringComparison.OrdinalIgnoreCase)
+            ? "PostTax"
+            : "PreTax";
+        result.DiscountMode = dMode;
+        var invDiscount = Math.Abs(result.InvoiceDiscount);
 
         foreach (var row in result.Rows)
         {
@@ -134,13 +153,56 @@ public static class AgentCalculationEngine
             {
                 var inferredBase = isInclusive
                     ? (row.LineTotal > 0m ? row.LineTotal : row.Taxable)
-                    : (row.Taxable > 0m ? row.Taxable : (row.Quantity > 0m && row.Rate > 0m
-                        ? Round2(row.Quantity * row.Rate - row.Discount)
-                        : row.LineTotal));
+                    : (row.Taxable > 0m
+                        ? (invDiscount > 0m ? Round2(row.Taxable + row.Discount) : row.Taxable)
+                        : (row.Quantity > 0m && row.Rate > 0m
+                            ? Round2(row.Quantity * row.Rate - (invDiscount > 0m ? 0m : row.Discount))
+                            : row.LineTotal));
                 if (inferredBase > 0m) row.OcrBaseAmount = inferredBase;
             }
+        }
 
-            var baseAmt = row.OcrBaseAmount;
+        // Pro-rata map InvoiceDiscount across active Item rows when DiscountMode is PreTax (or clear row discounts under PostTax)
+        var discountAlloc = new Dictionary<InvoiceLineItem, decimal>();
+        if (invDiscount > 0m)
+        {
+            var discTargets = result.Rows
+                .Where(r => r.RowKind == "Item" && r.OcrBaseAmount > 0m)
+                .ToList();
+            if (dMode == "PreTax" && discTargets.Count > 0)
+            {
+                var sumBase = Round2(discTargets.Sum(r => r.OcrBaseAmount));
+                if (sumBase > invDiscount)
+                {
+                    var remD = invDiscount;
+                    for (var i = 0; i < discTargets.Count; i++)
+                    {
+                        var r = discTargets[i];
+                        var part = i == discTargets.Count - 1
+                            ? Round2(remD)
+                            : Round2(invDiscount * r.OcrBaseAmount / sumBase);
+                        if (i < discTargets.Count - 1) remD = Round2(remD - part);
+                        r.Discount = part;
+                        discountAlloc[r] = part;
+                    }
+                }
+            }
+            else if (dMode == "PostTax")
+            {
+                foreach (var r in discTargets)
+                    r.Discount = 0m;
+            }
+        }
+
+        foreach (var row in result.Rows)
+        {
+            if (row.RowKind is "IgnoredSummary" or "FreeZeroValue")
+                continue;
+
+            var rowDisc = discountAlloc.TryGetValue(row, out var allocD) ? allocD : 0m;
+            var baseAmt = invDiscount > 0m && dMode == "PreTax"
+                ? Math.Max(0m, Round2(row.OcrBaseAmount - rowDisc))
+                : row.OcrBaseAmount;
             if (baseAmt <= 0m && row.Taxable == 0m && row.LineTotal == 0m)
                 continue;
 
@@ -211,21 +273,46 @@ public static class AgentCalculationEngine
             result.SgstTotal = Round2(itemRows.Sum(r => r.Sgst));
             result.IgstTotal = Round2(itemRows.Sum(r => r.Igst));
             result.CessTotal = Round2(itemRows.Sum(r => r.Cess));
+            result.DiscountTotal = invDiscount > 0m && dMode == "PostTax"
+                ? Round2(invDiscount)
+                : Round2(itemRows.Sum(r => r.Discount));
+            result.GstSlabs = itemRows
+                .GroupBy(r => r.GstRate)
+                .OrderBy(g => g.Key)
+                .Select(g =>
+                {
+                    var cg = Round2(g.Sum(x => x.Cgst));
+                    var sg = Round2(g.Sum(x => x.Sgst));
+                    var ig = Round2(g.Sum(x => x.Igst));
+                    var cs = Round2(g.Sum(x => x.Cess));
+                    return new InvoiceGstSlab
+                    {
+                        GstRate = g.Key,
+                        Taxable = Round2(g.Sum(x => x.Taxable)),
+                        Cgst = cg,
+                        Sgst = sg,
+                        Igst = ig,
+                        Cess = cs,
+                        CombinedTax = Round2(cg + sg + ig + cs)
+                    };
+                })
+                .ToList();
         }
 
+        var postTaxDed = dMode == "PostTax" ? invDiscount : 0m;
         if (syncRoundOff && result.InvoiceTotal > 0m)
         {
             var taxSum = result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal;
-            result.RoundOff = Round2(result.InvoiceTotal - (result.TaxableTotal + taxSum - result.CreditNoteTotal));
+            result.RoundOff = Round2(result.InvoiceTotal - (result.TaxableTotal + taxSum - result.CreditNoteTotal - postTaxDed));
         }
         else if (result.InvoiceTotal <= 0m)
         {
             var taxSum = result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal;
-            result.InvoiceTotal = Round2(result.TaxableTotal + taxSum - result.CreditNoteTotal + result.RoundOff);
+            result.InvoiceTotal = Round2(result.TaxableTotal + taxSum - result.CreditNoteTotal - postTaxDed + result.RoundOff);
         }
 
         // Clear stale Python worker math blockers once user recalculation balances the invoice
-        var calcGrand = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal + result.RoundOff);
+        var calcGrand = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal - postTaxDed + result.RoundOff);
         if (result.InvoiceTotal > 0m && Math.Abs(calcGrand - result.InvoiceTotal) <= 1.00m)
         {
             result.WorkerBlockingIssues.Clear();
@@ -497,23 +584,36 @@ public static class AgentCalculationEngine
 
             case "discount_charges":
                 box.Passed = true;
-                box.Summary = $"Disc: {result.DiscountTotal:N2} | InvDisc: {result.InvoiceDiscount:N2} ({result.DiscountMode}) | CN: {result.CreditNoteTotal:N2} | RO: {result.RoundOff:+0.00;-0.00;0.00}";
+                box.Summary = $"Disc: {result.DiscountTotal:N2} ({result.DiscountMode})" + (result.CreditNoteTotal > 0m ? $" | CN: {result.CreditNoteTotal:N2}" : string.Empty);
                 box.IssueText = string.Empty;
-                box.FormulaText = $"LineDiscountSum={result.DiscountTotal:N2} | InvoiceDiscount={result.InvoiceDiscount:N2} (DiscountMode={result.DiscountMode}) | CreditNote={result.CreditNoteTotal:N2} | RoundOff={result.RoundOff:+0.00;-0.00;0.00}";
+                box.FormulaText = $"LineDiscountSum={result.DiscountTotal:N2} | InvoiceDiscount={result.InvoiceDiscount:N2} (DiscountMode={result.DiscountMode}) | CreditNote={result.CreditNoteTotal:N2}";
                 box.Properties["discountTotal"] = result.DiscountTotal.ToString("0.00", inv);
                 box.Properties["invoiceDiscount"] = result.InvoiceDiscount.ToString("0.00", inv);
                 box.Properties["discountMode"] = result.DiscountMode;
                 box.Properties["creditNoteTotal"] = result.CreditNoteTotal.ToString("0.00", inv);
+                break;
+
+            case "round_off":
+                var roPass = Math.Abs(result.RoundOff) <= 5.0m;
+                var roPostTax = result.DiscountMode.Equals("PostTax", StringComparison.OrdinalIgnoreCase) ? Math.Abs(result.InvoiceDiscount) : 0m;
+                var beforeRo = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal - roPostTax);
+                box.Passed = roPass;
+                box.Summary = $"Round Off: {result.RoundOff:+0.00;-0.00;0.00}";
+                box.IssueText = roPass ? string.Empty : $"Large round-off ({result.RoundOff:+0.00;-0.00;0.00})";
+                box.FormulaText = $"CalcBeforeRO={beforeRo:N2} + RoundOff={result.RoundOff:+0.00;-0.00;0.00} = {Round2(beforeRo + result.RoundOff):N2}" + (result.InvoiceTotal > 0m ? $" vs Printed={result.InvoiceTotal:N2}" : string.Empty);
                 box.Properties["roundOff"] = result.RoundOff.ToString("0.00", inv);
                 break;
 
             case "totals_words":
-                var calc = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal + result.RoundOff);
+                var twPostTax = result.DiscountMode.Equals("PostTax", StringComparison.OrdinalIgnoreCase) ? Math.Abs(result.InvoiceDiscount) : 0m;
+                var calc = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal - twPostTax + result.RoundOff);
                 var diff = Round2(calc - result.InvoiceTotal);
                 box.Passed = result.InvoiceTotal > 0m && Math.Abs(diff) <= 1.00m;
                 box.Summary = $"Calc {calc:N2} vs Printed {result.InvoiceTotal:N2} (diff {diff:+0.00;-0.00;0.00})";
                 box.IssueText = result.InvoiceTotal <= 0m ? "Grand Total is zero/missing" : (Math.Abs(diff) > 1.00m ? $"Grand total diff {diff:N2}" : string.Empty);
-                box.FormulaText = $"Taxable ({result.TaxableTotal:N2}) + CGST ({result.CgstTotal:N2}) + SGST ({result.SgstTotal:N2}) + IGST ({result.IgstTotal:N2}) + Cess ({result.CessTotal:N2}) - CreditNote ({result.CreditNoteTotal:N2}) + RoundOff ({result.RoundOff:+0.00;-0.00;0.00}) = {calc:N2} vs Printed InvoiceTotal ({result.InvoiceTotal:N2}) [diff {diff:+0.00;-0.00;0.00}]";
+                box.FormulaText = twPostTax > 0m
+                    ? $"Taxable ({result.TaxableTotal:N2}) + CGST ({result.CgstTotal:N2}) + SGST ({result.SgstTotal:N2}) + IGST ({result.IgstTotal:N2}) + Cess ({result.CessTotal:N2}) - CreditNote ({result.CreditNoteTotal:N2}) - PostTaxDisc ({twPostTax:N2}) + RoundOff ({result.RoundOff:+0.00;-0.00;0.00}) = {calc:N2} vs Printed InvoiceTotal ({result.InvoiceTotal:N2}) [diff {diff:+0.00;-0.00;0.00}]"
+                    : $"Taxable ({result.TaxableTotal:N2}) + CGST ({result.CgstTotal:N2}) + SGST ({result.SgstTotal:N2}) + IGST ({result.IgstTotal:N2}) + Cess ({result.CessTotal:N2}) - CreditNote ({result.CreditNoteTotal:N2}) + RoundOff ({result.RoundOff:+0.00;-0.00;0.00}) = {calc:N2} vs Printed InvoiceTotal ({result.InvoiceTotal:N2}) [diff {diff:+0.00;-0.00;0.00}]";
                 box.Properties["calculatedTotal"] = calc.ToString("0.00", inv);
                 box.Properties["invoiceTotal"] = result.InvoiceTotal.ToString("0.00", inv);
                 box.Properties["diff"] = diff.ToString("0.00", inv);

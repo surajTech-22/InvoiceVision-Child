@@ -691,7 +691,7 @@ internal static class Program
             ]
         };
         AgentCalculationEngine.BuildOrRefreshAgentViews(res);
-        Check(res.AgentRegions.Count == 9, $"Expected 9 agent views, got {res.AgentRegions.Count}");
+        Check(res.AgentRegions.Count == 10, $"Expected 10 agent views, got {res.AgentRegions.Count}");
         Check(!string.IsNullOrWhiteSpace(res.Seller.Pan) && res.Seller.Pan == "ABCDE1234F", "Seller PAN should be derived from GSTIN");
 
         // Switch to Inclusive then back to Exclusive -> must return cleanly to 1000 + 90 + 90 = 1180
@@ -920,5 +920,71 @@ internal static class Program
             "PendingLearnedLabels must round-trip cleanly from worker JSON");
         Check(pendingConv.SkippedConflictLabels.Count == 1 && pendingConv.SkippedConflictLabels[0].OwnerAgent == "totals_words",
             "SkippedConflictLabels must round-trip cleanly from worker JSON");
+
+        // 8. v2.10.9: Separate discount_charges & round_off (10 default agents), PreTax vs PostTax DiscountMode recalculation, and multi-box preservation
+        var sepRes = new InvoiceExtractionResult
+        {
+            DocumentType = "Tax Invoice",
+            InvoiceNumber = "SID-2603004307",
+            InvoiceDate = "2026-10-08",
+            TaxBasis = "Exclusive",
+            DiscountMode = "PreTax",
+            InvoiceDiscount = 16.64m,
+            RoundOff = 0.08m,
+            InvoiceTotal = 635.00m,
+            Seller = new InvoicePartyInfo { Name = "SIDDAGANGA AGENCIES", Gstin = seller },
+            Buyer = new InvoicePartyInfo { Name = "BALAJI TRADING CO", Gstin = buyer },
+            Rows =
+            [
+                new InvoiceLineItem
+                {
+                    LineNumber = 1,
+                    Description = "SAH MEN BR.CHARGE",
+                    HsnSac = "33049910",
+                    Quantity = 72m,
+                    Rate = 7.70m,
+                    OcrBaseAmount = 554.70m,
+                    Taxable = 554.70m,
+                    GstRate = 18m,
+                    LockGstRate = true,
+                    Cgst = 49.92m,
+                    Sgst = 49.92m,
+                    LineTotal = 654.54m
+                }
+            ]
+        };
+        AgentCalculationEngine.RecalculateFromOcrBase(sepRes);
+        Check(sepRes.AgentRegions.Count == 10, $"Expected 10 separated agent views, got {sepRes.AgentRegions.Count}");
+        Check(sepRes.AgentRegions.Any(r => r.AgentName == "discount_charges") && sepRes.AgentRegions.Any(r => r.AgentName == "round_off"),
+            "Both discount_charges and round_off agents must exist separately");
+        Check(Math.Abs(sepRes.TaxableTotal - 538.06m) <= 0.02m && Math.Abs(sepRes.CgstTotal - 48.43m) <= 0.02m && Math.Abs(sepRes.SgstTotal - 48.43m) <= 0.02m,
+            $"PreTax InvoiceDiscount 16.64 should reduce Taxable=538.06, CGST=48.43, SGST=48.43 (got Tax={sepRes.TaxableTotal}, CGST={sepRes.CgstTotal})");
+        var twPre = sepRes.AgentRegions.First(r => r.AgentName == "totals_words");
+        Check(twPre.Passed, $"PreTax totals_words must PASS at printed 635.00, got Issue={twPre.IssueText}");
+
+        sepRes.DiscountMode = "PostTax";
+        AgentCalculationEngine.RecalculateFromOcrBase(sepRes);
+        Check(Math.Abs(sepRes.TaxableTotal - 554.70m) <= 0.02m && Math.Abs(sepRes.CgstTotal - 49.92m) <= 0.02m,
+            $"PostTax InvoiceDiscount must leave Taxable=554.70 and CGST=49.92 untouched (got Tax={sepRes.TaxableTotal}, CGST={sepRes.CgstTotal})");
+        var twPost = sepRes.AgentRegions.First(r => r.AgentName == "totals_words");
+        Check(twPost.Properties["calculatedTotal"] == "637.98",
+            $"PostTax calculatedTotal must reflect Taxable+Tax-PostTaxDisc+RO=637.98, got {twPost.Properties["calculatedTotal"]}");
+
+        sepRes.AgentRegions.Add(new AgentRegionBox
+        {
+            AgentName = "discount_charges",
+            DisplayName = "Discounts & Scheme",
+            RegionId = "dc_box_extra",
+            PageIndex = 0,
+            X1 = 0.25,
+            Y1 = 0.55,
+            X2 = 0.45,
+            Y2 = 0.65,
+            HasRegion = true,
+            IsUserDrawn = true
+        });
+        AgentCalculationEngine.BuildOrRefreshAgentViews(sepRes);
+        Check(sepRes.AgentRegions.Count(r => r.AgentName == "discount_charges") == 2,
+            $"Multi-box BuildOrRefreshAgentViews must preserve multiple boxes per agent (got {sepRes.AgentRegions.Count(r => r.AgentName == "discount_charges")})");
     }
 }

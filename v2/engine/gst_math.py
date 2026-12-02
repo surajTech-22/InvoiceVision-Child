@@ -1071,10 +1071,15 @@ def audit_invoice_math(
     header_cgst_sgst_ok = (igst_total > 0) or (abs(cgst_total - sgst_total) <= 0.005)
     header_tax_cap_ok = eff_tx <= 0 or eff_tax <= eff_tx * 0.42
 
-    expected_grand = eff_tx + eff_tax + eff_cess - credit_note + round_off
+    post_tax_disc = (
+        abs(float(inv.get("invoiceDiscount") or 0.0))
+        if str(inv.get("discountMode") or "").strip().lower() == "posttax"
+        else 0.0
+    )
+    expected_grand = eff_tx + eff_tax + eff_cess - credit_note - post_tax_disc + round_off
     grand_diff = abs(expected_grand - invoice_total) if invoice_total > 0 else 9999.0
     grand_balanced = invoice_total > 0 and (
-        grand_diff <= 1.05 or abs((eff_tx + eff_tax + eff_cess - credit_note) - invoice_total) <= 1.05
+        grand_diff <= 1.05 or abs((eff_tx + eff_tax + eff_cess - credit_note - post_tax_disc) - invoice_total) <= 1.05
     )
 
     blocking_issues: List[str] = []
@@ -1349,13 +1354,24 @@ def _audit_child_hsn_classification(inv: Dict[str, Any], meta_ctx: Dict[str, Any
 
 
 def _audit_child_discount_charges(inv: Dict[str, Any], meta_ctx: Dict[str, Any]) -> Dict[str, Any]:
-    ro = float(inv.get("roundOff") or 0.0)
+    disc = max(float(inv.get("discountTotal") or 0.0), float(inv.get("invoiceDiscount") or 0.0))
+    d_mode = str(inv.get("discountMode") or "PreTax")
     cn = float(inv.get("creditNoteTotal") or 0.0)
+    return {
+        "passed": True,
+        "blocking": [],
+        "warnings": [],
+        "metrics": {"discountTotal": disc, "discountMode": d_mode, "creditNoteTotal": cn},
+    }
+
+
+def _audit_child_round_off(inv: Dict[str, Any], meta_ctx: Dict[str, Any]) -> Dict[str, Any]:
+    ro = float(inv.get("roundOff") or 0.0)
     return {
         "passed": abs(ro) <= 5.0,
         "blocking": [],
         "warnings": ([] if abs(ro) <= 5.0 else [f"Large round-off ({ro:.2f})."]),
-        "metrics": {"roundOff": ro, "creditNoteTotal": cn},
+        "metrics": {"roundOff": ro},
     }
 
 
@@ -1417,6 +1433,7 @@ for _acat, _afn in (
     ("line_items", _audit_child_line_items),
     ("hsn_classification", _audit_child_hsn_classification),
     ("discount_charges", _audit_child_discount_charges),
+    ("round_off", _audit_child_round_off),
     ("tax_summary_slab", _audit_child_tax_summary_slab),
     ("totals_words", _audit_child_totals_words),
 ):
