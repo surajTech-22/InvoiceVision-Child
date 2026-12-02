@@ -986,5 +986,47 @@ internal static class Program
         AgentCalculationEngine.BuildOrRefreshAgentViews(sepRes);
         Check(sepRes.AgentRegions.Count(r => r.AgentName == "discount_charges") == 2,
             $"Multi-box BuildOrRefreshAgentViews must preserve multiple boxes per agent (got {sepRes.AgentRegions.Count(r => r.AgentName == "discount_charges")})");
+
+        // 9. v2.10.10: Legacy combined v2.10.8 "Discounts & Round Off" box migrates cleanly to round_off when only RoundOff exists
+        var migRes = new InvoiceExtractionResult
+        {
+            DocumentType = "Tax Invoice",
+            InvoiceNumber = "MIG-01",
+            TaxBasis = "Exclusive",
+            DiscountTotal = 0m,
+            InvoiceDiscount = 0m,
+            RoundOff = 0.08m,
+            InvoiceTotal = 100.08m,
+            Seller = new InvoicePartyInfo { Name = "S", Gstin = seller },
+            Buyer = new InvoicePartyInfo { Name = "B", Gstin = buyer },
+            AgentRegions =
+            [
+                new AgentRegionBox
+                {
+                    RegionId = "discount_charges#1",
+                    AgentName = "discount_charges",
+                    DisplayName = "Discounts & Round Off",
+                    PageIndex = 0,
+                    X1 = 0.426,
+                    Y1 = 0.596,
+                    X2 = 0.458,
+                    Y2 = 0.902,
+                    HasRegion = true,
+                    Properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["invoiceDiscount"] = "0.00",
+                        ["roundOff"] = "0.08",
+                        ["zoneMethod"] = "agent_emitted"
+                    }
+                }
+            ]
+        };
+        AgentCalculationEngine.BuildOrRefreshAgentViews(migRes);
+        var migDisc = migRes.AgentRegions.First(r => r.AgentName == "discount_charges");
+        var migRo = migRes.AgentRegions.First(r => r.AgentName == "round_off");
+        Check(!migDisc.HasRegion && migDisc.DisplayName == "Discounts & Scheme",
+            $"Legacy combined discount box with 0 discount must clear and normalize title, got Has={migDisc.HasRegion}, Name={migDisc.DisplayName}");
+        Check(migRo.HasRegion && Math.Abs(migRo.X1 - 0.426) < 0.001 && migRo.DisplayName == "Round Off",
+            $"Legacy combined Round Off box must migrate onto round_off agent, got Has={migRo.HasRegion}, X1={migRo.X1}");
     }
 }

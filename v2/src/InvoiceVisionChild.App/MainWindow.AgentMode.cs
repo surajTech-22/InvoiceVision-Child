@@ -964,6 +964,9 @@ public partial class MainWindow
                 var agentCount = _currentResult.AgentRegions.Count(b => b.AgentName.Equals(existingSel.AgentName, StringComparison.OrdinalIgnoreCase));
                 var nextNum = agentCount + 1;
                 var baseDisp = existingSel.DisplayName;
+                if (existingSel.AgentName.Equals("discount_charges", StringComparison.OrdinalIgnoreCase) &&
+                    baseDisp.Contains("Round Off", StringComparison.OrdinalIgnoreCase))
+                    baseDisp = "Discounts & Scheme";
                 var hashIdx = baseDisp.IndexOf('#', StringComparison.Ordinal);
                 if (hashIdx > 0) baseDisp = baseDisp[..hashIdx].Trim();
                 targetBox = new AgentRegionBox

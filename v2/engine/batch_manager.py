@@ -925,7 +925,7 @@ class ManagerAgent:
         # while independent sub-agents inside each wave run concurrently in the reusable pool.
         waves = [
             [c for c in ("qr_authority", "multipage_continuity") if c in categories],
-            [c for c in ("supplier_identity", "buyer_direction", "invoice_header", "discount_charges") if c in categories],
+            [c for c in ("supplier_identity", "buyer_direction", "invoice_header", "discount_charges", "round_off") if c in categories],
             [c for c in ("line_items",) if c in categories],
             [c for c in ("hsn_classification",) if c in categories],
             [c for c in ("tax_summary_slab",) if c in categories],

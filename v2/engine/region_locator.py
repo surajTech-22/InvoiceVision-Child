@@ -2619,9 +2619,9 @@ def locate_agent_regions(
         disc_anchors = max(
             disc_u_groups,
             key=lambda g: (
-                sum(1 for b in g if any(k in b["norm"] for k in ("scheme", "discount", "roundoff", "crnote", "credit", "dbnote", "cdamt"))) > 0,
+                sum(1 for b in g if any(k in b["norm"] for k in ("scheme", "discount", "crnote", "credit", "dbnote", "cdamt"))) > 0,
                 sum(1 for b in g if any(p.search(b["text"]) for p in disc_non_zero_pats)),
-                sum(1 for b in g if any(k in b["norm"] for k in ("scheme", "discount", "roundoff"))),
+                sum(1 for b in g if any(k in b["norm"] for k in ("scheme", "discount"))),
                 len(g),
             ),
         )

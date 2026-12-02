@@ -46,6 +46,64 @@ public static class AgentCalculationEngine
             .GroupBy(r => CanonicalAgentKey(r.AgentName), StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
 
+        // Migrate legacy combined v2.10.8 "Discounts & Round Off" box -> round_off when no discount exists
+        if (existingByName.TryGetValue("discount_charges", out var legacyDiscList) &&
+            legacyDiscList.Count == 1 &&
+            legacyDiscList[0].HasRegion &&
+            result.DiscountTotal == 0m &&
+            result.InvoiceDiscount == 0m &&
+            Math.Abs(result.RoundOff) > 0m &&
+            (!existingByName.TryGetValue("round_off", out var existingRoList) || existingRoList.All(r => !r.HasRegion)))
+        {
+            var legacyDisc = legacyDiscList[0];
+            var hasRoMarker = legacyDisc.DisplayName.Contains("Round Off", StringComparison.OrdinalIgnoreCase) ||
+                (legacyDisc.Properties is not null &&
+                 legacyDisc.Properties.TryGetValue("roundOff", out var roProp) &&
+                 decimal.TryParse(roProp, NumberStyles.Any, CultureInfo.InvariantCulture, out var roPropDec) &&
+                 Math.Abs(roPropDec) > 0m);
+            if (hasRoMarker)
+            {
+                var migratedRo = new AgentRegionBox
+                {
+                    RegionId = "round_off#1",
+                    AgentName = "round_off",
+                    DisplayName = "Round Off",
+                    PageIndex = legacyDisc.PageIndex,
+                    X1 = legacyDisc.X1,
+                    Y1 = legacyDisc.Y1,
+                    X2 = legacyDisc.X2,
+                    Y2 = legacyDisc.Y2,
+                    HasRegion = true,
+                    IsUserDrawn = legacyDisc.IsUserDrawn,
+                    DetectedOrientationDeg = legacyDisc.DetectedOrientationDeg,
+                    SourceEngine = legacyDisc.SourceEngine,
+                    ExtractedBy = legacyDisc.ExtractedBy,
+                    SubAgent = "round_off (Category Sub-Agent)",
+                    ChildAgent = "audit_round_off",
+                    ProvenanceChain = legacyDisc.ProvenanceChain,
+                    IsModified = legacyDisc.IsModified,
+                    UserHint = legacyDisc.UserHint,
+                    Properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                };
+                if (legacyDisc.Properties is not null &&
+                    legacyDisc.Properties.TryGetValue("zoneMethod", out var zm) &&
+                    !string.IsNullOrWhiteSpace(zm))
+                {
+                    migratedRo.Properties["zoneMethod"] = zm;
+                }
+                existingByName["round_off"] = [migratedRo];
+
+                legacyDisc.DisplayName = "Discounts & Scheme";
+                legacyDisc.HasRegion = false;
+                legacyDisc.IsUserDrawn = false;
+                legacyDisc.IsModified = false;
+                legacyDisc.X1 = 0.0;
+                legacyDisc.Y1 = 0.0;
+                legacyDisc.X2 = 0.0;
+                legacyDisc.Y2 = 0.0;
+            }
+        }
+
         var ordered = new List<AgentRegionBox>(DefaultAgents.Length + 4);
         foreach (var (name, displayName) in DefaultAgents)
         {
@@ -78,8 +136,12 @@ public static class AgentCalculationEngine
                     if (string.IsNullOrWhiteSpace(box.RegionId))
                         box.RegionId = $"{name}#{bi + 1}";
                     var baseDisp = string.IsNullOrWhiteSpace(box.DisplayName) ? displayName : box.DisplayName;
-                    if (bi > 0 && !baseDisp.Contains('#', StringComparison.Ordinal))
-                        baseDisp = $"{displayName} #{bi + 1}";
+                    if (name == "discount_charges" && baseDisp.Contains("Round Off", StringComparison.OrdinalIgnoreCase))
+                        baseDisp = displayName;
+                    else if (name == "round_off" && baseDisp.Contains("Discount", StringComparison.OrdinalIgnoreCase))
+                        baseDisp = displayName;
+                    if (boxesForAgent.Count > 1 && !baseDisp.Contains('#', StringComparison.Ordinal))
+                        baseDisp = $"{baseDisp} #{bi + 1}";
                     box.DisplayName = baseDisp;
                     box.Properties ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                     PopulateAgentDetails(result, box);

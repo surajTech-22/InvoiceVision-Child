@@ -58,8 +58,8 @@ public partial class MainWindow : Window
         _lastSavedResultPath = launch.ResultPath;
 
         var asmVer = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-        var verTag = asmVer is not null ? $"v{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "v2.10.9";
-        VersionBadgeText.Text = $"{verTag} · LightOn 1B + GLM Table Analyzer + Qwen3-VL-4B";
+        var verTag = asmVer is not null ? $"v{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "v2.10.10";
+        VersionBadgeText.Text = $"{verTag} · LightOn 1B + GLM + Qwen3-VL-4B";
 
         RowsGrid.ItemsSource = _rows;
         SlabsGrid.ItemsSource = _slabs;
@@ -459,7 +459,7 @@ public partial class MainWindow : Window
             if (!string.IsNullOrWhiteSpace(dir))
             {
                 var flagPath = Path.Combine(dir, "handoff_updated.flag");
-                InvoiceExtractionOrchestrator.WriteJsonAtomically(flagPath, new
+                var flagJson = JsonSerializer.Serialize(new
                 {
                     updatedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
                     invoiceNumber = _currentResult.InvoiceNumber,
@@ -469,7 +469,8 @@ public partial class MainWindow : Window
                     sellerPan = _currentResult.Seller.Pan,
                     sellerAddress = _currentResult.Seller.Address,
                     pendingLearnedLabelsCount = _currentResult.PendingLearnedLabels.Count
-                });
+                }, JsonOptions);
+                File.WriteAllText(flagPath, flagJson, new UTF8Encoding(false));
             }
         }
         catch { }
@@ -478,9 +479,11 @@ public partial class MainWindow : Window
         var launchedFromAah = _launch.ClientId > 0 || !string.IsNullOrWhiteSpace(_launch.ScanId);
         if (launchedFromAah)
         {
+            var timeTag = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            VerifyBannerText.Text = $"✓ Saved & passed to AAH ({timeTag}) · Score {_currentResult.Verification.Score}/100 ({_currentResult.InvoiceTotal:N2})";
             StatusFooterText.Text = _currentResult.PendingLearnedLabels.Count > 0
-                ? $"Saved & passed to AAH ({_currentResult.PendingLearnedLabels.Count} pending label(s) will save for supplier + globally on Confirm in AAH): {target}"
-                : "Saved & passed to AAH: " + target;
+                ? $"Saved & passed to AAH ({timeTag}) · {_currentResult.PendingLearnedLabels.Count} pending label(s) will save for supplier + globally on Confirm in AAH: {target}"
+                : $"Saved & passed to AAH ({timeTag}): {target}";
             return;
         }
 
@@ -703,7 +706,7 @@ public partial class MainWindow : Window
         else
         {
             MainSplitterCol.Width = new GridLength(6);
-            RightReviewCol.MinWidth = 540;
+            RightReviewCol.MinWidth = 420;
             LeftPhotoCol.Width = _savedLeftColWidth.Value > 0 ? _savedLeftColWidth : new GridLength(43, GridUnitType.Star);
             RightReviewCol.Width = _savedRightColWidth.Value > 0 ? _savedRightColWidth : new GridLength(57, GridUnitType.Star);
             MainGridSplitter.Visibility = Visibility.Visible;

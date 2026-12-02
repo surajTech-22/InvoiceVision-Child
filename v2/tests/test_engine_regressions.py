@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.9")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.10")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -3458,8 +3458,15 @@ Net Amount Payable 7515.00"""
                 ])
                 init_regs = region_locator.locate_agent_regions([str(img_p)], can, audit=can["_audit"])
                 self.assertEqual(len(init_regs), 10)
-                self.assertTrue(any(r["agentName"] == "discount_charges" for r in init_regs))
-                self.assertTrue(any(r["agentName"] == "round_off" for r in init_regs))
+                d_init = next(r for r in init_regs if r["agentName"] == "discount_charges")
+                ro_init = next(r for r in init_regs if r["agentName"] == "round_off")
+                self.assertEqual(d_init["displayName"], "Discounts & Scheme")
+                self.assertEqual(ro_init["displayName"], "Round Off")
+                self.assertTrue(ro_init["hasRegion"])
+                self.assertNotEqual(
+                    (round(d_init["x1"], 3), round(d_init["y1"], 3), round(d_init["x2"], 3), round(d_init["y2"], 3)),
+                    (round(ro_init["x1"], 3), round(ro_init["y1"], 3), round(ro_init["x2"], 3), round(ro_init["y2"], 3)),
+                )
             finally:
                 region_locator._detect_word_boxes = orig_det
 
