@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -12,6 +13,7 @@ import cv2
 
 _RAPID_OCR_SINGLETON: Any = None
 _RAPID_OCR_TRIED = False
+_RAPID_OCR_LOCK = threading.Lock()
 
 AGENT_DISPLAY_NAMES = {
     "supplier_identity": "Supplier Info",
@@ -112,13 +114,18 @@ _ITEM_STOP_WORDS = {
 def _get_rapid_ocr() -> Any:
     global _RAPID_OCR_SINGLETON, _RAPID_OCR_TRIED
     if not _RAPID_OCR_TRIED:
-        _RAPID_OCR_TRIED = True
-        try:
-            from rapidocr_onnxruntime import RapidOCR  # type: ignore
+        with _RAPID_OCR_LOCK:
+            if not _RAPID_OCR_TRIED:
+                _RAPID_OCR_TRIED = True
+                try:
+                    from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
-            _RAPID_OCR_SINGLETON = RapidOCR()
-        except Exception:
-            _RAPID_OCR_SINGLETON = None
+                    try:
+                        _RAPID_OCR_SINGLETON = RapidOCR(use_cls=False, intra_op_num_threads=4, inter_op_num_threads=1)
+                    except TypeError:
+                        _RAPID_OCR_SINGLETON = RapidOCR()
+                except Exception:
+                    _RAPID_OCR_SINGLETON = None
     return _RAPID_OCR_SINGLETON
 
 
@@ -161,7 +168,8 @@ def _detect_word_boxes(img_path: Path, cache_dir: Optional[Path] = None) -> Tupl
             if max_dim > 1600:
                 scale = 1600.0 / float(max_dim)
                 det_img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
-            res, _ = ocr(det_img)
+            with _RAPID_OCR_LOCK:
+                res, _ = ocr(det_img)
             if res:
                 dh, dw = det_img.shape[:2]
                 for item in res:
@@ -1552,7 +1560,7 @@ def _locate_footer_discount_box(
     disc = float(canonical.get("invoiceDiscount") or 0.0)
     amt_pats = _compile_amount_patterns([abs(x) for x in (ro, disc) if abs(x) > 0.001])
     is_cont_page = int(pg.get("pageIndex") or 0) > 0
-    scheme_kws = ("schemediscount", "totalschemediscount", "bngws", "lessdisc", "tradedisc", "cashdisc", "schemedisc", "totaldisc", "invdisc", "otherdisc", "dbdisc", "specialdisc")
+    scheme_kws = ("schemediscount", "totalschemediscount", "totalscheme", "totalsch", "bngws", "lessdisc", "tradedisc", "cashdisc", "schemedisc", "totaldisc", "invdisc", "otherdisc", "dbdisc", "specialdisc")
     for idx, ln in enumerate(lines):
         norm = ln["norm"]
         has_round = "roundoff" in norm or "rounding" in norm

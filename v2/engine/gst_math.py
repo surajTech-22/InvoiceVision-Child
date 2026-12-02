@@ -188,6 +188,9 @@ def _strip_party_md(s: str) -> str:
 
 def clean_party_name_candidate(s: str) -> str:
     """Normalize and reject obvious noise/label/address-only party name strings."""
+    s_orig = str(s or "").strip()
+    if "{" in s_orig or "}" in s_orig or re.search(r'"\s*:', s_orig):
+        return ""
     s = _strip_party_md(s)
     s = re.sub(r"^\(\s*(?:registered\s+as\s+)?(.+?)\s*\)$", r"\1", s, flags=re.IGNORECASE)
     s = re.sub(
@@ -228,6 +231,9 @@ def clean_party_name_candidate(s: str) -> str:
 
 def is_suspicious_party_name(s: str) -> Tuple[bool, str]:
     """Return (is_suspicious, reason) for an extracted Seller/Buyer firm name."""
+    s_orig = str(s or "").strip()
+    if "{" in s_orig or "}" in s_orig or re.search(r'"\s*:', s_orig) or re.match(r'^\s*"?(?:seller|buyer|name|gstin)"?\s*:', s_orig, re.IGNORECASE):
+        return True, "json_syntax_artifact"
     raw = _strip_party_md(s).strip(" :-|,'\"")
     if not raw:
         return True, "empty"
@@ -311,7 +317,18 @@ def names_match_client(name: str, client_names: List[str]) -> bool:
     return False
 
 
+_QWEN_APPENDIX_RE = re.compile(r"\n*={3,}\s*QWEN3-VL-4B VERIFICATION\s*={3,}[\s\S]*$", re.IGNORECASE)
+
+
+def _strip_qwen_verification_appendix(raw_text: str) -> str:
+    """Remove appended Qwen JSON verification blocks before regex/line-based OCR inspection."""
+    if not raw_text:
+        return ""
+    return _QWEN_APPENDIX_RE.sub("", raw_text)
+
+
 def _infer_client_names_from_raw(raw_text: str, client_gstin: str, known_client_name: str = "", buyer_name: str = "") -> List[str]:
+    raw_text = _strip_qwen_verification_appendix(raw_text)
     names: List[str] = []
     if known_client_name and known_client_name.strip():
         names.append(known_client_name.strip())
@@ -373,7 +390,7 @@ def enforce_post_extraction_ground_rules(
     if meta:
         inv["_meta"] = meta
 
-    raw = raw_text or str(meta.get("raw_text") or "")
+    raw = _strip_qwen_verification_appendix(raw_text or str(meta.get("raw_text") or ""))
     eff_cg_raw = known_client_gstin or str(meta.get("known_client_gstin") or "")
     eff_cn_raw = known_client_name or str(meta.get("known_client_name") or "")
     eff_dir_hint = direction_hint if direction_hint != "Auto" else str(meta.get("direction_hint") or "Auto")
@@ -538,6 +555,14 @@ def enforce_post_extraction_ground_rules(
         if client_names:
             buyer["name"] = client_names[0]
             repairs.append(f"Rule2: filled client buyer.name '{buyer['name']}'")
+
+    # Keep Seller/Buyer PAN synchronized with validated 15-char GSTINs and never leak Seller PAN onto URP Buyer
+    if is_valid_gstin(seller.get("gstin")):
+        seller["pan"] = str(seller["gstin"])[2:12]
+    if is_valid_gstin(buyer.get("gstin")):
+        buyer["pan"] = str(buyer["gstin"])[2:12]
+    elif seller.get("pan") and str(buyer.get("pan") or "").strip().upper() == str(seller.get("pan") or "").strip().upper():
+        buyer["pan"] = ""
 
     inv["seller"] = seller
     inv["buyer"] = buyer
@@ -742,6 +767,7 @@ def independent_cross_verify_invoice(
     inv_no = str(inv.get("invoiceNumber") or "").strip()
     inv_total = float(inv.get("invoiceTotal") or 0.0)
 
+    raw_text = _strip_qwen_verification_appendix(raw_text)
     has_raw = bool((raw_text or "").strip())
     lines = _html_to_logical_lines(raw_text) if has_raw else []
     tbl_split = len(lines)
@@ -926,6 +952,7 @@ def audit_invoice_math(
     meta = inv.get("_meta") if isinstance(inv.get("_meta"), dict) else {}
     if not raw_text and isinstance(meta.get("raw_text"), str):
         raw_text = meta["raw_text"]
+    raw_text = _strip_qwen_verification_appendix(raw_text)
     if not truncated and meta.get("truncated"):
         truncated = True
     if amount_in_words is None and meta.get("amount_in_words"):

@@ -266,12 +266,21 @@ public static class InvoiceExtractionOrchestrator
             SourceFiles = sourceDigests.ToList()
         };
 
+        if (result.DocumentType.Equals("Bill of Supply", StringComparison.OrdinalIgnoreCase) &&
+            (result.CgstTotal + result.SgstTotal + result.IgstTotal) > 0m)
+        {
+            result.DocumentType = "Tax Invoice";
+        }
+
         if (canon.TryGetProperty("seller", out var sellerEl))
         {
             result.Seller.Name = ReadStr(sellerEl, "name");
             result.Seller.Gstin = GstChecksumValidator.NormalizeGstin(ReadStr(sellerEl, "gstin"));
             result.Seller.Address = ReadStr(sellerEl, "address");
-            result.Seller.Pan = ReadStr(sellerEl, "pan").ToUpperInvariant();
+            var rawSellerPan = ReadStr(sellerEl, "pan").ToUpperInvariant();
+            result.Seller.Pan = GstChecksumValidator.IsValidGstin(result.Seller.Gstin)
+                ? result.Seller.Gstin.Substring(2, 10)
+                : rawSellerPan;
             result.Seller.Pincode = ReadStr(sellerEl, "pincode");
         }
         if (canon.TryGetProperty("buyer", out var buyerEl))
@@ -279,7 +288,10 @@ public static class InvoiceExtractionOrchestrator
             result.Buyer.Name = ReadStr(buyerEl, "name");
             result.Buyer.Gstin = GstChecksumValidator.NormalizeGstin(ReadStr(buyerEl, "gstin"));
             result.Buyer.Address = ReadStr(buyerEl, "address");
-            result.Buyer.Pan = ReadStr(buyerEl, "pan").ToUpperInvariant();
+            var rawBuyerPan = ReadStr(buyerEl, "pan").ToUpperInvariant();
+            result.Buyer.Pan = GstChecksumValidator.IsValidGstin(result.Buyer.Gstin)
+                ? result.Buyer.Gstin.Substring(2, 10)
+                : (!string.IsNullOrWhiteSpace(result.Seller.Pan) && rawBuyerPan == result.Seller.Pan ? string.Empty : rawBuyerPan);
             result.Buyer.Pincode = ReadStr(buyerEl, "pincode");
         }
 
@@ -393,6 +405,13 @@ public static class InvoiceExtractionOrchestrator
         else if (request.DirectionHint.Equals("Sales", StringComparison.OrdinalIgnoreCase) ||
                  request.DirectionHint.Equals("Purchase", StringComparison.OrdinalIgnoreCase))
             result.Direction = request.DirectionHint;
+        else if (result.SupplierMemory is { ProfileFound: true, ConfirmedCount: > 0 } mem &&
+                 (mem.PreferredDirection.Equals("Purchase", StringComparison.OrdinalIgnoreCase) ||
+                  mem.PreferredDirection.Equals("Sales", StringComparison.OrdinalIgnoreCase)) &&
+                 string.IsNullOrWhiteSpace(result.Buyer.Gstin) &&
+                 GstChecksumValidator.IsValidGstin(result.Seller.Gstin) &&
+                 !result.Seller.Gstin.Equals(clientGstin, StringComparison.OrdinalIgnoreCase))
+            result.Direction = mem.PreferredDirection;
         else
             result.Direction = "Unknown";
 

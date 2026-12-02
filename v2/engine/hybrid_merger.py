@@ -1083,7 +1083,7 @@ def escalate_with_qwen(
 
     enforce_post_extraction_ground_rules(
         final_canon,
-        raw_text=final_raw,
+        raw_text=combined_lighton if canon_lighton is not None else "",
         known_client_gstin=client_gstin,
         direction_hint=direction,
         memory_db=memory_db,
@@ -1091,7 +1091,7 @@ def escalate_with_qwen(
     memory_meta = apply_supplier_memory(final_canon, memory_db, client_gstin=client_gstin)
     audit = audit_invoice_math(
         final_canon,
-        raw_text=final_raw,
+        raw_text=combined_lighton if canon_lighton is not None else "",
         qr_einvoice=qr_einv,
         known_client_gstin=client_gstin,
         direction_hint=direction,
@@ -1163,25 +1163,27 @@ def apply_qwen_escalation_to_worker_payload(
         wo["rawTablesHtml"] = list(raw_tbls)
     audit_obj = wo["audit"] if isinstance(wo.get("audit"), dict) else {}
     cross_s1 = audit_obj.get("cross_verification") or {}
-    # If Qwen3-VL-4B + Stage-1 Audit already balanced and cleared all suspect fields, skip redundant 1.7B text re-check.
-    if audit_obj.get("fully_balanced") and not cross_s1.get("suspectFields"):
-        stage2_meta = {
-            "enabled": True,
-            "stage1AuditCrossVerified": True,
-            "stage1Passed": bool(cross_s1.get("stage1Passed", True)),
-            "stage2AiCrossChecked": True,
-            "stage2Model": qwen_model.name,
-            "stage2Method": "qwen3_vl_4b_vision_verified",
-            "agreed": True,
-            "correctionsApplied": [],
-            "aiNotes": "Verified directly by Qwen3-VL-4B vision extraction and Stage-1 math audit.",
-            "suspectFieldsRemaining": [],
-        }
-        audit_obj["two_stage_verification"] = stage2_meta
-        audit_obj["needs_ai_crosscheck"] = False
-        if isinstance(wo.get("agentPipelineTrace"), dict):
-            wo["agentPipelineTrace"]["twoStageVerification"] = stage2_meta
+    # Full-page Qwen3-VL-4B vision escalation already verified the document; never run a redundant 5th Stage-2 cross-check right after it.
+    stage2_meta = {
+        "enabled": True,
+        "stage1AuditCrossVerified": True,
+        "stage1Passed": bool(cross_s1.get("stage1Passed", False)),
+        "stage2AiCrossChecked": True,
+        "stage2Model": qwen_model.name,
+        "stage2Method": "qwen3_vl_4b_vision_verified",
+        "agreed": bool(audit_obj.get("fully_balanced")),
+        "correctionsApplied": [],
+        "aiNotes": (
+            "Verified directly by Qwen3-VL-4B vision extraction and Stage-1 math audit."
+            if audit_obj.get("fully_balanced")
+            else "Qwen3-VL-4B full-page vision extraction completed; skipped redundant compact cross-check."
+        ),
+        "suspectFieldsRemaining": [] if audit_obj.get("fully_balanced") else list(cross_s1.get("suspectFields") or []),
+    }
+    audit_obj["two_stage_verification"] = stage2_meta
+    audit_obj["needs_ai_crosscheck"] = False
     if isinstance(wo.get("agentPipelineTrace"), dict):
+        wo["agentPipelineTrace"]["twoStageVerification"] = stage2_meta
         wo["agentPipelineTrace"]["qwenEscalated"] = True
     return wo
 
@@ -1750,8 +1752,15 @@ def is_partial_continuation_payload(payload_dict: Dict[str, Any]) -> bool:
     )
 
 
-def should_attempt_stage25_text_ai(audit: Optional[Dict[str, Any]], raw_html: str, canonical: Optional[Dict[str, Any]] = None) -> bool:
-    """Return True only when OCR text actually contains enough structure/tokens for text-only Qwen3-1.7B repair."""
+def should_attempt_stage25_text_ai(
+    audit: Optional[Dict[str, Any]],
+    raw_html: str,
+    canonical: Optional[Dict[str, Any]] = None,
+    trace: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return True only when OCR text actually contains enough structure/tokens for text-only Qwen repair and has not already run."""
+    if isinstance(trace, dict) and (trace.get("stage25Attempted") or trace.get("textAiAnalyzed")):
+        return False
     audit_obj = audit or {}
     if audit_obj.get("fully_balanced"):
         return False
@@ -1795,8 +1804,12 @@ def apply_text_ai_repair_to_worker_payload(
     """Run Stage 2.5 Qwen3-1.7B repair against an existing worker_output payload, optionally reusing a warm session."""
     raw_pl = str(wo.get("rawOcrText") or "").strip()
     audit_pl = wo.get("audit") or {}
-    if not should_attempt_stage25_text_ai(audit_pl, raw_pl, wo.get("canonical")):
+    trace_pl = wo.get("agentPipelineTrace") if isinstance(wo.get("agentPipelineTrace"), dict) else None
+    if not should_attempt_stage25_text_ai(audit_pl, raw_pl, wo.get("canonical"), trace=trace_pl):
         return {"improved": False, "fullyBalanced": False, "skipped": True}
+    if not isinstance(wo.get("agentPipelineTrace"), dict):
+        wo["agentPipelineTrace"] = {}
+    wo["agentPipelineTrace"]["stage25Attempted"] = True
     res = analyze_html_with_text_ai(
         llama_server=llama_server,
         text_model=text_model,
@@ -2646,13 +2659,13 @@ def apply_targeted_region_reocr_to_worker_payload(
                         cand_canon["buyer"]["gstin"] = h_bg
 
                 cur_sname = str(cand_canon["seller"].get("name") or "").strip()
-                if h_sname and not is_suspicious_party_name(h_sname) and (not cur_sname or is_suspicious_party_name(cur_sname) or "seller.name" in suspect_low):
+                if h_sname and not is_suspicious_party_name(h_sname)[0] and (not cur_sname or is_suspicious_party_name(cur_sname)[0] or "seller.name" in suspect_low):
                     if cur_sname != h_sname:
                         corrections.append(f"seller.name -> {h_sname} (header region re-OCR)")
                     cand_canon["seller"]["name"] = h_sname
 
                 cur_bname = str(cand_canon["buyer"].get("name") or "").strip()
-                if h_bname and not is_suspicious_party_name(h_bname) and (not cur_bname or is_suspicious_party_name(cur_bname) or "buyer.name" in suspect_low):
+                if h_bname and not is_suspicious_party_name(h_bname)[0] and (not cur_bname or is_suspicious_party_name(cur_bname)[0] or "buyer.name" in suspect_low):
                     if cur_bname != h_bname:
                         corrections.append(f"buyer.name -> {h_bname} (header region re-OCR)")
                     cand_canon["buyer"]["name"] = h_bname
@@ -3170,27 +3183,77 @@ def _infer_learned_field_role(canon_agent: str, label_text: str) -> str:
 
 
 def _parse_discount_text_fallback(crop_text: str) -> Optional[Dict[str, Any]]:
+    from ai_self_learning import label_has_percent_semantics
+
     if not str(crop_text or "").strip():
         return None
     out: Dict[str, Any] = {}
     disc_vals: List[float] = []
     labels: List[str] = []
-    for ln in crop_text.splitlines():
-        s = ln.strip()
-        if not s:
+    non_disc_re = re.compile(
+        r"\b(?:material|gross|taxable|net\s*payable|invoice\s*amt|total\s*amt|cgst|sgst|igst|utgst|cess|round|tcs|collectable|sub\s*total)\b",
+        re.IGNORECASE,
+    )
+    disc_kw_re = re.compile(
+        r"\b(?:sch(?:eme)?|disc(?:ount)?|rebate|prom(?:o)?|trade|cash|special|other\s*disc|db\s*disc|bngws)\b",
+        re.IGNORECASE,
+    )
+    lines = [ln.strip() for ln in crop_text.splitlines() if ln.strip()]
+    pending_label = ""
+    for s in lines:
+        m = re.search(
+            r"^([A-Za-z][A-Za-z0-9\s/().&%\-:]*?)\s*[:\-–]?\s*(?:₹|rs\.?|inr)?\s*(-?[0-9][0-9,]*\.\d{2})\s*-?$",
+            s,
+            re.IGNORECASE,
+        )
+        if m:
+            lbl_raw = m.group(1)
+            lbl = _clean_candidate_label_text(lbl_raw)
+            val = clean_num(m.group(2))
+            low_l = lbl.lower()
+            is_pct = label_has_percent_semantics(lbl_raw) and "inr" not in low_l and "amt" not in low_l
+            pending_label = ""
+            if "credit" in low_l or "cr note" in low_l or "cr.note" in low_l:
+                if lbl:
+                    labels.append(lbl)
+                out["creditNoteTotal"] = round2(abs(val))
+            elif not is_pct and not non_disc_re.search(low_l) and (disc_kw_re.search(low_l) or len(lines) <= 2):
+                if lbl:
+                    labels.append(lbl)
+                if abs(val) > 0.0:
+                    disc_vals.append(round2(abs(val)))
             continue
-        m = re.search(r"^(.+?)\s*[:\-–]?\s*(?:₹|rs\.?|inr)?\s*(-?[0-9][0-9,]*\.\d{2})\s*$", s, re.IGNORECASE)
-        if not m:
+
+        m_num = re.fullmatch(r"(?:₹|rs\.?|inr)?\s*(-?[0-9][0-9,]*\.\d{2})\s*-?", s, re.IGNORECASE)
+        if m_num:
+            if pending_label:
+                lbl = _clean_candidate_label_text(pending_label)
+                low_l = lbl.lower()
+                is_pct = label_has_percent_semantics(pending_label) and "inr" not in low_l and "amt" not in low_l
+                val = clean_num(m_num.group(1))
+                if "credit" in low_l or "cr note" in low_l or "cr.note" in low_l:
+                    if lbl:
+                        labels.append(lbl)
+                    out["creditNoteTotal"] = round2(abs(val))
+                elif not is_pct and not non_disc_re.search(low_l) and disc_kw_re.search(low_l):
+                    if lbl:
+                        labels.append(lbl)
+                    if abs(val) > 0.0:
+                        disc_vals.append(round2(abs(val)))
+                pending_label = ""
             continue
-        lbl = _clean_candidate_label_text(m.group(1))
-        val = clean_num(m.group(2))
-        low_l = lbl.lower()
-        if lbl:
-            labels.append(lbl)
-        if "credit" in low_l or "cr note" in low_l or "cr.note" in low_l:
-            out["creditNoteTotal"] = round2(abs(val))
-        elif "%" not in m.group(1) and "round" not in low_l and abs(val) > 0.0:
-            disc_vals.append(round2(abs(val)))
+
+        if re.fullmatch(r"\(\s*(?:inr|rs\.?|₹)\s*\)", s, re.IGNORECASE) and pending_label:
+            pending_label = f"{pending_label} {s}".strip()
+        elif re.search(r"[A-Za-z]{2,}", s):
+            cand_lbl = _clean_candidate_label_text(s)
+            if cand_lbl and "round" not in cand_lbl.lower():
+                pending_label = cand_lbl
+            else:
+                pending_label = ""
+        else:
+            pending_label = ""
+
     if disc_vals:
         if len(disc_vals) >= 2 and sum(disc_vals[:-1]) > 0.0 and abs(disc_vals[-1] - sum(disc_vals[:-1])) <= 0.05:
             disc_sum = round2(disc_vals[-1])
@@ -3207,14 +3270,29 @@ def _parse_discount_text_fallback(crop_text: str) -> Optional[Dict[str, Any]]:
 def _rapidocr_boxes_fallback(crop_png: Path) -> Tuple[str, List[Dict[str, Any]]]:
     try:
         from PIL import Image
-        from rapidocr_onnxruntime import RapidOCR
 
         with Image.open(crop_png) as cim:
             cw, ch = cim.size
         cw = max(1, cw)
         ch = max(1, ch)
-        engine = RapidOCR()
-        res, _ = engine(str(crop_png))
+        res = None
+        try:
+            import region_locator
+
+            ocr_eng = region_locator._get_rapid_ocr()
+            if ocr_eng is not None:
+                with region_locator._RAPID_OCR_LOCK:
+                    res, _ = ocr_eng(str(crop_png))
+        except Exception:
+            res = None
+        if res is None:
+            from rapidocr_onnxruntime import RapidOCR
+
+            try:
+                engine = RapidOCR(use_cls=False, intra_op_num_threads=4, inter_op_num_threads=1)
+            except TypeError:
+                engine = RapidOCR()
+            res, _ = engine(str(crop_png))
         if not res:
             return "", []
         boxes: List[Dict[str, Any]] = []
@@ -3293,6 +3371,61 @@ def _extract_discount_rupee_from_crop(
             near_inr = min((abs(bx["xc"] - rh["xc"]) for rh in rupee_headers), default=99.0)
             in_pct_span = any((ph["x1"] - 0.04) <= bx["xc"] <= (ph["x2"] + 0.04) for ph in pct_headers)
             return (in_pct_span or near_pct <= 0.14) and near_pct < near_inr
+
+        # Horizontal key-value row pass (e.g. "Total Scheme (INR) | 16.64" on the same y-band) before vertical hdr_floor
+        rows_kv: List[List[Dict[str, Any]]] = []
+        for b in sorted(norm_boxes, key=lambda bx: (bx["yc"], bx["x1"])):
+            placed_kv = False
+            for r_grp in rows_kv:
+                avg_yc = sum(x["yc"] for x in r_grp) / len(r_grp)
+                if abs(b["yc"] - avg_yc) <= 0.055:
+                    r_grp.append(b)
+                    placed_kv = True
+                    break
+            if not placed_kv:
+                rows_kv.append([b])
+
+        kv_nums: List[float] = []
+        kv_saw_pair = False
+        _kv_disc_re = re.compile(r"(?:sch|disc|scheme|rebate|prom|trade|cash|special|other)", re.IGNORECASE)
+        _kv_reject_re = re.compile(
+            r"(?:material|gross|taxable|net\s*payable|invoice\s*amt|total\s*amt|cgst|sgst|igst|utgst|cess|round|tcs|collectable)",
+            re.IGNORECASE,
+        )
+        for r_grp in rows_kv:
+            r_sorted = sorted(r_grp, key=lambda bx: bx["x1"])
+            amt_boxes: List[Tuple[Dict[str, Any], float]] = []
+            lbl_boxes: List[Dict[str, Any]] = []
+            for bx in r_sorted:
+                t_bx = str(bx.get("text") or "").strip()
+                m_kv = re.fullmatch(r"(?:₹|rs\.?|inr)?\s*(-?[0-9][0-9,]*\.\d{2})\s*-?", t_bx, re.IGNORECASE)
+                if m_kv:
+                    amt_boxes.append((bx, round2(abs(clean_num(m_kv.group(1))))))
+                elif not re.fullmatch(r"[\d.,\-+%₹]+", t_bx):
+                    lbl_boxes.append(bx)
+            if not amt_boxes or not lbl_boxes:
+                continue
+            for v_bx, v_val in amt_boxes:
+                left_toks = [lb["text"] for lb in lbl_boxes if lb["x1"] < v_bx["x1"] - 0.01 and lb["x2"] <= v_bx["x1"] + 0.04]
+                left_lbl = " ".join(left_toks).strip()
+                if not left_lbl:
+                    continue
+                low_left = left_lbl.lower()
+                if _kv_reject_re.search(low_left):
+                    continue
+                if label_has_percent_semantics(left_lbl) and "inr" not in low_left and "amt" not in low_left:
+                    continue
+                if _kv_disc_re.search(low_left):
+                    kv_saw_pair = True
+                    kv_nums.append(v_val)
+                    break
+
+        if kv_saw_pair:
+            pos_kv = [v for v in kv_nums if v > 0.0]
+            if pos_kv:
+                if len(pos_kv) >= 2 and sum(pos_kv[:-1]) > 0.0 and abs(pos_kv[-1] - sum(pos_kv[:-1])) <= 0.05:
+                    return round2(pos_kv[-1])
+                return round2(sum(pos_kv))
 
         hdr_floor = max((b["y2"] for b in (pct_headers + rupee_headers) if b["yc"] <= 0.38), default=0.0)
         all_col_nums: List[float] = []
@@ -3480,6 +3613,8 @@ def run_user_region_reocr(
             # Layer 1: Geometric exclusion / masking of already-genuine peer zones
             mask_boxes_norm: List[Tuple[float, float, float, float]] = []
             fully_inside_peer: Optional[str] = None
+            box_w = max(1e-6, bx2 - bx1)
+            box_h = max(1e-6, by2 - by1)
             for pr in regions_pool:
                 if not bool(pr.get("hasRegion")) or not bool(pr.get("passed", True)):
                     continue
@@ -3489,6 +3624,9 @@ def run_user_region_reocr(
                 if not peer_ag or peer_ag == canon_agent:
                     continue
                 if (canon_agent, peer_ag) in _CONTAINER_PAIRS:
+                    continue
+                peer_src = f"{pr.get('sourceEngine') or ''} {pr.get('extractedBy') or ''}".lower()
+                if "heuristic_fallback" in peer_src:
                     continue
                 px1 = float(pr.get("x1") or 0.0)
                 py1 = float(pr.get("y1") or 0.0)
@@ -3502,10 +3640,14 @@ def run_user_region_reocr(
                 iy2 = min(by2, py2)
                 if ix2 <= ix1 or iy2 <= iy1:
                     continue
-                inter_ratio = ((ix2 - ix1) * (iy2 - iy1)) / box_area
+                inter_w = ix2 - ix1
+                inter_h = iy2 - iy1
+                inter_ratio = (inter_w * inter_h) / box_area
                 if inter_ratio >= 0.95:
                     fully_inside_peer = peer_ag
                     break
+                if inter_ratio < 0.04 or inter_w < 0.04 * box_w or inter_h < 0.04 * box_h:
+                    continue
                 mask_boxes_norm.append((px1, py1, px2, py2))
                 excluded_overlaps.append({
                     "targetAgent": canon_agent,

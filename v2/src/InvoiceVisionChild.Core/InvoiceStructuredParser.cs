@@ -51,6 +51,12 @@ public static partial class InvoiceStructuredParser
 
         ParseTablesAndTotals(result.RawTablesHtml, lines, result);
 
+        if (result.DocumentType.Equals("Bill of Supply", StringComparison.OrdinalIgnoreCase) &&
+            (result.CgstTotal + result.SgstTotal + result.IgstTotal) > 0m)
+        {
+            result.DocumentType = "Tax Invoice";
+        }
+
         if (qr is { Detected: true } && qr.TotalValue > 0m && result.InvoiceTotal <= 0m)
             result.InvoiceTotal = qr.TotalValue;
 
@@ -248,13 +254,15 @@ public static partial class InvoiceStructuredParser
         var docTyp = (qr?.DocType ?? string.Empty).Trim().ToUpperInvariant();
         if (docTyp == "CRN") return "Credit Note";
         if (docTyp == "DBN") return "Debit Note";
+        var sawBillOfSupply = false;
         foreach (var line in lines.Take(12))
         {
             if (line.Contains("CREDIT NOTE", StringComparison.OrdinalIgnoreCase)) return "Credit Note";
             if (line.Contains("DEBIT NOTE", StringComparison.OrdinalIgnoreCase)) return "Debit Note";
-            if (line.Contains("BILL OF SUPPLY", StringComparison.OrdinalIgnoreCase)) return "Bill of Supply";
+            if (line.Contains("TAX INVOICE", StringComparison.OrdinalIgnoreCase)) return "Tax Invoice";
+            if (line.Contains("BILL OF SUPPLY", StringComparison.OrdinalIgnoreCase)) sawBillOfSupply = true;
         }
-        return "Tax Invoice";
+        return sawBillOfSupply ? "Bill of Supply" : "Tax Invoice";
     }
 
     private static void ParseTablesAndTotals(IReadOnlyList<string> htmlTables, string[] lines, InvoiceExtractionResult result)

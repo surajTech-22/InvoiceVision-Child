@@ -849,7 +849,8 @@ def main() -> int:
             return False
         audit_pl = payload_dict.get("audit") or {}
         raw_pl = str(payload_dict.get("rawOcrText") or "").strip()
-        if not should_attempt_stage25_text_ai(audit_pl, raw_pl, payload_dict.get("canonical")):
+        trace_pl = payload_dict.get("agentPipelineTrace") if isinstance(payload_dict.get("agentPipelineTrace"), dict) else None
+        if not should_attempt_stage25_text_ai(audit_pl, raw_pl, payload_dict.get("canonical"), trace=trace_pl):
             return False
         q_txt = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
         text_model = q_txt if q_txt.is_file() else Path(args.qwen_model or defaults["qwen_model"])
@@ -901,8 +902,9 @@ def main() -> int:
                     threads=args.threads,
                     mmproj_path=mmproj_p if mmproj_p.is_file() else None,
                 )
-            if res.get("fullyBalanced") or res.get("improved"):
-                _refresh_payload_agent_regions(payload_dict)
+            if res.get("fullyBalanced") or res.get("improved") or not res.get("skipped"):
+                if res.get("fullyBalanced") or res.get("improved"):
+                    _refresh_payload_agent_regions(payload_dict)
                 payload_dict["elapsedSec"] = round(float(payload_dict.get("elapsedSec") or 0.0) + (time.perf_counter() - t_tx0), 2)
                 tmp_path = out_path.with_suffix(".json.tmp")
                 tmp_path.write_text(json.dumps(payload_dict, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1054,9 +1056,9 @@ def main() -> int:
             ).encode("utf-8")
 
             try:
-                prep_stall_sec = max(5.0, float(os.environ.get("AAH_IVC_PREP_STALL_SEC") or 60.0))
+                prep_stall_sec = max(5.0, float(os.environ.get("AAH_IVC_PREP_STALL_SEC") or 120.0))
             except Exception:
-                prep_stall_sec = 60.0
+                prep_stall_sec = 120.0
             poll_interval = min(5.0, max(0.25, prep_stall_sec / 3.0))
 
             http_done = threading.Event()

@@ -22,7 +22,8 @@ internal static class Program
             ("InvoiceMathVerifier & Orchestrator enforce 0%-tax, row-vs-header tax, inclusive units, and worker blocking issues", TestStrictAuditAndWorkerBlockingGates),
             ("InvoiceMathVerifier accepts balanced QR total when unpriced free lines account for extra QR item count", TestQrFreeItemCountTolerance),
             ("InvoiceLineItem raises INotifyPropertyChanged for UI edits and MathStatus updates", TestInvoiceLineItemNotifyPropertyChanged),
-            ("AgentCalculationEngine supports Exclusive/Inclusive toggle, 0% lock, row merge, free/ignored classification & address/PAN mapping", TestAgentCalculationEngineAndAddressPanMapping)
+            ("AgentCalculationEngine supports Exclusive/Inclusive toggle, 0% lock, row merge, free/ignored classification & address/PAN mapping", TestAgentCalculationEngineAndAddressPanMapping),
+            ("URP supplier-memory direction, dual-title Bill of Supply upgrade, and GSTIN-PAN sync", TestV21011AuditFixes)
         };
 
         var passed = 0;
@@ -1028,5 +1029,48 @@ internal static class Program
             $"Legacy combined discount box with 0 discount must clear and normalize title, got Has={migDisc.HasRegion}, Name={migDisc.DisplayName}");
         Check(migRo.HasRegion && Math.Abs(migRo.X1 - 0.426) < 0.001 && migRo.DisplayName == "Round Off",
             $"Legacy combined Round Off box must migrate onto round_off agent, got Has={migRo.HasRegion}, X1={migRo.X1}");
+    }
+
+    private static void TestV21011AuditFixes()
+    {
+        var seller = "29AEIPK0028E1Z" + GstChecksumValidator.ComputeCheckDigit("29AEIPK0028E1Z");
+        var client = "29ABZPB5530G1Z" + GstChecksumValidator.ComputeCheckDigit("29ABZPB5530G1Z");
+
+        var workerJson = JsonSerializer.Serialize(new
+        {
+            engineUsed = "LightOnOCR-2-1B-P2",
+            elapsedSec = 1.5,
+            qrInfo = new { },
+            supplierMemory = new
+            {
+                profileFound = true,
+                gstin = seller,
+                canonicalName = "Sree General Agencies",
+                confirmedCount = 11,
+                preferredDirection = "Purchase",
+                preferredRecognitionMode = "Accounting Invoice",
+                appliedRules = Array.Empty<string>()
+            },
+            canonical = new
+            {
+                documentType = "Bill of Supply",
+                invoiceNumber = "IN14461427005156",
+                invoiceDate = "2026-09-08",
+                taxBasis = "Exclusive",
+                seller = new { name = "Sree General Agencies", gstin = seller, pan = "" },
+                buyer = new { name = "BALAJI TRADERS BH", gstin = "", pan = seller[2..12] },
+                taxableTotal = 884.52m,
+                cgstTotal = 22.11m,
+                sgstTotal = 22.11m,
+                roundOff = 0.26m,
+                invoiceTotal = 929.00m,
+                rows = new[] { new { description = "KD Green", quantity = 12m, rate = 73.71m, taxable = 884.52m, gstRate = 5m, cgst = 22.11m, sgst = 22.11m, lineTotal = 928.75m } }
+            }
+        });
+        var conv = InvoiceExtractionOrchestrator.ConvertWorkerPayloadToResult(workerJson, new InvoiceExtractionRequest { ClientGstin = client }, []);
+        Check(conv.DocumentType == "Tax Invoice", $"Bill of Supply with CGST/SGST > 0 must upgrade to Tax Invoice (got {conv.DocumentType})");
+        Check(conv.Direction == "Purchase", $"URP buyer with confirmed supplierMemory must infer Purchase (got {conv.Direction})");
+        Check(conv.Seller.Pan == seller[2..12], $"Seller PAN must sync to valid seller GSTIN PAN (got {conv.Seller.Pan})");
+        Check(string.IsNullOrEmpty(conv.Buyer.Pan), $"URP buyer must not inherit seller PAN (got {conv.Buyer.Pan})");
     }
 }

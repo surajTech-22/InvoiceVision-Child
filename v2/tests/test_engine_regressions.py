@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.10")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.11")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -3545,6 +3545,214 @@ Net Amount Payable 7515.00"""
                 )
             self.assertTrue(res_ro["ok"])
             self.assertAlmostEqual(res_ro["canonical"]["roundOff"], 0.08, places=2)
+
+    def test_v21011_audit_speed_party_doctype_and_discount_fixes(self) -> None:
+        import json
+        from unittest import mock
+        from PIL import Image
+        import batch_manager
+        import region_locator
+
+        # 1. RapidOCR thread lock present & serialized cleanly
+        self.assertTrue(hasattr(region_locator, "_RAPID_OCR_LOCK"))
+
+        # 2. Duplicate Stage 2.5 skipped via stage25Attempted, and Qwen escalation disables redundant Stage-2 cross-verify even when unbalanced
+        self.assertFalse(
+            hybrid_merger.should_attempt_stage25_text_ai(
+                {"fully_balanced": False, "row_count": 2, "truncated": False},
+                f"TAX INVOICE GSTIN: 29BVZPC3601A1ZR Buyer: {CLIENT_GSTIN} " + ("row " * 60),
+                trace={"stage25Attempted": True},
+            )
+        )
+        wo_q = {
+            "rawOcrText": f"TAX INVOICE GSTIN: 29BVZPC3601A1ZR Buyer: {CLIENT_GSTIN}",
+            "qrInfo": {},
+            "preprocessedImages": [],
+            "renderedPageImages": [],
+            "canonical": {"seller": {"name": "SIDDAGANGA", "gstin": "29BVZPC3601A1ZR"}},
+            "agentPipelineTrace": {},
+        }
+        fake_unbal = {
+            "canonical": {"seller": {"name": "SIDDAGANGA", "gstin": "29BVZPC3601A1ZR"}, "buyer": {"name": "BALAJI", "gstin": CLIENT_GSTIN}, "invoiceNumber": "4054", "invoiceTotal": 39999.0},
+            "audit": {"fully_balanced": False, "cross_verification": {"stage1Passed": False, "suspectFields": ["invoiceTotal"]}},
+            "engineUsed": "Hybrid(LightOnOCR-2-1B+Qwen3-VL-4B)",
+            "rawOcrText": wo_q["rawOcrText"],
+            "supplierMemory": {},
+        }
+        with mock.patch.object(hybrid_merger, "escalate_with_qwen", return_value=fake_unbal):
+            hybrid_merger.apply_qwen_escalation_to_worker_payload(
+                wo_q,
+                llama_server=Path("llama-server.exe"),
+                qwen_model=Path("Qwen3VL-4B-Instruct-Q4_K_M.gguf"),
+                qwen_mmproj=Path("mmproj.gguf"),
+                work_dir=Path("."),
+                client_gstin=CLIENT_GSTIN,
+            )
+        self.assertFalse(wo_q["audit"]["needs_ai_crosscheck"])
+        self.assertTrue(wo_q["audit"]["two_stage_verification"]["stage2AiCrossChecked"])
+
+        # 3. Clean balanced LightOnOCR bill skips redundant GPU GLM-OCR in _table_one_job
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            img_p = td_p / "clean.png"
+            img_p.write_bytes(b"png")
+            clean_html = f"""
+            TAX INVOICE
+            SIDDAGANGA AGENCIES
+            GSTIN: 29BVZPC3601A1ZR
+            BALAJI TRADING CO
+            GSTIN: {CLIENT_GSTIN}
+            Bill No: 2603004307
+            Bill Date: 08.10.2026
+            <table>
+              <thead><tr><th>Sl</th><th>Item Description</th><th>HSN</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST%</th><th>CGST</th><th>SGST</th><th>Total</th></tr></thead>
+              <tbody><tr><td>1</td><td>ITEM A</td><td>33049910</td><td>10</td><td>10.00</td><td>100.00</td><td>18</td><td>9.00</td><td>9.00</td><td>118.00</td></tr></tbody>
+            </table>
+            Grand Total: 118.00
+            """
+            mgr = batch_manager.ManagerAgent(
+                llama_server=td_p / "llama-server.exe",
+                lighton_model=td_p / "LightOnOCR-2-1B-Q8_0.gguf",
+                lighton_mmproj=td_p / "mmproj.gguf",
+                paddlex_cache=td_p / "pdx",
+                cache_dir=td_p / "cache",
+                threads=4,
+            )
+            try:
+                job = batch_manager.BatchJob(
+                    invoice_id="CLEAN-SKIP-1",
+                    input_paths=[img_p],
+                    output_path=td_p / "out.json",
+                    work_dir=td_p / "work",
+                    mode="hybrid",
+                    client_gstin=CLIENT_GSTIN,
+                )
+                pkt = {
+                    "job": job,
+                    "p2_paths": [img_p],
+                    "page_shas": ["clean123"],
+                    "page_texts": [clean_html],
+                    "combined_ocr": clean_html,
+                    "ocr_truncated": False,
+                    "finish_reasons": ["stop"],
+                    "has_cached_override": False,
+                    "qr_info": {},
+                    "document_index": {"tableCropBoxes": {0: (0.1, 0.2, 0.9, 0.7)}, "wordBoxesByPage": {0: []}, "orientationByPage": {0: 0}},
+                }
+                while not mgr._q_dispatch.empty():
+                    mgr._q_dispatch.get_nowait()
+                with mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages") as mock_glm:
+                    mgr._table_one_job(pkt)
+                self.assertFalse(mock_glm.called)
+                out_pkt = mgr._q_dispatch.get(timeout=1.0)
+                self.assertFalse(out_pkt["table_analyzer_ran"])
+            finally:
+                mgr.shutdown()
+
+        # 4. Qwen verification JSON appendix stripped + JSON syntax artifacts rejected + valid GSTIN syncs PAN
+        raw_with_qwen_json = (
+            f"ROOPA BALAJI DATES\nGSTIN: 29AFTPC0969E1Z6\nBALAJI TRADING CO.\nGSTIN: {CLIENT_GSTIN}\n"
+            '===== QWEN3-VL-4B VERIFICATION =====\n{\n  "seller": {\n    "name": "ROOPA BALAJI DATES",\n    "gstin": "29AFTPC0969E1Z6"\n  },\n  "buyer": {\n    "name": "BALAJI TRADING CO.",\n    "gstin": "' + CLIENT_GSTIN + '"\n  }\n}'
+        )
+        inv_json_corrupt = {
+            "seller": {"name": 'seller": {', "gstin": "29AFTPC0969E1Z6", "pan": ""},
+            "buyer": {"name": 'name": "BALAJI TRADING CO.', "gstin": CLIENT_GSTIN, "pan": "AFTPC0969E"},
+            "rows": [{"description": "DATES", "taxable": 100.0, "gstRate": 5.0, "cgst": 2.5, "sgst": 2.5, "lineTotal": 105.0}],
+            "taxableTotal": 100.0,
+            "cgstTotal": 2.5,
+            "sgstTotal": 2.5,
+            "invoiceTotal": 105.0,
+        }
+        gst_math.enforce_post_extraction_ground_rules(inv_json_corrupt, raw_text=raw_with_qwen_json, known_client_gstin=CLIENT_GSTIN)
+        self.assertNotIn(":", inv_json_corrupt["seller"]["name"])
+        self.assertNotIn("{", inv_json_corrupt["seller"]["name"])
+        self.assertNotIn('":', inv_json_corrupt["buyer"]["name"])
+        self.assertEqual(inv_json_corrupt["seller"]["pan"], "AFTPC0969E")
+        self.assertEqual(inv_json_corrupt["buyer"]["pan"], CLIENT_GSTIN[2:12])
+
+        # 5. Dual-title "Tax Invoice / Bill of Supply" with GST > 0 -> Tax Invoice; without GST -> Bill of Supply
+        self.assertEqual(gst_parser.detect_document_type(["Tax Invoice / Bill of Supply", "Sree General Agencies"]), "Tax Invoice")
+        self.assertEqual(gst_parser.detect_document_type(["Bill of Supply", "Exempt Goods Only"]), "Bill of Supply")
+        raw_dual_bos = f"""
+        Bill of Supply
+        Sree General Agencies
+        GSTIN: 29AEIPK0028E1ZT
+        BALAJI TRADERS BH
+        GSTIN: URP
+        Invoice No: IN14461427005156
+        Invoice Date: 08/09/2026
+        <table>
+          <thead><tr><th>S No</th><th>HSN Code</th><th>Product Name</th><th>Qty Str</th><th>Rate</th><th>Taxable Amt</th><th>C/I GST%</th><th>C/I GST Amt</th><th>S/UT GST%</th><th>S/UT GST Amt</th><th>Net Amt</th></tr></thead>
+          <tbody><tr><td>1</td><td>09023020</td><td>KD Green 250g</td><td>12</td><td>73.71</td><td>884.52</td><td>2.50</td><td>22.11</td><td>2.50</td><td>22.11</td><td>928.75</td></tr></tbody>
+        </table>
+        Round Off: 0.26
+        Grand Total: 929.00
+        """
+        can_dual = gst_parser.parse_document_text_to_canonical(raw_dual_bos, known_client_gstin=CLIENT_GSTIN)
+        self.assertEqual(can_dual["documentType"], "Tax Invoice")
+
+        # 6. Discount KV fallback, standalone number guard, horizontal KV crop, and Total Scheme keyword
+        self.assertIsNone(hybrid_merger._parse_discount_text_fallback("16.64"))
+        parsed_adj = hybrid_merger._parse_discount_text_fallback("Total Scheme\n(INR)\n16.64")
+        self.assertIsNotNone(parsed_adj)
+        self.assertAlmostEqual(parsed_adj["discountTotal"], 16.64, places=2)
+        kv_boxes = [
+            {"x1": 0.05, "y1": 0.14, "x2": 0.45, "y2": 0.29, "text": "Total Scheme"},
+            {"x1": 0.46, "y1": 0.20, "x2": 0.60, "y2": 0.30, "text": "(INR)"},
+            {"x1": 0.80, "y1": 0.16, "x2": 0.95, "y2": 0.29, "text": "16.64"},
+            {"x1": 0.05, "y1": 0.40, "x2": 0.45, "y2": 0.52, "text": "Other Disc (INR)"},
+            {"x1": 0.80, "y1": 0.40, "x2": 0.95, "y2": 0.52, "text": "0.00"},
+        ]
+        self.assertAlmostEqual(
+            hybrid_merger._extract_discount_rupee_from_crop("Total Scheme\n(INR)\n16.64\nOther Disc (INR) 0.00", kv_boxes, active_row_count=2),
+            16.64,
+            places=2,
+        )
+
+        # 7. Layer 1 peer masking skips heuristic_fallback & <4% thin slivers
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            im = Image.new("RGB", (500, 500), (255, 255, 255))
+            # Draw green pixel block inside thin sliver zone (y=0.96..1.00 of crop)
+            from PIL import ImageDraw
+            drw = ImageDraw.Draw(im)
+            drw.rectangle((450, 240, 495, 260), fill=(0, 180, 0))
+            src_im = td_p / "sliver.png"
+            im.save(src_im)
+            regions_sliver = [
+                {"agentName": "discount_charges", "regionId": "dc_1", "pageIndex": 0, "x1": 0.20, "y1": 0.20, "x2": 0.99, "y2": 0.60, "hasRegion": True, "isUserDrawn": True, "passed": True},
+                {"agentName": "tax_summary_slab", "regionId": "ts_1", "pageIndex": 0, "x1": 0.97, "y1": 0.20, "x2": 1.00, "y2": 0.80, "hasRegion": True, "passed": True, "sourceEngine": "heuristic_fallback"},
+            ]
+            wo_s = {
+                "schema": "AAH-INVOICEVISION-WORKER-V1",
+                "engineUsed": "LightOnOCR-2-1B-P2",
+                "preprocessedImages": [str(src_im)],
+                "renderedPageImages": [str(src_im)],
+                "qrInfo": {},
+                "canonical": {"seller": {"name": "SID", "gstin": "29BVZPC3601A1ZR"}, "buyer": {"name": "BALAJI", "gstin": CLIENT_GSTIN}, "rows": [], "invoiceTotal": 100.0},
+                "rawOcrText": "",
+                "agentRegions": regions_sliver,
+                "agentPipelineTrace": {},
+            }
+            fake_s = mock.MagicMock()
+            fake_s.chat_image_stream.return_value = {"text": json.dumps({"discountTotal": 16.64, "invoiceDiscount": 16.64, "discountMode": "PreTax"})}
+            with mock.patch.object(hybrid_merger, "_rapidocr_boxes_fallback", return_value=("Total Scheme (INR) 16.64", [])):
+                res_s = hybrid_merger.run_user_region_reocr(
+                    wo_s,
+                    [{"agentName": "discount_charges", "regionId": "dc_1", "pageIndex": 0, "x1": 0.20, "y1": 0.20, "x2": 0.99, "y2": 0.60}],
+                    llama_server=td_p / "llama-server.exe",
+                    qwen_model=td_p / "qwen.gguf",
+                    qwen_mmproj=None,
+                    work_dir=td_p / "reocr_s",
+                    client_gstin=CLIENT_GSTIN,
+                    server_session=fake_s,
+                    existing_regions=regions_sliver,
+                )
+            self.assertTrue(res_s["ok"])
+            crop_saved = Path(td_p / "reocr_s" / "user_reocr" / "sliver_discount_charges_0.png")
+            self.assertTrue(crop_saved.is_file())
+            with Image.open(crop_saved) as cim:
+                self.assertTrue(any(g > 150 and r < 50 and b < 50 for r, g, b in cim.getdata()))
 
 
 if __name__ == "__main__":

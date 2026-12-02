@@ -843,6 +843,63 @@ class ManagerAgent:
                     except Exception:
                         pass
 
+                doc_idx_check = pkt.get("document_index") or {}
+                combined_str = str(pkt.get("combined_ocr") or "\n\n<!-- PAGE BREAK -->\n\n".join(page_texts))
+                has_table_cue = bool(doc_idx_check.get("tableCropBoxes")) or bool(re.search(r"<table\b", combined_str, re.IGNORECASE))
+                if (
+                    os.environ.get("IV_FORCE_PRIMARY_TABLE", "") != "1"
+                    and not pkt.get("ocr_truncated")
+                    and not any("repetition_loop" in str(fr).lower() for fr in (pkt.get("finish_reasons") or []))
+                ):
+                    if not has_table_cue:
+                        self.tracker.record_child_agent(
+                            job.invoice_id,
+                            "TABLE_ANALYZER",
+                            "glm_primary_table_skipped_no_table",
+                            0.0,
+                            detail={"adopted": False, "reason": "no_table_detected"},
+                        )
+                        self._q_dispatch.put(pkt)
+                        return
+                    try:
+                        qr_info_pre = pkt.get("qr_info") or {}
+                        pre_canon = parse_document_text_to_canonical(
+                            combined_str,
+                            qr_einvoice=qr_info_pre.get("einvoice"),
+                            known_client_gstin=job.client_gstin,
+                            direction_hint=job.direction,
+                            qr_upi_meta=qr_info_pre.get("upi_meta"),
+                            memory_db=str(job.memory_db or ""),
+                        )
+                        pre_audit = (pre_canon or {}).get("_audit") or audit_invoice_math(
+                            pre_canon or {},
+                            raw_text=combined_str,
+                            qr_einvoice=qr_info_pre.get("einvoice"),
+                            known_client_gstin=job.client_gstin,
+                            direction_hint=job.direction,
+                        )
+                        if (
+                            pre_audit.get("fully_balanced")
+                            and int(pre_audit.get("row_count") or 0) > 0
+                            and pre_audit.get("taxable_match")
+                            and pre_audit.get("tax_match")
+                            and pre_audit.get("grand_balanced")
+                            and not pre_audit.get("bad_rows")
+                            and pre_audit.get("seller_gstin_valid")
+                            and not pre_audit.get("missing_invoice_date")
+                        ):
+                            self.tracker.record_child_agent(
+                                job.invoice_id,
+                                "TABLE_ANALYZER",
+                                "glm_primary_table_skipped_clean",
+                                0.0,
+                                detail={"adopted": False, "reason": "lighton_already_balanced"},
+                            )
+                            self._q_dispatch.put(pkt)
+                            return
+                    except Exception:
+                        pass
+
                 rcfg = get_remote_gpu_config(self.cache_dir)
                 gpu_th_ready = bool(rcfg and (rcfg.get("health") or {}).get("tableHelperReady"))
                 cpu_primary = os.environ.get("IV_CPU_PRIMARY_TABLE", "") == "1"
@@ -1482,7 +1539,7 @@ class ManagerAgent:
                     or not cur_audit.get("buyer_gstin_valid")
                     or bool(cur_audit.get("missing_invoice_date"))
                 )
-                if job.mode == "hybrid" and need_esc and should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical")):
+                if job.mode == "hybrid" and need_esc and should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical"), trace=trace):
                     try:
                         self._run_text_or_remote(
                             eff_text_model,
@@ -1840,7 +1897,7 @@ def serve_warm_daemon(
                         ),
                         mmproj_path=mm_p,
                     )
-                    if res.get("fullyBalanced") or res.get("improved"):
+                    if res.get("fullyBalanced") or res.get("improved") or not res.get("skipped"):
                         wo["elapsedSec"] = round(float(wo.get("elapsedSec") or 0.0) + (time.perf_counter() - t_tx0), 2)
                         tmp_out = out_p.with_suffix(".json.tmp")
                         tmp_out.write_text(json.dumps(wo, indent=2, ensure_ascii=False), encoding="utf-8")

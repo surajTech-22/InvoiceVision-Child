@@ -2531,7 +2531,7 @@ def detect_document_type(lines: List[str], qr_einvoice: Optional[Dict[str, Any]]
         return "Credit Note"
     if "DEBIT NOTE" in head:
         return "Debit Note"
-    if "BILL OF SUPPLY" in head:
+    if "BILL OF SUPPLY" in head and "TAX INVOICE" not in head:
         return "Bill of Supply"
     if "DELIVERY CHALLAN" in head:
         return "Delivery Challan"
@@ -4297,12 +4297,15 @@ def parse_document_text_to_canonical(
             round_off = -round_off
 
     einv_details = extract_einvoice_details(raw_text, qr_einvoice)
+    detected_doc_type = detect_document_type(first_page_lines if len(page_texts) > 1 else plain_lines, qr_einvoice)
+    if detected_doc_type == "Bill of Supply" and (cgst_total + sgst_total + igst_total) > 0.01:
+        detected_doc_type = "Tax Invoice"
     raw_dict = {
         "seller": {"name": seller_name, "gstin": seller_gstin, "address": seller_address, "pan": seller_pan, "pincode": seller_pincode},
         "buyer": {"name": buyer_name, "gstin": buyer_gstin, "address": buyer_address, "pan": buyer_pan, "pincode": buyer_pincode},
         "invoiceNumber": inv_no,
         "invoiceDate": inv_date,
-        "documentType": detect_document_type(first_page_lines if len(page_texts) > 1 else plain_lines, qr_einvoice),
+        "documentType": detected_doc_type,
         "placeOfSupply": extract_place_of_supply(header_scope_lines),
         "irn": einv_details["irn"],
         "ackNo": einv_details["ackNo"],
@@ -4646,11 +4649,13 @@ def normalize_canonical_dict(
         mp_b = re.search(r"\b([1-9]\d{5})\b", b_addr)
         b_pin = mp_b.group(1) if mp_b else ""
     s_pan = re.sub(r"[^A-Z0-9]", "", str(seller_obj.get("pan") or obj.get("sellerPan") or "").upper())
-    if len(s_pan) != 10 and len(s_gstin) == 15:
+    if is_valid_gstin(s_gstin):
         s_pan = s_gstin[2:12]
     b_pan = re.sub(r"[^A-Z0-9]", "", str(buyer_obj.get("pan") or obj.get("buyerPan") or "").upper())
-    if len(b_pan) != 10 and len(b_gstin) == 15:
+    if is_valid_gstin(b_gstin):
         b_pan = b_gstin[2:12]
+    elif b_pan and b_pan == s_pan:
+        b_pan = ""
 
     einv_norm = extract_einvoice_details(eff_raw_text, qr_einvoice)
     obj_irn = re.sub(r"[^0-9a-fA-F]", "", str(obj.get("irn") or "")).lower()
@@ -4659,12 +4664,16 @@ def normalize_canonical_dict(
     ack_dt_raw = str(obj.get("ackDate") or "").strip()
     ack_dt_val = normalize_date(ack_dt_raw) if ack_dt_raw else einv_norm["ackDate"]
 
+    doc_type_val = str(obj.get("documentType") or "Tax Invoice").strip() or "Tax Invoice"
+    if doc_type_val == "Bill of Supply" and (cgst_total + sgst_total + igst_total) > 0.01:
+        doc_type_val = "Tax Invoice"
+
     canon = {
         "seller": {"name": seller_name_val, "gstin": s_gstin, "address": s_addr, "pan": s_pan, "pincode": s_pin},
         "buyer": {"name": buyer_name_val, "gstin": b_gstin, "address": b_addr, "pan": b_pan, "pincode": b_pin},
         "invoiceNumber": inv_no,
         "invoiceDate": inv_date,
-        "documentType": str(obj.get("documentType") or "Tax Invoice").strip() or "Tax Invoice",
+        "documentType": doc_type_val,
         "placeOfSupply": str(obj.get("placeOfSupply") or "").strip(),
         "irn": irn_val,
         "ackNo": ack_no_val,
