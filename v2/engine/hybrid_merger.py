@@ -2842,8 +2842,16 @@ _AGENT_NAME_ALIASES: Dict[str, str] = {
     "qr_authority": "qr_cross_check",
 }
 
+def _with_detected_labels_schema(prompt: str, schema: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
+    sc = json.loads(json.dumps(schema))
+    props = sc.setdefault("properties", {})
+    props["detectedLabels"] = {"type": "array", "items": {"type": "string"}}
+    ext_prompt = prompt + " Also include detectedLabels: list of exact printed field label / column header names seen inside this box (without amounts or values)."
+    return ext_prompt, sc
+
+
 _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
-    "supplier_identity": (
+    "supplier_identity": _with_detected_labels_schema(
         "Read ONLY this Seller / Supplier header box carefully and extract JSON with exact sellerName, "
         "15-char sellerGstin, 10-char sellerPan, sellerAddress, and sellerPincode (6 digits).",
         {
@@ -2857,7 +2865,7 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
             },
         },
     ),
-    "buyer_identity": (
+    "buyer_identity": _with_detected_labels_schema(
         "Read ONLY this Buyer / Billed-To box carefully and extract JSON with exact buyerName, "
         "15-char buyerGstin, 10-char buyerPan, buyerAddress, and buyerPincode (6 digits).",
         {
@@ -2871,7 +2879,7 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
             },
         },
     ),
-    "invoice_header": (
+    "invoice_header": _with_detected_labels_schema(
         "Read ONLY this Invoice metadata region carefully and extract JSON with invoiceNumber, "
         "invoiceDate (YYYY-MM-DD), placeOfSupply, documentType, and reverseCharge (boolean).",
         {
@@ -2885,7 +2893,7 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
             },
         },
     ),
-    "item_table": (
+    "item_table": _with_detected_labels_schema(
         "Read ONLY this cropped invoice line-item table region carefully. Do NOT split a wrapped item description "
         "into multiple rows, and preserve explicit 0% GST rates. Return JSON with taxBasis ('Exclusive' or 'Inclusive') "
         "and rows: [{description, hsnSac, quantity, unit, rate, discount, taxable, gstRate, cgst, sgst, igst, cess, lineTotal}].",
@@ -2917,7 +2925,7 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
             },
         },
     ),
-    "hsn_classification": (
+    "hsn_classification": _with_detected_labels_schema(
         "Read ONLY the HSN / GST % rate columns in this cropped region carefully. Preserve explicit 0% rates. "
         "Return JSON with rows: [{description, hsnSac, taxable, gstRate, cgst, sgst, igst}].",
         {
@@ -2941,7 +2949,7 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
             },
         },
     ),
-    "tax_summary_slab": (
+    "tax_summary_slab": _with_detected_labels_schema(
         "Read ONLY the Tax / HSN Summary & GST Slab region carefully. Return JSON with "
         "taxableTotal, cgstTotal, sgstTotal, igstTotal, cessTotal, taxBasis ('Exclusive' or 'Inclusive'), "
         "and gstSlabs: [{gstRate, taxable, cgst, sgst, igst, cess}].",
@@ -2958,7 +2966,7 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
             },
         },
     ),
-    "discount_roundoff": (
+    "discount_roundoff": _with_detected_labels_schema(
         "Read ONLY the Discount / Scheme / Credit Note / Round-Off lines in this region carefully. Return JSON with "
         "discountTotal, invoiceDiscount, discountMode ('PreTax' or 'PostTax'), creditNoteTotal, and roundOff (signed).",
         {
@@ -2972,7 +2980,7 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
             },
         },
     ),
-    "footer_grand_total": (
+    "footer_grand_total": _with_detected_labels_schema(
         "Read ONLY the Grand Total / Net Payable / Amount in Words region carefully. Return JSON with "
         "invoiceTotal, roundOff (signed), creditNoteTotal, and amountInWordsText.",
         TARGETED_FOOTER_SCHEMA,
@@ -2989,12 +2997,16 @@ def _crop_normalized_region_png(
     y2: float,
     *,
     min_width: int = 900,
+    orient_deg: int = 0,
+    mask_boxes_norm: Optional[List[Tuple[float, float, float, float]]] = None,
 ) -> Path:
-    """Losslessly crop normalized [0..1] box from image_path to out_png, upscaling small crops cleanly."""
-    from PIL import Image
+    """Losslessly crop normalized [0..1] box from image_path to out_png, masking overlapping genuine peer zones and rotating upright."""
+    import math
+    from PIL import Image, ImageDraw
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    with Image.open(image_path) as im:
+    with Image.open(image_path) as raw_im:
+        im = raw_im.convert("RGB")
         w, h = im.size
         fx1 = max(0.0, min(0.98, float(x1)))
         fy1 = max(0.0, min(0.98, float(y1)))
@@ -3002,15 +3014,161 @@ def _crop_normalized_region_png(
         fy2 = max(fy1 + 0.02, min(1.0, float(y2)))
         px1 = max(0, int(round(fx1 * w)))
         py1 = max(0, int(round(fy1 * h)))
-        px2 = min(w, int(round(fx2 * w)))
-        py2 = min(h, int(round(fy2 * h)))
-        crop = im.crop((px1, py1, max(px1 + 16, px2), max(py1 + 16, py2)))
+        px2 = min(w, max(px1 + 16, int(round(fx2 * w))))
+        py2 = min(h, max(py1 + 16, int(round(fy2 * h))))
+        crop = im.crop((px1, py1, px2, py2))
+        cw, ch = crop.size
+        if mask_boxes_norm and cw > 0 and ch > 0:
+            draw = ImageDraw.Draw(crop)
+            crop_area = float(cw * ch)
+            for mb in mask_boxes_norm:
+                if not mb or len(mb) != 4:
+                    continue
+                mx1 = max(0, int(math.floor(float(mb[0]) * w)) - px1)
+                my1 = max(0, int(math.floor(float(mb[1]) * h)) - py1)
+                mx2 = min(cw, int(math.ceil(float(mb[2]) * w)) - px1)
+                my2 = min(ch, int(math.ceil(float(mb[3]) * h)) - py1)
+                if mx2 <= mx1 + 2 or my2 <= my1 + 2:
+                    continue
+                inter_area = float((mx2 - mx1) * (my2 - my1))
+                if inter_area >= 0.95 * crop_area:
+                    continue
+                draw.rectangle((mx1, my1, mx2, my2), fill=(255, 255, 255))
+
+        rot = ((int(orient_deg or 0) % 360) + 360) % 360
+        if rot == 90:
+            crop = crop.transpose(Image.Transpose.ROTATE_270)
+        elif rot == 180:
+            crop = crop.transpose(Image.Transpose.ROTATE_180)
+        elif rot == 270:
+            crop = crop.transpose(Image.Transpose.ROTATE_90)
+
         cw, ch = crop.size
         if cw < min_width and cw > 0:
             scale = min(3.0, float(min_width) / float(cw))
             crop = crop.resize((int(round(cw * scale)), max(16, int(round(ch * scale)))), Image.Resampling.LANCZOS)
         crop.save(out_png, format="PNG")
     return out_png
+
+
+def _clean_candidate_label_text(raw_lbl: str) -> str:
+    txt = re.sub(r"\s+", " ", str(raw_lbl or "").strip())
+    txt = re.sub(r"\s*[:\-–]+\s*(?:₹|rs\.?|inr)?\s*-?[0-9][0-9,]*(?:\.\d+)?\s*$", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\s+(?:₹|rs\.?)?\s*-?[0-9][0-9,]*\.\d{2}\s*$", "", txt, flags=re.IGNORECASE)
+    return txt.strip(" :-–|\t")
+
+
+def _extract_candidate_labels_from_ocr_and_obj(obj: Optional[Dict[str, Any]], raw_txt: str) -> List[str]:
+    seen_norm: set[str] = set()
+    out: List[str] = []
+
+    def _add(cand: str) -> None:
+        cleaned = _clean_candidate_label_text(cand)
+        if not cleaned or not re.search(r"[A-Za-z]{2,}", cleaned):
+            return
+        nrm = re.sub(r"[^a-z0-9]+", "", cleaned.lower())
+        if len(nrm) < 3 or nrm in seen_norm:
+            return
+        seen_norm.add(nrm)
+        out.append(cleaned[:80])
+
+    if isinstance(obj, dict):
+        raw_det = obj.get("detectedLabels")
+        if isinstance(raw_det, list):
+            for entry in raw_det:
+                _add(str(entry or ""))
+        elif isinstance(raw_det, str) and raw_det.strip():
+            _add(raw_det)
+
+    for ln in (raw_txt or "").splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        m_kv = re.match(r"^([A-Za-z][A-Za-z0-9\s/().%\-]{2,48}?)\s*[:\-–]\s*.+$", s)
+        if m_kv:
+            _add(m_kv.group(1))
+            continue
+        m_num = re.match(r"^([A-Za-z][A-Za-z0-9\s/().%\-]{2,48}?)\s+-?[0-9][0-9,]*\.\d{2}\s*$", s)
+        if m_num:
+            _add(m_num.group(1))
+            continue
+        if len(s) <= 42 and not re.search(r"\d", s):
+            _add(s)
+
+    return out
+
+
+def _infer_learned_field_role(canon_agent: str, label_text: str) -> str:
+    from ai_self_learning import canonical_label_signature, label_has_percent_semantics, normalize_region_label
+
+    sig = canonical_label_signature(label_text)
+    norm = normalize_region_label(label_text)
+    if canon_agent == "discount_charges":
+        if "roundoff" in sig or "rounding" in norm or "roundoff" in norm:
+            return "round_off"
+        if "creditnote" in sig or "crnote" in norm:
+            return "credit_note"
+        if label_has_percent_semantics(label_text):
+            return "disc_pct"
+        return "disc"
+    if canon_agent == "tax_summary_slab":
+        if "taxable" in sig:
+            return "taxable_total"
+        if "cgst" in sig:
+            return "cgst_total"
+        if "sgst" in sig or "utgst" in sig:
+            return "sgst_total"
+        if "igst" in sig:
+            return "igst_total"
+        return "tax_summary"
+    if canon_agent == "line_items":
+        if "quantity" in sig:
+            return "qty"
+        if "rate" in sig:
+            return "rate"
+        if "taxable" in sig:
+            return "taxable"
+        if "description" in sig:
+            return "desc"
+        return "total"
+    if canon_agent == "hsn_classification":
+        return "hsn" if "hsn" in norm or "sac" in norm else "gstrate"
+    if canon_agent == "totals_words":
+        return "grand_total"
+    return canon_agent
+
+
+def _parse_discount_text_fallback(crop_text: str) -> Optional[Dict[str, Any]]:
+    if not str(crop_text or "").strip():
+        return None
+    out: Dict[str, Any] = {}
+    disc_sum = 0.0
+    labels: List[str] = []
+    for ln in crop_text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        m = re.search(r"^(.+?)\s*[:\-–]?\s*(?:₹|rs\.?|inr)?\s*(-?[0-9][0-9,]*\.\d{2})\s*$", s, re.IGNORECASE)
+        if not m:
+            continue
+        lbl = _clean_candidate_label_text(m.group(1))
+        val = clean_num(m.group(2))
+        low_l = lbl.lower()
+        if lbl:
+            labels.append(lbl)
+        if "round" in low_l:
+            out["roundOff"] = round2(val)
+        elif "credit" in low_l or "cr note" in low_l:
+            out["creditNoteTotal"] = round2(abs(val))
+        elif "%" not in m.group(1):
+            disc_sum = round2(disc_sum + abs(val))
+    if disc_sum > 0.0:
+        out["discountTotal"] = disc_sum
+        out["invoiceDiscount"] = disc_sum
+        out["discountMode"] = "PreTax"
+    if labels:
+        out["detectedLabels"] = labels
+    return out if (out.get("discountTotal") or out.get("roundOff") is not None or out.get("creditNoteTotal") is not None) else None
 
 
 def _rapidocr_text_fallback(crop_png: Path) -> str:
@@ -3041,8 +3199,12 @@ def run_user_region_reocr(
     threads: int = 8,
     cache_dir: Optional[Path] = None,
     server_session: Optional[Any] = None,
+    existing_regions: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Crop and re-OCR ONLY user-selected/adjusted agent bounding boxes without re-running the whole invoice."""
+    from ai_self_learning import canonical_agent_name, check_label_ownership_conflict, normalize_region_label
+    from gst_parser import build_gst_slabs
+
     t0 = time.perf_counter()
     if not region_items:
         return {"ok": False, "improved": False, "reason": "no_regions_requested", "regionsUpdated": []}
@@ -3091,21 +3253,113 @@ def run_user_region_reocr(
         amt_words_override: Optional[float] = None
         printed_total_override: Optional[bool] = None
 
+        regions_pool = [
+            r for r in (existing_regions if existing_regions is not None else (wo.get("agentRegions") or []))
+            if isinstance(r, dict)
+        ]
+        genuine_agents = {
+            canonical_agent_name(str(r.get("agentName") or ""))
+            for r in regions_pool
+            if bool(r.get("hasRegion")) and bool(r.get("passed", True))
+        }
+        _CONTAINER_PAIRS = {
+            ("discount_charges", "line_items"),
+            ("hsn_classification", "line_items"),
+            ("line_items", "hsn_classification"),
+        }
+
+        sup_gstin = str((cand_canon.get("seller") or {}).get("gstin") or "").strip().upper()
+        pending_learned_labels: List[Dict[str, Any]] = []
+        skipped_conflict_labels: List[Dict[str, str]] = []
+        excluded_overlaps: List[Dict[str, Any]] = []
+        seen_pending: set[Tuple[str, str, str]] = set()
+        orient_by_page: Dict[int, int] = {}
+
         for idx, item in enumerate(region_items):
             raw_agent_name = str(item.get("agentName") or "").strip()
             if not raw_agent_name:
                 continue
             agent_name = _AGENT_NAME_ALIASES.get(raw_agent_name, raw_agent_name)
+            canon_agent = canonical_agent_name(raw_agent_name)
             page_idx = max(0, min(len(img_candidates) - 1, int(item.get("pageIndex") or 0)))
             explicit_img = str(item.get("imagePath") or "").strip()
             src_img = Path(explicit_img) if (explicit_img and Path(explicit_img).is_file()) else img_candidates[page_idx]
+
+            bx1 = max(0.0, min(0.98, float(item.get("x1") or 0.0)))
+            by1 = max(0.0, min(0.98, float(item.get("y1") or 0.0)))
+            bx2 = max(bx1 + 0.02, min(1.0, float(item.get("x2") or 1.0)))
+            by2 = max(by1 + 0.02, min(1.0, float(item.get("y2") or 1.0)))
+            box_area = max(1e-6, (bx2 - bx1) * (by2 - by1))
+
+            orient_deg = int(item.get("detectedOrientationDeg") or 0)
+            if orient_deg == 0:
+                orient_deg = next(
+                    (
+                        int(r.get("detectedOrientationDeg") or 0)
+                        for r in regions_pool
+                        if int(r.get("pageIndex") or 0) == page_idx
+                        and int(r.get("detectedOrientationDeg") or 0) in (90, 180, 270)
+                    ),
+                    0,
+                )
+            if orient_deg != 0:
+                orient_by_page[page_idx] = orient_deg
+
+            # Layer 1: Geometric exclusion / masking of already-genuine peer zones
+            mask_boxes_norm: List[Tuple[float, float, float, float]] = []
+            fully_inside_peer: Optional[str] = None
+            for pr in regions_pool:
+                if not bool(pr.get("hasRegion")) or not bool(pr.get("passed", True)):
+                    continue
+                if int(pr.get("pageIndex") or 0) != page_idx:
+                    continue
+                peer_ag = canonical_agent_name(str(pr.get("agentName") or ""))
+                if not peer_ag or peer_ag == canon_agent:
+                    continue
+                if (canon_agent, peer_ag) in _CONTAINER_PAIRS:
+                    continue
+                px1 = float(pr.get("x1") or 0.0)
+                py1 = float(pr.get("y1") or 0.0)
+                px2 = float(pr.get("x2") or 0.0)
+                py2 = float(pr.get("y2") or 0.0)
+                if (px2 - px1) <= 0.005 or (py2 - py1) <= 0.005:
+                    continue
+                ix1 = max(bx1, px1)
+                iy1 = max(by1, py1)
+                ix2 = min(bx2, px2)
+                iy2 = min(by2, py2)
+                if ix2 <= ix1 or iy2 <= iy1:
+                    continue
+                inter_ratio = ((ix2 - ix1) * (iy2 - iy1)) / box_area
+                if inter_ratio >= 0.95:
+                    fully_inside_peer = peer_ag
+                    break
+                mask_boxes_norm.append((px1, py1, px2, py2))
+                excluded_overlaps.append({
+                    "targetAgent": canon_agent,
+                    "maskedPeerAgent": peer_ag,
+                    "overlapRatio": round(inter_ratio, 3),
+                })
+
+            if fully_inside_peer is not None:
+                skipped_conflict_labels.append({
+                    "labelText": f"Drawn area already owned by genuine {fully_inside_peer}",
+                    "requestedAgent": canon_agent,
+                    "ownerAgent": fully_inside_peer,
+                    "reason": "box_inside_genuine_zone",
+                })
+                corrections.append(f"{canon_agent}: skipped because drawn box fell entirely inside genuine {fully_inside_peer} zone")
+                continue
+
             crop_png = _crop_normalized_region_png(
                 src_img,
                 prep_dir / f"{src_img.stem}_{agent_name}_{idx}.png",
-                float(item.get("x1") or 0.0),
-                float(item.get("y1") or 0.0),
-                float(item.get("x2") or 1.0),
-                float(item.get("y2") or 1.0),
+                bx1,
+                by1,
+                bx2,
+                by2,
+                orient_deg=orient_deg,
+                mask_boxes_norm=mask_boxes_norm,
             )
             hint = str(item.get("userHint") or "").strip()
 
@@ -3125,9 +3379,9 @@ def run_user_region_reocr(
 
             prompt_tpl, schema_tpl = _USER_REGION_PROMPTS.get(
                 agent_name,
-                (
+                _with_detected_labels_schema(
                     f"Read this invoice region ({agent_name}) carefully and return clean JSON matching invoice fields.",
-                    {"type": "object"},
+                    {"type": "object", "properties": {}},
                 ),
             )
             full_prompt = prompt_tpl + (f"\nUser instruction / hint: {hint}" if hint else "")
@@ -3144,6 +3398,9 @@ def run_user_region_reocr(
                 obj = _parse_json_object_reply(str((res or {}).get("text") or ""))
             else:
                 crop_text = _rapidocr_text_fallback(crop_png)
+
+            if agent_name == "discount_roundoff" and obj is None and crop_text:
+                obj = _parse_discount_text_fallback(crop_text)
 
             if agent_name == "supplier_identity":
                 if obj:
@@ -3300,13 +3557,105 @@ def run_user_region_reocr(
                     cand_canon["discountTotal"] = round2(abs(clean_num(obj.get("discountTotal"))))
                 if obj.get("invoiceDiscount") is not None:
                     cand_canon["invoiceDiscount"] = round2(abs(clean_num(obj.get("invoiceDiscount"))))
+                elif obj.get("discountTotal") is not None:
+                    cand_canon["invoiceDiscount"] = cand_canon["discountTotal"]
                 if str(obj.get("discountMode") or "") in ("PreTax", "PostTax"):
                     cand_canon["discountMode"] = str(obj["discountMode"])
+                elif not str(cand_canon.get("discountMode") or "").strip():
+                    cand_canon["discountMode"] = "PreTax"
                 if obj.get("creditNoteTotal") is not None:
                     cand_canon["creditNoteTotal"] = round2(abs(clean_num(obj.get("creditNoteTotal"))))
-                if obj.get("roundOff") is not None:
-                    cand_canon["roundOff"] = round2(clean_num(obj.get("roundOff")))
-                corrections.append("discount_roundoff updated from cropped region")
+                ro_obj_val = obj.get("roundOff")
+                if ro_obj_val is not None:
+                    cand_canon["roundOff"] = round2(clean_num(ro_obj_val))
+
+                eff_disc = round2(max(float(cand_canon.get("discountTotal") or 0.0), float(cand_canon.get("invoiceDiscount") or 0.0)))
+                d_mode = str(cand_canon.get("discountMode") or "PreTax")
+                cur_rows = [r for r in (cand_canon.get("rows") or []) if isinstance(r, dict)]
+                pos_rows = [
+                    r for r in cur_rows
+                    if str(r.get("rowKind") or "Item") != "IgnoredSummary"
+                    and (float(r.get("taxable") or 0.0) > 0.0 or float(r.get("ocrBaseAmount") or 0.0) > 0.0)
+                ]
+                if eff_disc > 0.0 and d_mode.lower() != "posttax" and pos_rows:
+                    is_incl = str(cand_canon.get("taxBasis") or "Exclusive").lower() == "inclusive"
+                    base_vals: List[float] = []
+                    for r in pos_rows:
+                        tx_cur = float(r.get("taxable") or 0.0)
+                        d_cur = float(r.get("discount") or 0.0)
+                        obase = float(r.get("ocrBaseAmount") or 0.0)
+                        if not is_incl and obase >= tx_cur and obase > 0.0:
+                            base_vals.append(round2(obase))
+                        else:
+                            base_vals.append(round2(tx_cur + d_cur))
+                    sum_base = round2(sum(base_vals))
+                    if sum_base > eff_disc:
+                        cur_disc_sum = round2(sum(float(r.get("discount") or 0.0) for r in pos_rows))
+                        if abs(cur_disc_sum - eff_disc) > 0.04 or abs(round2(sum(float(r.get("taxable") or 0.0) for r in pos_rows)) - round2(sum_base - eff_disc)) > 0.04:
+                            sg_c = str((cand_canon.get("seller") or {}).get("gstin") or "")
+                            bg_c = str((cand_canon.get("buyer") or {}).get("gstin") or "")
+                            is_igst_doc = (
+                                float(cand_canon.get("igstTotal") or 0.0) > 0.0
+                                and float(cand_canon.get("cgstTotal") or 0.0) == 0.0
+                                and float(cand_canon.get("sgstTotal") or 0.0) == 0.0
+                            ) or (len(sg_c) >= 2 and len(bg_c) >= 2 and sg_c[:2].upper() != bg_c[:2].upper())
+                            rem_d = eff_disc
+                            for ri, (rw, b_val) in enumerate(zip(pos_rows, base_vals)):
+                                if ri == len(pos_rows) - 1:
+                                    d_part = round2(rem_d)
+                                else:
+                                    d_part = round2(eff_disc * b_val / sum_base)
+                                    rem_d = round2(rem_d - d_part)
+                                new_tx = round2(max(0.0, b_val - d_part))
+                                rw["discount"] = round2(d_part)
+                                rw["taxable"] = new_tx
+                                if not is_incl:
+                                    rw["ocrBaseAmount"] = round2(b_val)
+                                gr = float(rw.get("gstRate") or 0.0)
+                                cs_r = round2(float(rw.get("cess") or 0.0))
+                                if gr > 0.0 and new_tx > 0.0:
+                                    if is_igst_doc:
+                                        rw["cgst"] = 0.0
+                                        rw["sgst"] = 0.0
+                                        rw["igst"] = round2(new_tx * gr / 100.0)
+                                    else:
+                                        half_t = round2(new_tx * gr / 200.0)
+                                        rw["cgst"] = half_t
+                                        rw["sgst"] = half_t
+                                        rw["igst"] = 0.0
+                                else:
+                                    rw["cgst"] = 0.0
+                                    rw["sgst"] = 0.0
+                                    rw["igst"] = 0.0
+                                rw["lineTotal"] = round2(new_tx + float(rw["cgst"]) + float(rw["sgst"]) + float(rw["igst"]) + cs_r)
+                            cand_canon["taxableTotal"] = round2(sum(float(r.get("taxable") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
+                            cand_canon["discountTotal"] = round2(sum(float(r.get("discount") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
+                            cand_canon["invoiceDiscount"] = round2(eff_disc)
+                            cand_canon["cgstTotal"] = round2(sum(float(r.get("cgst") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
+                            cand_canon["sgstTotal"] = round2(sum(float(r.get("sgst") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
+                            cand_canon["igstTotal"] = round2(sum(float(r.get("igst") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
+                            cand_canon["cessTotal"] = round2(sum(float(r.get("cess") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
+                            cand_canon["gstSlabs"] = build_gst_slabs(cur_rows)
+                            new_no_ro = round2(
+                                cand_canon["taxableTotal"]
+                                + cand_canon["cgstTotal"]
+                                + cand_canon["sgstTotal"]
+                                + cand_canon["igstTotal"]
+                                + cand_canon["cessTotal"]
+                                - float(cand_canon.get("creditNoteTotal") or 0.0)
+                            )
+                            words_tot = extract_amount_in_words(new_raw)
+                            cur_tot = float(cand_canon.get("invoiceTotal") or 0.0)
+                            if words_tot and words_tot > 0.0 and abs(words_tot - new_no_ro) <= 1.00:
+                                if cur_tot <= 0.0 or abs(cur_tot - new_no_ro) > 1.50:
+                                    cand_canon["invoiceTotal"] = round2(words_tot)
+                                    amt_words_override = round2(words_tot)
+                                    printed_total_override = True
+                            cur_tot = float(cand_canon.get("invoiceTotal") or 0.0)
+                            if cur_tot > 0.0 and abs(cur_tot - new_no_ro) <= 1.00:
+                                if ro_obj_val is None or abs((new_no_ro + float(cand_canon.get("roundOff") or 0.0)) - cur_tot) > 0.01:
+                                    cand_canon["roundOff"] = round2(cur_tot - new_no_ro)
+                corrections.append("discount_roundoff updated & recalculated from cropped region")
                 regions_updated.append(agent_name)
 
             elif agent_name == "footer_grand_total" and obj:
@@ -3327,6 +3676,50 @@ def run_user_region_reocr(
                     new_raw = new_raw.rstrip() + f"\n{phrase}\n"
                 corrections.append("footer_grand_total updated from cropped region")
                 regions_updated.append(agent_name)
+
+            # Layer 2 + Staged Learning: extract candidate printed labels, check ownership conflict,
+            # and stage into pendingLearnedLabels (NEVER commit to DB on Re-OCR — commit ONLY on confirmation!).
+            if not crop_text and not (isinstance(obj, dict) and obj.get("detectedLabels")):
+                crop_text = _rapidocr_text_fallback(crop_png)
+            cand_labels = _extract_candidate_labels_from_ocr_and_obj(obj, crop_text)
+            for lbl in cand_labels:
+                is_conf, owner_ag, c_reason = check_label_ownership_conflict(
+                    lbl,
+                    canon_agent,
+                    db_path=memory_db,
+                    supplier_gstin=sup_gstin,
+                    genuine_agents=genuine_agents,
+                )
+                if is_conf:
+                    if owner_ag and c_reason != "noise_label":
+                        skipped_conflict_labels.append({
+                            "labelText": lbl,
+                            "requestedAgent": canon_agent,
+                            "ownerAgent": owner_ag,
+                            "reason": c_reason,
+                        })
+                    continue
+                f_role = _infer_learned_field_role(canon_agent, lbl)
+                l_norm = normalize_region_label(lbl)
+                k_pend = (canon_agent, f_role, l_norm)
+                if l_norm and k_pend not in seen_pending:
+                    seen_pending.add(k_pend)
+                    d_mode_val = ""
+                    if canon_agent == "discount_charges":
+                        d_mode_val = str(
+                            (obj.get("discountMode") if isinstance(obj, dict) else "")
+                            or cand_canon.get("discountMode")
+                            or "PreTax"
+                        )
+                    pending_learned_labels.append({
+                        "agentName": canon_agent,
+                        "fieldRole": f_role,
+                        "labelText": lbl,
+                        "labelNorm": l_norm,
+                        "userHint": hint,
+                        "discountMode": d_mode_val,
+                        "source": "user_region_reocr",
+                    })
 
         qr_info = wo.get("qrInfo") or {}
         enforce_post_extraction_ground_rules(
@@ -3352,14 +3745,20 @@ def run_user_region_reocr(
         wo["rawOcrText"] = new_raw
         wo["canonical"] = cand_canon
         wo["audit"] = cand_audit
+        wo["pendingLearnedLabels"] = pending_learned_labels
+        wo["skippedConflictLabels"] = skipped_conflict_labels
+        if excluded_overlaps:
+            wo["excludedPeerOverlaps"] = excluded_overlaps
         cur_eng = str(wo.get("engineUsed") or "")
         if "UserRegionReOCR" not in cur_eng:
             wo["engineUsed"] = f"{cur_eng}+UserRegionReOCR" if cur_eng else "UserRegionReOCR"
 
         try:
+            from ai_self_learning import load_learned_region_labels
             from region_locator import locate_agent_regions
 
             trace = wo.get("agentPipelineTrace") if isinstance(wo.get("agentPipelineTrace"), dict) else {}
+            existing_learned = load_learned_region_labels(memory_db, supplier_gstin=sup_gstin) if memory_db else []
             located = locate_agent_regions(
                 [str(p) for p in img_candidates],
                 cand_canon,
@@ -3371,6 +3770,7 @@ def run_user_region_reocr(
                 engine_used=str(wo.get("engineUsed") or ""),
                 pipeline_trace=trace,
                 supplier_memory=wo.get("supplierMemory"),
+                learned_region_labels=existing_learned,
             )
             by_name = {str(r.get("agentName") or ""): r for r in located}
             for item in region_items:
@@ -3388,6 +3788,8 @@ def run_user_region_reocr(
                     target["y2"] = float(item.get("y2") or target["y2"])
                     target["hasRegion"] = True
                     target["isUserDrawn"] = True
+                    if int(target.get("detectedOrientationDeg") or 0) == 0:
+                        target["detectedOrientationDeg"] = int(item.get("detectedOrientationDeg") or orient_by_page.get(int(item.get("pageIndex") or 0), 0))
                     target["extractedBy"] = "User Region Re-OCR"
                     target["sourceEngine"] = "User Region Re-OCR"
                     sub_a = str(target.get("subAgent") or an)
@@ -3407,6 +3809,9 @@ def run_user_region_reocr(
             "canonical": cand_canon,
             "audit": cand_audit,
             "agentRegions": wo.get("agentRegions") or [],
+            "pendingLearnedLabels": pending_learned_labels,
+            "skippedConflictLabels": skipped_conflict_labels,
+            "excludedPeerOverlaps": excluded_overlaps,
             "elapsedSec": round(time.perf_counter() - t0, 2),
         }
     finally:

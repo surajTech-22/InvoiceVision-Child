@@ -562,6 +562,15 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
 
         cache_p = Path(args.cache_dir) if getattr(args, "cache_dir", None) else (Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "aah_ivc_cache")
         tr = payload.get("agentPipelineTrace") if isinstance(payload.get("agentPipelineTrace"), dict) else {}
+        _learned_lbls: List[Dict[str, Any]] = []
+        if args.memory_db:
+            try:
+                from ai_self_learning import load_learned_region_labels
+
+                _sg_l = str(((payload.get("canonical") or {}).get("seller") or {}).get("gstin") or "")
+                _learned_lbls = load_learned_region_labels(args.memory_db, supplier_gstin=_sg_l)
+            except Exception:
+                _learned_lbls = []
         payload["agentRegions"] = locate_agent_regions(
             [str(p) for p in (p2_paths or raw_pages)],
             payload.get("canonical") or {},
@@ -573,6 +582,7 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
             engine_used=str(payload.get("engineUsed") or ""),
             pipeline_trace=tr,
             supplier_memory=payload.get("supplierMemory"),
+            learned_region_labels=_learned_lbls,
         )
     except Exception:
         payload.setdefault("agentRegions", [])
@@ -586,6 +596,7 @@ def main() -> int:
     parser.add_argument("--output", help="Output worker JSON path")
     parser.add_argument("--batch-json", help="Optional JSON file listing batch invoice jobs to pipeline continuously")
     parser.add_argument("--reocr-region", help="JSON request path for cropping and re-OCR'ing adjusted agent region(s)")
+    parser.add_argument("--commit-learned-labels", help="JSON path containing pendingLearnedLabels to commit ONLY on explicit confirmation")
     parser.add_argument("--work-dir", help="Scratch directory for intermediate rendered/preprocessed pages")
     parser.add_argument("--cache-dir", help="Optional shared directory for SHA-256 OCR cache and warm daemon socket")
     parser.add_argument("--mode", default="auto", choices=["auto", "fast", "hybrid", "qwen"])
@@ -676,6 +687,27 @@ def main() -> int:
         emit_progress(args.progress, 100, f"Batch complete ({len(jobs)} bills) in {summary['totalElapsedSec']}s (llamaBoots={summary['llamaBootCount']})")
         return 0 if all(j.error is None for j in jobs) else 2
 
+    if args.commit_learned_labels:
+        from ai_self_learning import commit_learned_region_labels
+
+        commit_path = Path(args.commit_learned_labels).resolve()
+        req_c = json.loads(commit_path.read_text(encoding="utf-8-sig"))
+        mem_db_c = str(req_c.get("memoryDbPath") or args.memory_db or "").strip()
+        sup_g_c = str(req_c.get("supplierGstin") or "").strip()
+        cli_g_c = str(req_c.get("clientGstin") or args.client_gstin or "").strip()
+        labels_c = list(req_c.get("labels") or [])
+        c_res = commit_learned_region_labels(
+            mem_db_c,
+            labels_c,
+            supplier_gstin=sup_g_c,
+            client_gstin=cli_g_c,
+        )
+        if args.output:
+            c_out = Path(args.output).resolve()
+            c_out.parent.mkdir(parents=True, exist_ok=True)
+            c_out.write_text(json.dumps(c_res, indent=2, ensure_ascii=False), encoding="utf-8")
+        return 0 if c_res.get("ok") else 2
+
     if args.reocr_region:
         from hybrid_merger import run_user_region_reocr
 
@@ -697,6 +729,7 @@ def main() -> int:
                 "audit": req_obj.get("audit") or {},
                 "rawOcrText": str(req_obj.get("rawOcrText") or ""),
                 "rawTablesHtml": req_obj.get("rawTablesHtml") or [],
+                "agentRegions": req_obj.get("existingRegions") or [],
                 "agentPipelineTrace": req_obj.get("agentPipelineTrace") or {},
             }
         work_p = Path(args.work_dir or req_obj.get("workDir") or req_path.parent).resolve()
@@ -719,6 +752,7 @@ def main() -> int:
             memory_db=str(req_obj.get("memoryDb") or req_obj.get("memoryDbPath") or args.memory_db or ""),
             threads=args.threads,
             cache_dir=cache_dir,
+            existing_regions=req_obj.get("existingRegions"),
         )
         if not res_reg.get("ok"):
             raise RuntimeError(f"User region re-OCR failed: {res_reg.get('reason', 'unknown')}")
@@ -785,6 +819,15 @@ def main() -> int:
                 if str(p).strip()
             ]
             tr = payload_dict.get("agentPipelineTrace") if isinstance(payload_dict.get("agentPipelineTrace"), dict) else {}
+            _learned_lbls2: List[Dict[str, Any]] = []
+            if getattr(args, "memory_db", ""):
+                try:
+                    from ai_self_learning import load_learned_region_labels
+
+                    _sg_l2 = str(((payload_dict.get("canonical") or {}).get("seller") or {}).get("gstin") or "")
+                    _learned_lbls2 = load_learned_region_labels(args.memory_db, supplier_gstin=_sg_l2)
+                except Exception:
+                    _learned_lbls2 = []
             payload_dict["agentRegions"] = locate_agent_regions(
                 imgs,
                 payload_dict.get("canonical") or {},
@@ -796,6 +839,7 @@ def main() -> int:
                 engine_used=str(payload_dict.get("engineUsed") or ""),
                 pipeline_trace=tr,
                 supplier_memory=payload_dict.get("supplierMemory"),
+                learned_region_labels=_learned_lbls2,
             )
         except Exception:
             payload_dict.setdefault("agentRegions", [])

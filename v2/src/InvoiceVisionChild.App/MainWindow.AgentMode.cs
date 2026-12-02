@@ -57,10 +57,89 @@ public partial class MainWindow
         RenderAgentOverlays();
     }
 
+    private static string FormatShortAgentTarget(string? agentName) =>
+        (agentName ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "supplier_identity" => "Supplier",
+            "buyer_direction" or "buyer_identity" => "Buyer",
+            "invoice_header" => "Header",
+            "line_items" or "item_table" => "Item Table",
+            "hsn_classification" => "HSN / GST%",
+            "tax_summary_slab" => "Tax Summary",
+            "discount_charges" or "discount_roundoff" => "Discount & RO",
+            "totals_words" or "footer_grand_total" => "Grand Total",
+            "qr_authority" or "qr_cross_check" => "e-Invoice QR",
+            var other => string.IsNullOrWhiteSpace(other) ? "Agent" : other
+        };
+
+    private void UpdateDrawBoxButtonText()
+    {
+        if (DrawAgentBoxBtn is not null)
+            DrawAgentBoxBtn.Content = $"Draw Box: {FormatShortAgentTarget(_selectedAgentName)}";
+    }
+
+    private void UpdatePendingLearningStatusText()
+    {
+        if (PendingLearningStatusText is null) return;
+        var pend = _currentResult.PendingLearnedLabels;
+        var skip = _currentResult.SkippedConflictLabels;
+        if (pend.Count == 0 && skip.Count == 0)
+        {
+            PendingLearningStatusText.Text = "Label Auto-Learning: draws & Re-OCR only stage candidate names — saves for supplier + globally ONLY after Confirm.";
+            PendingLearningStatusText.Foreground = new SolidColorBrush(MediaColor.FromRgb(71, 85, 105));
+            return;
+        }
+        var parts = new List<string>();
+        if (skip.Count > 0)
+        {
+            var skTxt = string.Join(", ", skip.Take(2).Select(s => $"\"{s.LabelText}\" ({s.OwnerAgent})"));
+            parts.Add($"Excluded genuine peer overlap: {skTxt}");
+        }
+        if (pend.Count > 0)
+        {
+            var pTxt = string.Join(", ", pend.Take(3).Select(p => $"\"{p.LabelText}\" → {p.AgentName}"));
+            parts.Add($"Pending learning (saves for supplier + globally on Confirm): {pTxt}");
+        }
+        PendingLearningStatusText.Text = string.Join("  ·  ", parts);
+        PendingLearningStatusText.Foreground = pend.Count > 0
+            ? new SolidColorBrush(MediaColor.FromRgb(15, 118, 110))
+            : new SolidColorBrush(MediaColor.FromRgb(180, 83, 9));
+    }
+
+    private void DrawTargetAgentCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressAgentEvents || !IsLoaded) return;
+        if (DrawTargetAgentCombo?.SelectedItem is AgentListItemVm vm)
+        {
+            _suppressAgentEvents = true;
+            try
+            {
+                _selectedAgentName = vm.AgentName;
+                if (AgentListBox is not null) AgentListBox.SelectedItem = vm;
+                PopulateAgentInspector(vm.Box);
+                UpdateDrawBoxButtonText();
+                RenderAgentOverlays();
+            }
+            finally
+            {
+                _suppressAgentEvents = false;
+            }
+        }
+    }
+
+    private void DrawInspectorBoxBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (ShowAgentBoxesCheck is not null) ShowAgentBoxesCheck.IsChecked = true;
+        if (DrawAgentBoxBtn is not null) DrawAgentBoxBtn.IsChecked = true;
+        UpdateDrawBoxButtonText();
+        StatusFooterText.Text = $"Drawing mode ON for {FormatShortAgentTarget(_selectedAgentName)} — drag a box on the left photo.";
+    }
+
     private void DrawAgentBoxBtn_Changed(object sender, RoutedEventArgs e)
     {
         if (AgentOverlayCanvas is null) return;
         AgentOverlayCanvas.Cursor = DrawAgentBoxBtn.IsChecked == true ? Cursors.Cross : Cursors.Arrow;
+        UpdateDrawBoxButtonText();
     }
 
     private void PreviewImage_SizeChanged(object sender, SizeChangedEventArgs e) => RenderAgentOverlays();
@@ -114,8 +193,12 @@ public partial class MainWindow
             {
                 _selectedAgentName = match.AgentName;
                 AgentListBox.SelectedItem = match;
+                if (DrawTargetAgentCombo is not null)
+                    DrawTargetAgentCombo.SelectedItem = match;
                 PopulateAgentInspector(match.Box);
             }
+            UpdateDrawBoxButtonText();
+            UpdatePendingLearningStatusText();
         }
         finally
         {
@@ -128,9 +211,20 @@ public partial class MainWindow
         if (_suppressAgentEvents || !IsLoaded) return;
         if (AgentListBox.SelectedItem is AgentListItemVm vm)
         {
-            _selectedAgentName = vm.AgentName;
-            PopulateAgentInspector(vm.Box);
-            RenderAgentOverlays();
+            _suppressAgentEvents = true;
+            try
+            {
+                _selectedAgentName = vm.AgentName;
+                if (DrawTargetAgentCombo is not null)
+                    DrawTargetAgentCombo.SelectedItem = vm;
+                PopulateAgentInspector(vm.Box);
+                UpdateDrawBoxButtonText();
+                RenderAgentOverlays();
+            }
+            finally
+            {
+                _suppressAgentEvents = false;
+            }
         }
     }
 
@@ -515,7 +609,8 @@ public partial class MainWindow
             X2 = b.X2,
             Y2 = b.Y2,
             UserHint = b.UserHint ?? string.Empty,
-            ImagePath = b.PageIndex == activePage ? (_activeDisplayedImagePath ?? string.Empty) : string.Empty
+            ImagePath = b.PageIndex == activePage ? (_activeDisplayedImagePath ?? string.Empty) : string.Empty,
+            DetectedOrientationDeg = b.DetectedOrientationDeg
         }).ToList();
 
         _runCts?.Cancel();
@@ -532,6 +627,7 @@ public partial class MainWindow
                 FinancialYear = _launch.FinancialYear,
                 ScanId = _launch.ScanId,
                 DirectionHint = _currentResult.Direction,
+                MemoryDbPath = ResolveDefaultMemoryDbPath(),
                 OutputPath = _lastSavedResultPath ?? string.Empty
             };
             var updated = await InvoiceExtractionOrchestrator.ReocrRegionsAsync(
@@ -546,7 +642,20 @@ public partial class MainWindow
                 }),
                 _runCts.Token);
             BindResult(updated);
-            StatusFooterText.Text = $"Re-OCR'd {items.Count} region(s) only: {string.Join(", ", items.Select(i => i.AgentName))}.";
+            var msgParts = new List<string>();
+            if (updated.SkippedConflictLabels.Count > 0)
+            {
+                var firstSkip = updated.SkippedConflictLabels[0];
+                msgParts.Add($"Skipped \"{firstSkip.LabelText}\" (owned by {firstSkip.OwnerAgent})");
+            }
+            if (updated.PendingLearnedLabels.Count > 0)
+            {
+                var lblList = string.Join(", ", updated.PendingLearnedLabels.Take(2).Select(l => $"\"{l.LabelText}\" → {l.AgentName}"));
+                msgParts.Add($"Staged pending label(s) [saves after Confirm]: {lblList}");
+            }
+            StatusFooterText.Text = msgParts.Count > 0
+                ? string.Join(" · ", msgParts)
+                : $"Re-OCR'd {items.Count} region(s) only: {string.Join(", ", items.Select(i => i.AgentName))}.";
         }
         catch (OperationCanceledException)
         {
@@ -625,14 +734,17 @@ public partial class MainWindow
                 Background = new SolidColorBrush(strokeColor),
                 CornerRadius = new CornerRadius(3),
                 Padding = new Thickness(4, 1, 4, 1),
-                IsHitTestVisible = false,
+                IsHitTestVisible = true,
+                Cursor = Cursors.Hand,
+                Tag = box,
                 LayoutTransform = Math.Abs(rotAngle) > 0.1 ? new RotateTransform(-rotAngle) : Transform.Identity,
                 Child = new TextBlock
                 {
                     Text = box.AgentName,
                     Foreground = Brushes.White,
                     FontSize = 9.5,
-                    FontWeight = FontWeights.SemiBold
+                    FontWeight = FontWeights.SemiBold,
+                    IsHitTestVisible = false
                 }
             };
             var rotNorm = (((int)Math.Round(rotAngle)) % 360 + 360) % 360;
@@ -733,6 +845,13 @@ public partial class MainWindow
                 e.Handled = true;
                 return;
             }
+        }
+
+        if (e.OriginalSource is FrameworkElement fe && fe.Tag is AgentRegionBox pillBox)
+        {
+            SelectAgentFromOverlay(pillBox);
+            e.Handled = true;
+            return;
         }
 
         if (e.OriginalSource is WpfShape.Rectangle hitRect)
@@ -855,6 +974,7 @@ public partial class MainWindow
             _dragBox.IsUserDrawn = true;
             _dragBox.IsModified = true;
             DrawAgentBoxBtn.IsChecked = false;
+            StatusFooterText.Text = $"Marked box for {FormatShortAgentTarget(_dragBox.AgentName)}. Click 'Re-OCR This Region' to extract (nothing saved to memory until Confirmed).";
         }
 
         _dragMode = OverlayDragMode.None;

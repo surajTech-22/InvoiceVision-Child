@@ -25,7 +25,7 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <TextBlock Text="InvoiceVision Child" FontSize="17" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                     <Border Background="#DBEAFE" CornerRadius="4" Padding="6,2" Margin="8,0,0,0" VerticalAlignment="Center">
-                        <TextBlock Text="v2.10.6 · LightOn 1B + GLM Table Analyzer + Qwen3-VL-4B" FontSize="11" FontWeight="SemiBold" Foreground="#1E40AF"/>
+                        <TextBlock x:Name="VersionBadgeText" Text="v2.10.8 · LightOn 1B + GLM Table Analyzer + Qwen3-VL-4B" FontSize="11" FontWeight="SemiBold" Foreground="#1E40AF"/>
                     </Border>
                     <TextBlock x:Name="ClientContextBadge" Text="" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="10,0,0,0" VerticalAlignment="Center"/>
                 </StackPanel>
@@ -77,6 +77,7 @@
                         <ToggleButton x:Name="PhotoFullScreenBtn" Content="⛶ Expand Photo" Click="PhotoFullScreenBtn_Click" ToolTip="Expand photo to full window width (Esc to restore)" Padding="7,2" Margin="0,0,8,2"/>
                         <CheckBox x:Name="ShowAgentBoxesCheck" Content="Agent Boxes" IsChecked="True" Checked="ShowAgentBoxes_Changed" Unchecked="ShowAgentBoxes_Changed" VerticalAlignment="Center" Margin="0,0,6,2"/>
                         <CheckBox x:Name="SelectedOnlyBoxCheck" Content="Selected Only" IsChecked="False" Checked="ShowAgentBoxes_Changed" Unchecked="ShowAgentBoxes_Changed" VerticalAlignment="Center" Margin="0,0,6,2" ToolTip="Show only the currently selected agent box on the photo"/>
+                        <ComboBox x:Name="DrawTargetAgentCombo" Width="168" DisplayMemberPath="DisplayName" SelectedValuePath="AgentName" SelectionChanged="DrawTargetAgentCombo_SelectionChanged" Margin="0,0,4,2" ToolTip="Select target agent/zone before clicking Draw Box"/>
                         <ToggleButton x:Name="DrawAgentBoxBtn" Content="Draw Box" Padding="8,2" Margin="0,0,4,2" Checked="DrawAgentBoxBtn_Changed" Unchecked="DrawAgentBoxBtn_Changed"/>
                         <Button x:Name="ClearBoxBtn" Content="Clear Box" Click="ClearSelectedBox_Click" Padding="6,2" Margin="0,0,8,2" ToolTip="Remove box overlay for the selected agent"/>
                         <TextBlock x:Name="ImageMetaText" Text="No file selected" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,0,2"/>
@@ -500,8 +501,10 @@
                                     <Border BorderBrush="#E2E8F0" Background="#F8FAFC" BorderThickness="1" CornerRadius="6" Padding="10,8">
                                         <StackPanel>
                                             <TextBlock Text="Cropped Region Re-OCR (ONLY this adjusted box — never re-OCRs full invoice)" FontWeight="Bold" FontSize="12" Foreground="#0F172A" Margin="0,0,0,4"/>
+                                            <TextBlock x:Name="PendingLearningStatusText" Text="Label Auto-Learning: draws &amp; Re-OCR only stage candidate names — saves for supplier + globally ONLY after Confirm." FontSize="11" Foreground="#475569" TextWrapping="Wrap" Margin="0,0,0,5"/>
                                             <TextBox x:Name="RegionHintBox" Padding="6,4" Margin="0,0,0,6" ToolTip="Optional instruction for VLM (e.g. 'GST rate is 0% not 5%' or 'read street address under seller name')"/>
                                             <WrapPanel>
+                                                <Button x:Name="DrawInspectorBoxBtn" Content="Draw / Mark Box on Photo" Click="DrawInspectorBoxBtn_Click" Padding="8,4" Margin="0,0,6,4"/>
                                                 <Button x:Name="ReocrRegionBtn" Content="Re-OCR This Region" Click="ReocrThisRegion_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,6,4"/>
                                                 <Button x:Name="ReocrAllChangedBtn" Content="Re-OCR All Changed Boxes" Click="ReocrAllChanged_Click" Padding="8,4" Margin="0,0,10,4"/>
                                                 <Button x:Name="AgentSavePassBtn" Content="Save &amp; Pass to AAH" Click="SaveResult_Click" Background="#059669" Foreground="White" BorderBrush="#047857" Padding="10,4" Margin="0,0,0,4"/>

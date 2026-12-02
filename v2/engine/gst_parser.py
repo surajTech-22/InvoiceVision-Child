@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
@@ -1084,14 +1085,86 @@ def _parse_item_rows_from_matrix(
         for k, v in ((learned_rules or {}).get("columnAliases") or {}).items()
         if str(k).strip() and str(v).strip()
     }
+    _norm_aliases: Dict[str, str] = {}
+    _sig_aliases: Dict[str, str] = {}
+    _role_pct_only = {"disc_pct", "gstrate", "half_gstrate"}
+    try:
+        from ai_self_learning import canonical_agent_name, canonical_label_signature, label_has_percent_semantics, normalize_region_label
+
+        for ak, av in learned_aliases.items():
+            an = normalize_region_label(ak)
+            asig = canonical_label_signature(ak)
+            if an and an not in _norm_aliases:
+                _norm_aliases[an] = av
+            if asig and asig not in _sig_aliases:
+                _sig_aliases[asig] = av
+        _role_to_col_map = {
+            "disc": "disc",
+            "discount": "disc",
+            "pre_tax_discount": "disc",
+            "disc_pct": "disc_pct",
+            "taxable": "taxable",
+            "gstrate": "gstrate",
+            "hsn": "hsn",
+            "qty": "qty",
+            "rate": "rate",
+            "cgst": "cgst",
+            "sgst": "sgst",
+            "igst": "igst",
+            "total": "total",
+        }
+        for lbl_rec in ((learned_rules or {}).get("learnedRegionLabels") or []):
+            if not isinstance(lbl_rec, dict):
+                continue
+            l_txt = str(lbl_rec.get("labelText") or "").strip()
+            f_role = _role_to_col_map.get(str(lbl_rec.get("fieldRole") or "").strip().lower(), "")
+            if not f_role and canonical_agent_name(str(lbl_rec.get("agentName") or "")) == "discount_charges":
+                if not label_has_percent_semantics(l_txt) and not any(
+                    k in normalize_region_label(l_txt) for k in ("roundoff", "rounding", "creditnote", "crnote")
+                ):
+                    f_role = "disc"
+            if not l_txt or not f_role:
+                continue
+            ln = normalize_region_label(l_txt)
+            lsig = canonical_label_signature(l_txt)
+            if ln and ln not in _norm_aliases:
+                _norm_aliases[ln] = f_role
+            if lsig and lsig not in _sig_aliases:
+                _sig_aliases[lsig] = f_role
+    except Exception:
+        def normalize_region_label(x: str) -> str:
+            return re.sub(r"[^a-z0-9]+", "", str(x or "").lower())
+
+        def canonical_label_signature(x: str) -> str:
+            return ""
+
+        def label_has_percent_semantics(x: str) -> bool:
+            return "%" in str(x or "")
+
     all_hdr_tokens = {((hdr1_filled[c] if c < len(hdr1_filled) else "") + " " + (hdr2[c] if c < len(hdr2) else "")).strip() for c in range(ncols)}
     has_explicit_taxval_cols = any(k in tok for tok in all_hdr_tokens for k in ("cgstval", "cgst val", "sgstval", "sgst val", "igstval", "igst val"))
     for c in range(ncols):
         t1 = hdr1_filled[c] if c < len(hdr1_filled) else ""
         t2 = hdr2[c] if c < len(hdr2) else ""
         t = (t1 + " " + t2).strip()
-        if t in learned_aliases or t1 in learned_aliases:
-            col_map.setdefault(learned_aliases.get(t) or learned_aliases[t1], []).append(c)
+        _learned_col: Optional[str] = None
+        if t in learned_aliases:
+            _learned_col = learned_aliases[t]
+        elif t1 in learned_aliases:
+            _learned_col = learned_aliases[t1]
+        else:
+            tn = normalize_region_label(t)
+            tsig = canonical_label_signature(t)
+            if tn and tn in _norm_aliases:
+                _learned_col = _norm_aliases[tn]
+            elif tsig and tsig in _sig_aliases:
+                cand_col = _sig_aliases[tsig]
+                if not (label_has_percent_semantics(t) and cand_col not in _role_pct_only):
+                    _learned_col = cand_col
+        if _learned_col and label_has_percent_semantics(t) and _learned_col not in _role_pct_only:
+            _learned_col = None
+        if _learned_col:
+            col_map.setdefault(_learned_col, []).append(c)
         elif "hsn" in t or "sac" in t or bool(re.fullmatch(r"hs[n\\/|]?", t.strip())):
             col_map.setdefault("hsn", []).append(c)
         elif any(k in t for k in ("product", "description", "particulars", "item", "goods", "service")):
@@ -2600,6 +2673,18 @@ def parse_document_text_to_canonical(
 
     all_rows: List[Dict[str, Any]] = []
     footer_hints: Dict[str, float] = {}
+    if learned_rules is None and memory_db and os.path.isfile(memory_db):
+        try:
+            from ai_self_learning import lookup_layout_rules
+
+            prelim_g = find_gstins_in_text(raw_text or "")
+            cg_up = re.sub(r"[^A-Z0-9]", "", str(known_client_gstin or "").upper())
+            sup_g = next((g for g in prelim_g if g and g != cg_up), "")
+            lctx = lookup_layout_rules(memory_db, raw_text or "", supplier_gstin=sup_g, client_gstin=cg_up)
+            if isinstance(lctx.get("rules"), dict) and lctx["rules"]:
+                learned_rules = lctx["rules"]
+        except Exception:
+            pass
     if isinstance(learned_rules, dict) and learned_rules.get("taxInclusive"):
         footer_hints["_learned_table_is_incl"] = True
     last_item_hdr_rows: List[List[str]] = []
@@ -3501,6 +3586,103 @@ def parse_document_text_to_canonical(
                     t_nums = [clean_num(x) for x in hs.split()]
                     summary_taxable, summary_cgst, summary_sgst, summary_igst = t_nums[0], t_nums[1], t_nums[2], t_nums[3]
 
+    # Apply globally/supplier learned footer KV labels (ONLY when not already extracted)
+    learned_region_labels = [
+        lbl for lbl in ((learned_rules or {}).get("learnedRegionLabels") or []) if isinstance(lbl, dict)
+    ]
+    if learned_region_labels:
+        try:
+            from ai_self_learning import (
+                canonical_agent_name,
+                canonical_label_signature,
+                label_has_percent_semantics,
+                normalize_region_label,
+            )
+
+            existing_row_disc_sum = round2(sum(float(r.get("discount") or 0.0) for r in rows)) if rows else 0.0
+            kv_pairs: List[Tuple[str, float]] = []
+            for pln in plain_lines_clean[-60:]:
+                m_kv = re.match(
+                    r"^\s*(.+?)\s*[:\-–]\s*(?:₹|rs\.?|inr)?\s*(-?[0-9][0-9,]*\.\d{2})\s*$",
+                    _strip_md(pln),
+                    re.IGNORECASE,
+                )
+                if not m_kv:
+                    m_kv = re.match(
+                        r"^\s*([A-Za-z][A-Za-z0-9\s/().%\-]{2,45}?)\s+(?:₹|rs\.?|inr)?\s*(-?[0-9][0-9,]*\.\d{2})\s*$",
+                        _strip_md(pln),
+                        re.IGNORECASE,
+                    )
+                if m_kv:
+                    kv_pairs.append((m_kv.group(1).strip(), clean_num(m_kv.group(2))))
+
+            for mat_kv in reversed(tables[-4:]):
+                if mat_kv and _is_item_table_header(mat_kv[0]):
+                    continue
+                for tr_kv in mat_kv:
+                    for ci_k, cell_k in enumerate(tr_kv):
+                        lbl_k = _strip_md(cell_k).strip().rstrip(":").strip()
+                        if not lbl_k or not re.search(r"[A-Za-z]{2,}", lbl_k) or re.fullmatch(r"[\d.,\-%]+", lbl_k):
+                            continue
+                        for cj_k in range(ci_k + 1, min(len(tr_kv), ci_k + 3)):
+                            cell_v = _strip_md(tr_kv[cj_k]).strip()
+                            if not cell_v:
+                                continue
+                            if re.search(r"-?\d+(?:\.\d{1,2})?", cell_v):
+                                m_dv = re.search(r"(-?[0-9][0-9,]*\.\d{2})", cell_v)
+                                if m_dv:
+                                    kv_pairs.append((lbl_k, clean_num(m_dv.group(1))))
+                            break
+
+            for k_raw, dv in kv_pairs:
+                k_norm = normalize_region_label(k_raw)
+                k_sig = canonical_label_signature(k_raw)
+                k_pct = label_has_percent_semantics(k_raw)
+                for lbl_rec in learned_region_labels:
+                    l_ag = canonical_agent_name(str(lbl_rec.get("agentName") or ""))
+                    l_role = str(lbl_rec.get("fieldRole") or "").strip().lower()
+                    l_norm = str(lbl_rec.get("labelNorm") or "") or normalize_region_label(str(lbl_rec.get("labelText") or ""))
+                    l_sig = str(lbl_rec.get("canonicalSig") or "") or canonical_label_signature(str(lbl_rec.get("labelText") or ""))
+                    l_mode = str(lbl_rec.get("discountMode") or "").strip()
+                    matched = (bool(l_norm) and k_norm == l_norm) or (
+                        bool(l_sig) and k_sig == l_sig and (k_pct == bool(lbl_rec.get("hasPercent")))
+                    )
+                    if not matched:
+                        continue
+                    if l_ag == "discount_charges":
+                        if k_pct and l_role not in ("disc_pct",):
+                            continue
+                        if l_role in ("round_off", "roundoff"):
+                            if round_off == 0.0 and abs(dv) <= 2.50:
+                                round_off = round2(dv)
+                        elif l_role in ("credit_note", "creditnote"):
+                            if credit_note == 0.0 and abs(dv) > 0.0:
+                                credit_note = round2(abs(dv))
+                        elif abs(dv) > 0.0:
+                            if l_mode.lower() == "posttax":
+                                if summary_credit_note == 0.0 and credit_note == 0.0:
+                                    summary_credit_note = round2(abs(dv))
+                            elif (
+                                footer_hints.get("preTaxDiscount", 0.0) == 0.0
+                                and existing_row_disc_sum < abs(dv) - 0.50
+                            ):
+                                footer_hints["preTaxDiscount"] = round2(abs(dv))
+                                if summary_discount_kv == 0.0:
+                                    summary_discount_kv = round2(abs(dv))
+                    elif l_ag == "tax_summary_slab" and dv > 0.0:
+                        if l_role == "taxable_total" and summary_taxable == 0.0:
+                            summary_taxable = round2(dv)
+                        elif l_role == "cgst_total" and summary_cgst == 0.0:
+                            summary_cgst = round2(dv)
+                        elif l_role == "sgst_total" and summary_sgst == 0.0:
+                            summary_sgst = round2(dv)
+                        elif l_role == "igst_total" and summary_igst == 0.0:
+                            summary_igst = round2(dv)
+                    elif l_ag == "totals_words" and dv > 0.0 and summary_net_payable == 0.0:
+                        summary_net_payable = round2(dv)
+        except Exception:
+            pass
+
     if credit_note == 0.0 and summary_credit_note > 0:
         credit_note = round2(summary_credit_note)
     _sum_tx_cmp = round2(sum(r["taxable"] for r in rows)) if rows else 0.0
@@ -3812,30 +3994,59 @@ def parse_document_text_to_canonical(
     else:
         pre_tax_disc_applied = False
 
-    if not pre_tax_disc_applied and pre_tax_disc > 0.0 and rows and inv_total > 0.0 and _sum_tax_s > 0.0:
-        if _raw_tx_s > pre_tax_disc and abs(round2((_raw_tx_s - pre_tax_disc) + _sum_tax_s + round_off) - inv_total) <= 1.50:
-            _rem_d = pre_tax_disc
-            _is_ig_pre = _eff_ig_pre > 0 and _eff_cg_pre == 0 and _eff_sg_pre == 0
+    if not pre_tax_disc_applied and pre_tax_disc > 0.0 and rows:
+        _is_ig_pre = _eff_ig_pre > 0 and _eff_cg_pre == 0 and _eff_sg_pre == 0
+        _old_row_tax_sum = round2(sum(r["cgst"] + r["sgst"] + r["igst"] for r in rows))
+        _recalc_tax_total = 0.0
+        _can_recalc_tax = False
+        if _raw_tx_s > pre_tax_disc:
+            _rem_chk = pre_tax_disc
             for _ri, _rw in enumerate(rows):
-                if _ri == len(rows) - 1:
-                    _d_part = round2(_rem_d)
-                else:
-                    _d_part = round2(pre_tax_disc * _rw["taxable"] / _raw_tx_s)
-                    _rem_d = round2(_rem_d - _d_part)
-                _rw["discount"] = round2(_rw.get("discount", 0.0) + _d_part)
-                _rw["taxable"] = round2(max(0.0, _rw["taxable"] - _d_part))
-                _rw["cgst"] = 0.0
-                _rw["sgst"] = 0.0
-                _rw["igst"] = 0.0
-                if _rw["gstRate"] > 0 and _rw["taxable"] > 0:
+                _d_p = round2(_rem_chk) if _ri == len(rows) - 1 else round2(pre_tax_disc * _rw["taxable"] / _raw_tx_s)
+                _rem_chk = round2(_rem_chk - _d_p)
+                _ntx = round2(max(0.0, _rw["taxable"] - _d_p))
+                if _rw["gstRate"] > 0 and _ntx > 0:
+                    _can_recalc_tax = True
                     if _is_ig_pre:
-                        _rw["igst"] = round2(_rw["taxable"] * _rw["gstRate"] / 100.0)
+                        _recalc_tax_total = round2(_recalc_tax_total + round2(_ntx * _rw["gstRate"] / 100.0))
                     else:
-                        _hf = round2(_rw["taxable"] * _rw["gstRate"] / 200.0)
-                        _rw["cgst"] = _hf
-                        _rw["sgst"] = _hf
-                _rw["lineTotal"] = round2(_rw["taxable"] + _rw["cgst"] + _rw["sgst"] + _rw["igst"])
-            row_lt_sum = round2(sum(r["lineTotal"] for r in rows))
+                        _hf_chk = round2(_ntx * _rw["gstRate"] / 200.0)
+                        _recalc_tax_total = round2(_recalc_tax_total + 2.0 * _hf_chk)
+            _new_grand_recalc = round2((_raw_tx_s - pre_tax_disc) + _recalc_tax_total + round_off)
+            _old_grand_recalc = round2(_raw_tx_s + (_sum_tax_s if _sum_tax_s > 0 else _old_row_tax_sum) + round_off)
+            _matches_summary = (
+                inv_total > 0.0
+                and _sum_tax_s > 0.0
+                and abs(round2((_raw_tx_s - pre_tax_disc) + _sum_tax_s + round_off) - inv_total) <= 1.50
+            )
+            _matches_recalc = (
+                inv_total > 0.0
+                and _can_recalc_tax
+                and abs(_new_grand_recalc - inv_total) <= 1.50
+                and abs(_new_grand_recalc - inv_total) + 0.50 < abs(_old_grand_recalc - inv_total)
+            )
+            if _matches_summary or _matches_recalc:
+                _rem_d = pre_tax_disc
+                for _ri, _rw in enumerate(rows):
+                    if _ri == len(rows) - 1:
+                        _d_part = round2(_rem_d)
+                    else:
+                        _d_part = round2(pre_tax_disc * _rw["taxable"] / _raw_tx_s)
+                        _rem_d = round2(_rem_d - _d_part)
+                    _rw["discount"] = round2(_rw.get("discount", 0.0) + _d_part)
+                    _rw["taxable"] = round2(max(0.0, _rw["taxable"] - _d_part))
+                    _rw["cgst"] = 0.0
+                    _rw["sgst"] = 0.0
+                    _rw["igst"] = 0.0
+                    if _rw["gstRate"] > 0 and _rw["taxable"] > 0:
+                        if _is_ig_pre:
+                            _rw["igst"] = round2(_rw["taxable"] * _rw["gstRate"] / 100.0)
+                        else:
+                            _hf = round2(_rw["taxable"] * _rw["gstRate"] / 200.0)
+                            _rw["cgst"] = _hf
+                            _rw["sgst"] = _hf
+                    _rw["lineTotal"] = round2(_rw["taxable"] + _rw["cgst"] + _rw["sgst"] + _rw["igst"])
+                row_lt_sum = round2(sum(r["lineTotal"] for r in rows))
 
     # SK Agencies: reconcile integer-rounded SalVal cells against exact HSN/slab Tax Summary
     if (
@@ -3934,6 +4145,48 @@ def parse_document_text_to_canonical(
                 rows[0]["igst"] = round2(igst_total)
                 rows[0]["lineTotal"] = round2(rows[0]["taxable"] + hdr_t_s)
                 break
+
+    # Guard against promoting 0%-exempt rows via HSN summary when printed header tax is far lower (e.g. SBAF/1409/26-27 mixed exempt + 5% rice)
+    _hdr_tax_guard = round2(cgst_total + sgst_total + igst_total)
+    if rows and not inclusive_slab_partitioned and _hdr_tax_guard > 0.0:
+        _exist_tax_guard = round2(sum(r["cgst"] + r["sgst"] + r["igst"] for r in rows))
+        _cand_zero: List[Tuple[int, float, float]] = []
+        for _ri_g, _rw_g in enumerate(rows):
+            if _rw_g["gstRate"] == 0.0 and not _rw_g.get("_explicit_zero_rate") and _rw_g["taxable"] > 0.0:
+                _rt_g = 0.0
+                if _rw_g.get("hsnSac") in hsn_rate_map:
+                    _rt_g = float(hsn_rate_map[_rw_g["hsnSac"]])
+                elif len(summary_slabs) == 1:
+                    _rt_g = float(next(iter(summary_slabs.keys())))
+                if _rt_g > 0.0:
+                    _ptax = round2(_rw_g["taxable"] * _rt_g / 100.0)
+                    _cand_zero.append((_ri_g, _rt_g, _ptax))
+        if _cand_zero:
+            _proj_all_tax = round2(_exist_tax_guard + sum(p[2] for p in _cand_zero))
+            if _proj_all_tax > _hdr_tax_guard + max(2.0, _hdr_tax_guard * 0.15):
+                _rem_t_g = round2(_hdr_tax_guard - _exist_tax_guard)
+                _keep_set: set[int] = set()
+                if _rem_t_g > 0.10:
+                    _match_idx = _subset_match_indices(
+                        [p[2] for p in _cand_zero],
+                        _rem_t_g,
+                        tol=max(0.50, 0.02 * _rem_t_g),
+                    )
+                    if _match_idx:
+                        _keep_set = {_cand_zero[k][0] for k in _match_idx}
+                    elif summary_taxable > 0.0:
+                        _tx_match = _subset_match_indices(
+                            [float(rows[p[0]]["taxable"]) for p in _cand_zero],
+                            summary_taxable,
+                            tol=max(1.0, 0.01 * summary_taxable),
+                        )
+                        if _tx_match:
+                            _keep_set = {_cand_zero[k][0] for k in _tx_match}
+                for _ri_g, _, _ in _cand_zero:
+                    if _ri_g not in _keep_set:
+                        rows[_ri_g]["_explicit_zero_rate"] = True
+                        rows[_ri_g]["lockGstRate"] = True
+                        rows[_ri_g]["gstRateSource"] = "exempt_header_tax_guard"
 
     for row_item in rows:
         if not inclusive_slab_partitioned and not row_item.get("_explicit_zero_rate"):

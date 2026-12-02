@@ -225,6 +225,24 @@ def ensure_self_learning_schema(conn: sqlite3.Connection) -> bool:
         );
         CREATE INDEX IF NOT EXISTS idx_lme_hash ON layout_memory_examples(layout_hash);
         CREATE INDEX IF NOT EXISTS idx_lme_gstin ON layout_memory_examples(supplier_gstin);
+
+        CREATE TABLE IF NOT EXISTS learned_region_labels (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope TEXT NOT NULL DEFAULT 'global',
+            supplier_gstin TEXT NOT NULL DEFAULT '',
+            agent_name TEXT NOT NULL,
+            field_role TEXT NOT NULL DEFAULT '',
+            label_text TEXT NOT NULL,
+            label_norm TEXT NOT NULL,
+            user_hint TEXT NOT NULL DEFAULT '',
+            discount_mode TEXT NOT NULL DEFAULT '',
+            hit_count INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(scope, supplier_gstin, agent_name, field_role, label_norm)
+        );
+        CREATE INDEX IF NOT EXISTS idx_learned_region_labels_lookup
+            ON learned_region_labels(scope, supplier_gstin, agent_name);
         """
     )
     try:
@@ -288,6 +306,446 @@ def _merge_rules(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
         elif str(v).strip():
             out[k] = v
     return out
+
+
+_CANONICAL_AGENT_MAP: Dict[str, str] = {
+    "supplier_identity": "supplier_identity",
+    "buyer_direction": "buyer_direction",
+    "buyer_identity": "buyer_direction",
+    "invoice_header": "invoice_header",
+    "line_items": "line_items",
+    "item_table": "line_items",
+    "hsn_classification": "hsn_classification",
+    "tax_summary_slab": "tax_summary_slab",
+    "discount_charges": "discount_charges",
+    "discount_roundoff": "discount_charges",
+    "totals_words": "totals_words",
+    "footer_grand_total": "totals_words",
+    "qr_authority": "qr_authority",
+    "qr_cross_check": "qr_authority",
+}
+
+_LABEL_ABBREV_EXPANSIONS: Dict[str, str] = {
+    "sch": "scheme",
+    "disc": "discount",
+    "dis": "discount",
+    "amt": "amount",
+    "amnt": "amount",
+    "qty": "quantity",
+    "val": "value",
+    "tot": "total",
+    "inv": "invoice",
+    "no": "number",
+    "num": "number",
+    "desc": "description",
+    "ro": "roundoff",
+    "rnd": "round",
+    "cn": "creditnote",
+    "cr": "credit",
+    "spc": "special",
+    "spl": "special",
+    "specl": "special",
+    "addl": "additional",
+}
+
+_NOISE_REGION_NORMS = {
+    "total", "amt", "amount", "value", "val", "inr", "rs", "rupees",
+    "na", "nil", "none", "page", "date", "code", "sl", "sr", "sno", "slno",
+}
+
+
+def canonical_agent_name(agent_name: str) -> str:
+    low = str(agent_name or "").strip().lower()
+    return _CANONICAL_AGENT_MAP.get(low, low)
+
+
+def normalize_region_label(label: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(label or "").lower())
+
+
+def label_has_percent_semantics(label: str) -> bool:
+    raw = str(label or "")
+    low = raw.lower()
+    return "%" in raw or bool(re.search(r"\b(?:pct|percent|percentage)\b", low))
+
+
+def canonical_label_signature(label: str) -> str:
+    raw = str(label or "").strip()
+    if not raw:
+        return ""
+    is_pct = label_has_percent_semantics(raw)
+    cleaned = raw.lower()
+    cleaned = re.sub(r"\(\s*(?:inr|rs\.?|₹|%)\s*\)", " ", cleaned)
+    cleaned = re.sub(r"\b(?:inr|rs\.?)\b", " ", cleaned)
+    cleaned = re.sub(r"[^a-z0-9]+", " ", cleaned).strip()
+    tokens = cleaned.split()
+    expanded = [_LABEL_ABBREV_EXPANSIONS.get(tok, tok) for tok in tokens]
+    # Merge adjacent multi-token concepts canonically
+    joined = "_".join(expanded)
+    joined = joined.replace("round_off", "roundoff").replace("credit_note", "creditnote").replace("sub_total", "subtotal")
+    if is_pct and joined:
+        joined += "_pct"
+    return joined
+
+
+def is_noise_region_label(label: str) -> bool:
+    norm = normalize_region_label(label)
+    if len(norm) < 3:
+        return True
+    if re.fullmatch(r"\d+", norm):
+        return True
+    return norm in _NOISE_REGION_NORMS
+
+
+def find_canonical_label_owner(label_text: str) -> Optional[str]:
+    """Return built-in canonical agent owner for standard invoice labels, or None if custom/unassigned."""
+    raw = str(label_text or "").strip()
+    if not raw or is_noise_region_label(raw):
+        return None
+    low = re.sub(r"\s+", " ", raw.lower())
+    sig = canonical_label_signature(raw)
+    norm = normalize_region_label(raw)
+
+    # 1. e-Invoice QR metadata
+    if re.search(r"\b(?:irn|ack\s*no|ack\s*date|acknowledgement)\b", low):
+        return "qr_authority"
+
+    # 2. Grand Total / Net Payable / Words (always check before generic totals)
+    if any(
+        p in low
+        for p in (
+            "net payable",
+            "net amount payable",
+            "net amt payable",
+            "grand total",
+            "invoice total",
+            "net invoice amount",
+            "amount in words",
+            "amount chargeable",
+            "receivable amt",
+            "collectable amount",
+            "bill total",
+        )
+    ) or sig.startswith(("net_payable", "net_amount_payable", "grand_total", "invoice_total")):
+        return "totals_words"
+
+    # 3. HSN / GST rate % columns
+    if re.search(r"\b(?:hsn|sac)\b", low) and "summary" not in low:
+        return "hsn_classification"
+    if re.search(r"\b(?:gst|cgst|sgst|utgst|igst)\b", low) and label_has_percent_semantics(raw):
+        return "hsn_classification"
+    if re.fullmatch(r"(?:gst|cgst|sgst|utgst|igst)\s*rate", low):
+        return "hsn_classification"
+
+    # 4. Tax Summary & Slab Tax fields
+    if any(
+        p in low
+        for p in (
+            "taxable amt",
+            "taxable value",
+            "assessable value",
+            "total tax",
+            "tax summary",
+            "hsn summary",
+            "gst amt",
+            "gst amount",
+            "tax amount",
+            "output cgst",
+            "output sgst",
+            "output igst",
+        )
+    ) or re.search(r"\b(?:cgst|sgst|utgst|igst|cess)\b", low) or sig in ("gst", "taxable_amount", "taxable_value"):
+        return "tax_summary_slab"
+
+    # 5. Discounts, Schemes, Round-Off, Credit Note
+    if any(
+        p in low
+        for p in (
+            "discount",
+            "round off",
+            "round-off",
+            "rounding",
+            "credit note",
+            "cr note",
+            "rebate",
+            "scheme",
+        )
+    ) or bool(re.search(r"\b(?:disc|sch|cd)\b", re.sub(r"[^a-z0-9]+", " ", low))):
+        return "discount_charges"
+
+    # 6. Line items table columns / gross subtotal
+    if any(
+        p in low
+        for p in (
+            "material value",
+            "gross amt",
+            "gross amount",
+            "gross value",
+            "sub total",
+            "subtotal",
+            "item description",
+            "description of goods",
+            "product name",
+            "particulars",
+            "sl no",
+            "sr no",
+        )
+    ) or bool(re.search(r"\b(?:qty|quantity|rate|mrp)\b", low)):
+        return "line_items"
+
+    # 7. Invoice header metadata
+    if any(
+        p in low
+        for p in (
+            "invoice no",
+            "inv no",
+            "bill no",
+            "invoice date",
+            "bill date",
+            "place of supply",
+            "order no",
+            "e-way bill",
+        )
+    ) or re.fullmatch(r"(?:dated|so\s*no|so\s*date)", low):
+        return "invoice_header"
+
+    # 8. Buyer / Seller identity
+    if any(p in low for p in ("bill to", "billed to", "ship to", "shipped to", "buyer", "consignee")) or re.fullmatch(r"party\s*:?", low):
+        return "buyer_direction"
+    if any(p in low for p in ("seller", "sold by", "supplier")) or re.fullmatch(r"from\s*:?", low):
+        return "supplier_identity"
+
+    if norm in ("roundoff", "rounding"):
+        return "discount_charges"
+    return None
+
+
+def check_label_ownership_conflict(
+    label_text: str,
+    target_agent: str,
+    *,
+    db_path: str = "",
+    supplier_gstin: str = "",
+    genuine_agents: Optional[set[str]] = None,
+) -> Tuple[bool, str, str]:
+    """Check whether a candidate label is already owned by another agent (canonical or learned DB)."""
+    raw = str(label_text or "").strip()
+    norm = normalize_region_label(raw)
+    if is_noise_region_label(raw):
+        return True, "", "noise_label"
+
+    canon_target = canonical_agent_name(target_agent)
+    sig = canonical_label_signature(raw)
+    canon_owner = find_canonical_label_owner(raw)
+    if canon_owner and canon_owner != canon_target:
+        if genuine_agents and canon_owner in genuine_agents:
+            return True, canon_owner, "genuine_peer_owner_conflict"
+        return True, canon_owner, "canonical_owner_conflict"
+
+    if db_path and Path(db_path).is_file():
+        opened = _open_db(db_path)
+        if opened:
+            conn, _ = opened
+            try:
+                sg = _norm_gstin(supplier_gstin)
+                rows = conn.execute(
+                    """
+                    SELECT agent_name, label_text, label_norm, scope, supplier_gstin
+                    FROM learned_region_labels
+                    WHERE (scope = 'supplier' AND supplier_gstin = ?)
+                       OR (scope = 'global' AND supplier_gstin = '')
+                    ORDER BY CASE WHEN scope = 'supplier' THEN 0 ELSE 1 END, hit_count DESC
+                    """,
+                    (sg,),
+                ).fetchall()
+                for row in rows:
+                    owner_ag = canonical_agent_name(str(row["agent_name"] or ""))
+                    if not owner_ag or owner_ag == canon_target:
+                        continue
+                    if str(row["label_norm"] or "") == norm or (
+                        sig and canonical_label_signature(str(row["label_text"] or "")) == sig
+                    ):
+                        return True, owner_ag, "learned_db_owner_conflict"
+            except Exception:
+                pass
+            finally:
+                conn.close()
+
+    return False, "", ""
+
+
+def load_learned_region_labels(db_path: str, supplier_gstin: str = "") -> List[Dict[str, Any]]:
+    """Load supplier-specific (priority) + global learned label names from SQLite."""
+    if not db_path or not Path(db_path).is_file():
+        return []
+    opened = _open_db(db_path)
+    if not opened:
+        return []
+    conn, _ = opened
+    try:
+        sg = _norm_gstin(supplier_gstin)
+        rows = conn.execute(
+            """
+            SELECT scope, supplier_gstin, agent_name, field_role, label_text, label_norm,
+                   user_hint, discount_mode, hit_count, updated_at
+            FROM learned_region_labels
+            WHERE (scope = 'supplier' AND supplier_gstin = ? AND supplier_gstin <> '')
+               OR (scope = 'global' AND supplier_gstin = '')
+            ORDER BY CASE WHEN scope = 'supplier' THEN 0 ELSE 1 END, hit_count DESC, updated_at DESC
+            """,
+            (sg,),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        seen: set[Tuple[str, str, str]] = set()
+        for r in rows:
+            ag = canonical_agent_name(str(r["agent_name"] or ""))
+            role = str(r["field_role"] or "").strip().lower()
+            lnorm = str(r["label_norm"] or "").strip().lower()
+            ltxt = str(r["label_text"] or "").strip()
+            if not ag or not lnorm or not ltxt:
+                continue
+            key = (ag, role, lnorm)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "scope": str(r["scope"] or "global"),
+                "supplierGstin": str(r["supplier_gstin"] or ""),
+                "agentName": ag,
+                "fieldRole": role,
+                "labelText": ltxt,
+                "labelNorm": lnorm,
+                "canonicalSig": canonical_label_signature(ltxt),
+                "hasPercent": label_has_percent_semantics(ltxt),
+                "userHint": str(r["user_hint"] or ""),
+                "discountMode": str(r["discount_mode"] or ""),
+                "hitCount": int(r["hit_count"] or 1),
+            })
+        return out
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def commit_learned_region_labels(
+    db_path: str,
+    labels: List[Dict[str, Any]],
+    *,
+    supplier_gstin: str = "",
+    client_gstin: str = "",
+) -> Dict[str, Any]:
+    """Persist verified learned label names into BOTH supplier scope (if valid) AND global scope.
+
+    MUST only be called after explicit user confirmation (never on box drawing or region re-OCR).
+    """
+    if not db_path:
+        return {"ok": False, "committedCount": 0, "skippedConflicts": [], "reason": "no_db_path"}
+    if not labels:
+        return {"ok": True, "committedCount": 0, "skippedConflicts": []}
+
+    sg = _norm_gstin(supplier_gstin)
+    cg = _norm_gstin(client_gstin)
+    if cg and sg == cg:
+        sg = ""
+    if len(sg) != 15:
+        sg = ""
+
+    opened = _open_db(db_path)
+    if not opened:
+        return {"ok": False, "committedCount": 0, "skippedConflicts": [], "reason": "open_failed"}
+    conn, _ = opened
+    now = _utc_now()
+    committed_rows = 0
+    committed_labels = 0
+    skipped: List[Dict[str, Any]] = []
+    try:
+        for item in labels:
+            if not isinstance(item, dict):
+                continue
+            l_txt = str(item.get("labelText") or "").strip()
+            raw_ag = str(item.get("agentName") or "").strip()
+            if not l_txt or not raw_ag:
+                continue
+            ag = canonical_agent_name(raw_ag)
+            l_norm = str(item.get("labelNorm") or "").strip().lower() or normalize_region_label(l_txt)
+            if is_noise_region_label(l_txt) or len(l_norm) < 3:
+                continue
+
+            # Guard against ownership conflicts before touching DB
+            canon_owner = find_canonical_label_owner(l_txt)
+            if canon_owner and canon_owner != ag:
+                skipped.append({
+                    "labelText": l_txt,
+                    "requestedAgent": ag,
+                    "ownerAgent": canon_owner,
+                    "reason": "canonical_owner_conflict",
+                })
+                continue
+
+            f_role = str(item.get("fieldRole") or "").strip().lower()
+            u_hint = str(item.get("userHint") or "").strip()
+            d_mode = str(item.get("discountMode") or "").strip()
+
+            sig = canonical_label_signature(l_txt)
+            existing_rows = conn.execute(
+                """
+                SELECT agent_name, label_text, label_norm FROM learned_region_labels
+                WHERE (scope = 'supplier' AND supplier_gstin = ?)
+                   OR (scope = 'global' AND supplier_gstin = '')
+                """,
+                (sg,),
+            ).fetchall()
+            db_conflict_owner = ""
+            for ex in existing_rows:
+                ex_ag = canonical_agent_name(str(ex["agent_name"] or ""))
+                if ex_ag and ex_ag != ag and (
+                    str(ex["label_norm"] or "") == l_norm
+                    or (sig and canonical_label_signature(str(ex["label_text"] or "")) == sig)
+                ):
+                    db_conflict_owner = ex_ag
+                    break
+            if db_conflict_owner:
+                skipped.append({
+                    "labelText": l_txt,
+                    "requestedAgent": ag,
+                    "ownerAgent": db_conflict_owner,
+                    "reason": "learned_db_owner_conflict",
+                })
+                continue
+
+            scopes_to_write = [("global", "")]
+            if sg:
+                scopes_to_write.insert(0, ("supplier", sg))
+
+            for sc, sc_gstin in scopes_to_write:
+                conn.execute(
+                    """
+                    INSERT INTO learned_region_labels (
+                        scope, supplier_gstin, agent_name, field_role, label_text,
+                        label_norm, user_hint, discount_mode, hit_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    ON CONFLICT(scope, supplier_gstin, agent_name, field_role, label_norm) DO UPDATE SET
+                        label_text = excluded.label_text,
+                        user_hint = CASE WHEN excluded.user_hint <> '' THEN excluded.user_hint ELSE learned_region_labels.user_hint END,
+                        discount_mode = CASE WHEN excluded.discount_mode <> '' THEN excluded.discount_mode ELSE learned_region_labels.discount_mode END,
+                        hit_count = learned_region_labels.hit_count + 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    (sc, sc_gstin, ag, f_role, l_txt, l_norm, u_hint, d_mode, now, now),
+                )
+                committed_rows += 1
+            committed_labels += 1
+        conn.commit()
+        return {
+            "ok": True,
+            "committedCount": committed_labels,
+            "rowsWritten": committed_rows,
+            "supplierGstin": sg,
+            "skippedConflicts": skipped,
+        }
+    finally:
+        conn.close()
 
 
 def retrieve_similar_layout_examples(
@@ -543,6 +1001,8 @@ def lookup_layout_rules(
             except Exception:
                 corrections = []
 
+        learned_labels = load_learned_region_labels(db_path, supplier_gstin=sg)
+
         conn.close()
         similar = retrieve_similar_layout_examples(db_path, raw_text, sg, cg, top_k=2)
 
@@ -556,6 +1016,40 @@ def lookup_layout_rules(
             if safe_rule:
                 rules = safe_rule
                 match_type = "vector_similar_layout"
+
+        if learned_labels:
+            rules = dict(rules or {})
+            rules["learnedRegionLabels"] = learned_labels
+            col_aliases = dict(rules.get("columnAliases") or {})
+            _role_to_col = {
+                "disc": "disc",
+                "discount": "disc",
+                "pre_tax_discount": "disc",
+                "disc_pct": "disc_pct",
+                "taxable": "taxable",
+                "gstrate": "gstrate",
+                "hsn": "hsn",
+                "qty": "qty",
+                "rate": "rate",
+                "cgst": "cgst",
+                "sgst": "sgst",
+                "igst": "igst",
+                "total": "total",
+            }
+            for lbl in learned_labels:
+                l_txt = str(lbl.get("labelText") or "").strip().lower()
+                f_role = _role_to_col.get(str(lbl.get("fieldRole") or "").strip().lower(), "")
+                if not f_role and canonical_agent_name(str(lbl.get("agentName") or "")) == "discount_charges":
+                    if not label_has_percent_semantics(l_txt) and not any(
+                        k in normalize_region_label(l_txt) for k in ("roundoff", "rounding", "creditnote", "crnote")
+                    ):
+                        f_role = "disc"
+                if l_txt and f_role and l_txt not in col_aliases:
+                    col_aliases[l_txt] = f_role
+            if col_aliases:
+                rules["columnAliases"] = col_aliases
+            if match_type == "none":
+                match_type = "global_learned_labels"
 
         return {
             "matched": bool(rules),

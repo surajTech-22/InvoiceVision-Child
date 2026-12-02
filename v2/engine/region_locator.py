@@ -1703,12 +1703,115 @@ def _locate_footer_totals_box(
     return (uv, words_score + tot_score + 0.05 * len(cand_boxes)) if uv is not None else None
 
 
+def _locate_by_learned_labels(
+    pg: Dict[str, Any],
+    agent_name: str,
+    learned_labels: List[Dict[str, Any]],
+    canonical: Dict[str, Any],
+) -> Optional[Tuple[Tuple[float, float, float, float], float]]:
+    """Locate an agent zone using supplier-specific or globally learned label names (never fragile coordinates)."""
+    if not learned_labels:
+        return None
+    try:
+        from ai_self_learning import (
+            canonical_agent_name,
+            canonical_label_signature,
+            find_canonical_label_owner,
+            label_has_percent_semantics,
+            normalize_region_label,
+        )
+    except Exception:
+        return None
+
+    target_ag = canonical_agent_name(agent_name)
+    relevant = [
+        lbl for lbl in learned_labels
+        if isinstance(lbl, dict) and canonical_agent_name(str(lbl.get("agentName") or "")) == target_ag
+    ]
+    if not relevant:
+        return None
+
+    r_boxes = pg.get("readingBoxes") or []
+    lines = pg.get("lines") or []
+    prim_tbl = pg.get("primaryTableBox")
+    cand_groups: List[Tuple[List[Dict[str, Any]], float]] = []
+
+    for lbl in relevant:
+        l_txt = str(lbl.get("labelText") or "").strip()
+        l_norm = str(lbl.get("labelNorm") or "").strip().lower() or normalize_region_label(l_txt)
+        l_sig = str(lbl.get("canonicalSig") or "").strip().lower() or canonical_label_signature(l_txt)
+        l_role = str(lbl.get("fieldRole") or "").strip().lower()
+        has_pct = bool(lbl.get("hasPercent")) or label_has_percent_semantics(l_txt)
+        if not l_norm or len(l_norm) < 3:
+            continue
+
+        anchor_hits: List[Dict[str, Any]] = []
+        for b in r_boxes:
+            b_txt = str(b.get("text") or "")
+            b_norm = str(b.get("norm") or "")
+            if label_has_percent_semantics(b_txt) and not has_pct and l_role not in ("disc_pct", "gstrate", "half_gstrate"):
+                continue
+            owner = find_canonical_label_owner(b_txt)
+            if owner and owner != target_ag:
+                continue
+            b_sig = canonical_label_signature(b_txt)
+            if b_norm == l_norm or (len(l_norm) >= 5 and l_norm in b_norm) or (l_sig and b_sig == l_sig):
+                anchor_hits.append(b)
+
+        for anc in anchor_hits:
+            in_table_hdr = (
+                prim_tbl is not None
+                and prim_tbl[0] - 0.025 <= anc["uc"] <= prim_tbl[2] + 0.025
+                and prim_tbl[1] - 0.01 <= anc["v1"] <= prim_tbl[1] + 0.075
+                and target_ag in ("discount_charges", "hsn_classification", "line_items")
+            )
+            if in_table_hdr and prim_tbl is not None:
+                u_lo = anc["u1"] - 0.022
+                u_hi = anc["u2"] + 0.022
+                col_boxes = [
+                    rb for rb in r_boxes
+                    if prim_tbl[1] - 0.01 <= rb["vc"] <= prim_tbl[3] + 0.01
+                    and u_lo <= rb["uc"] <= u_hi
+                    and (find_canonical_label_owner(str(rb.get("text") or "")) in (None, target_ag))
+                ]
+                if col_boxes:
+                    cand_groups.append((col_boxes, 2.8 + 0.08 * len(col_boxes)))
+                continue
+
+            group = [anc]
+            # Pull right-hand value on the same line (without stealing peer zones)
+            for ln in lines:
+                if abs(ln["vc"] - anc["vc"]) <= 0.018:
+                    for rb in ln["boxes"]:
+                        if rb is anc or rb["u1"] < anc["u2"] - 0.01:
+                            continue
+                        if rb["u1"] - anc["u2"] > 0.28:
+                            continue
+                        if find_canonical_label_owner(str(rb.get("text") or "")) not in (None, target_ag):
+                            continue
+                        if any(k in rb["norm"] for k in ("netpayable", "grandtotal", "taxableamt", "cgst", "sgst", "igst")):
+                            continue
+                        group.append(rb)
+                        if re.search(r"\d", rb["text"]):
+                            break
+            score = 2.4 + (0.6 if any(re.search(r"\d", g["text"]) for g in group if g is not anc) else 0.0)
+            cand_groups.append((group, score))
+
+    if not cand_groups:
+        return None
+    best_group, best_score = max(cand_groups, key=lambda x: x[1])
+    best_group = _cluster_filter(best_group, max_v_gap=0.14, max_u_gap=0.35)
+    uv = _union_reading_boxes(best_group, pad_u=0.008, pad_v=0.006)
+    return (uv, best_score) if uv is not None else None
+
+
 def locate_agent_regions_from_agents(
     pages_idx: List[Dict[str, Any]],
     canonical: Dict[str, Any],
     audit: Dict[str, Any],
     agent_notes: Dict[str, Any],
     qr_info: Dict[str, Any],
+    learned_region_labels: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Tuple[int, Optional[Tuple[float, float, float, float]], float]]:
     """Method A: Link each sub-agent's emitted evidenceSpans directly to multi-page DocumentLineIndex."""
     results: Dict[str, Tuple[int, Optional[Tuple[float, float, float, float]], float]] = {}
@@ -1869,11 +1972,20 @@ def locate_agent_regions_from_agents(
 
         if ag == "discount_charges":
             best = None
+            learned_best = None
             for pg in pages_idx:
+                cand_l = _locate_by_learned_labels(pg, "discount_charges", learned_region_labels or [], canonical)
+                if cand_l is not None and (learned_best is None or cand_l[1] > learned_best[2]):
+                    learned_best = (pg["pageIndex"], cand_l[0], cand_l[1])
                 cand = _locate_footer_discount_box(pg, canonical)
                 if cand is not None and (best is None or cand[1] > best[2]):
                     best = (pg["pageIndex"], cand[0], cand[1])
-            if best is not None:
+            if learned_best is not None and (
+                best is None or float(canonical.get("discountTotal") or canonical.get("invoiceDiscount") or 0.0) > 0.0
+            ):
+                results[ag] = (learned_best[0], learned_best[1], min(0.95, 0.55 + 0.1 * learned_best[2]))
+                agent_notes.setdefault("_learnedZoneAgents", []).append(ag)
+            elif best is not None:
                 results[ag] = (best[0], best[1], min(0.92, 0.55 + 0.1 * best[2]))
             continue
 
@@ -2042,11 +2154,14 @@ def locate_agent_regions(
     supplier_memory: Optional[Dict[str, Any]] = None,
     document_index: Optional[Dict[str, Any]] = None,
     prefer_agent_zones: bool = True,
+    learned_region_labels: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Build tight, orientation-aware, multi-page [x1,y1,x2,y2] regions using Agent-Emitted Zones + polished Method B fallback."""
     audit = audit or {}
     trace = pipeline_trace if isinstance(pipeline_trace, dict) else {}
-    agent_notes = agent_notes or (trace.get("agentNotes") if isinstance(trace.get("agentNotes"), dict) else {}) or {}
+    agent_notes = dict(agent_notes or (trace.get("agentNotes") if isinstance(trace.get("agentNotes"), dict) else {}) or {})
+    if learned_region_labels is None:
+        learned_region_labels = list(agent_notes.get("_learnedRegionLabels") or [])
     supplier_memory = supplier_memory if isinstance(supplier_memory, dict) else {}
     qr_info = qr_info or {}
 
@@ -2572,10 +2687,31 @@ def locate_agent_regions(
 
     method_b_map = _polish_method_b_multipage(pages_idx, uv_by_agent, canonical, audit, qr_info)
     method_a_map = (
-        locate_agent_regions_from_agents(pages_idx, canonical, audit, agent_notes, qr_info)
+        locate_agent_regions_from_agents(
+            pages_idx,
+            canonical,
+            audit,
+            agent_notes,
+            qr_info,
+            learned_region_labels=learned_region_labels,
+        )
         if prefer_agent_zones
         else {}
     )
+    # Also allow learned_region_labels to locate zones directly when prefer_agent_zones or Method A had no evidenceSpans
+    learned_zone_agents: set[str] = set(agent_notes.get("_learnedZoneAgents") or [])
+    if learned_region_labels:
+        for ag_l in AGENT_ORDER:
+            if ag_l in learned_zone_agents and ag_l in method_a_map:
+                continue
+            best_l = None
+            for pg in pages_idx:
+                cand_l = _locate_by_learned_labels(pg, ag_l, learned_region_labels, canonical)
+                if cand_l is not None and (best_l is None or cand_l[1] > best_l[2]):
+                    best_l = (pg["pageIndex"], cand_l[0], cand_l[1])
+            if best_l is not None:
+                method_a_map[ag_l] = (best_l[0], best_l[1], min(0.95, 0.55 + 0.1 * best_l[2]))
+                learned_zone_agents.add(ag_l)
     if method_a_map:
         def _uv_iou(u_a: Optional[Tuple[float, float, float, float]], u_b: Optional[Tuple[float, float, float, float]]) -> float:
             if u_a is None or u_b is None:
@@ -2629,7 +2765,7 @@ def locate_agent_regions(
                 chosen_p = ma_p
                 target_pg = pages_idx[chosen_p] if 0 <= chosen_p < len(pages_idx) else pg0
                 coords = _reading_box_to_image(ma_uv[0], ma_uv[1], ma_uv[2], ma_uv[3], target_pg["orient"])
-                zone_method = "agent_emitted"
+                zone_method = "learned_label_match" if ag in learned_zone_agents else "agent_emitted"
 
         if coords is None:
             if ag == "qr_authority":
@@ -2730,7 +2866,8 @@ def _summarize_agent(ag: str, canonical: Dict[str, Any], audit: Dict[str, Any], 
         rates = sorted({f"{float(r.get('gstRate') or 0):g}%" for r in rows})
         return f"Slabs: {', '.join(rates) or '0%'}"
     if ag == "discount_charges":
-        return f"Disc: {float(canonical.get('invoiceDiscount') or 0):.2f} · RO: {float(canonical.get('roundOff') or 0):+.2f}"
+        eff_disc = max(float(canonical.get("discountTotal") or 0.0), float(canonical.get("invoiceDiscount") or 0.0))
+        return f"Disc: {eff_disc:.2f} · RO: {float(canonical.get('roundOff') or 0):.2f}" if eff_disc > 0 else f"Disc: {eff_disc:.2f} · RO: {float(canonical.get('roundOff') or 0):+.2f}"
     if ag == "tax_summary_slab":
         return f"Taxable {float(canonical.get('taxableTotal') or 0):.2f} + Tax {float(canonical.get('cgstTotal') or 0)+float(canonical.get('sgstTotal') or 0)+float(canonical.get('igstTotal') or 0):.2f}"
     if ag == "totals_words":

@@ -56,11 +56,18 @@ public partial class MainWindow : Window
         _runtime = runtime;
         _lastSavedResultPath = launch.ResultPath;
 
+        var asmVer = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+        var verTag = asmVer is not null ? $"v{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "v2.10.8";
+        VersionBadgeText.Text = $"{verTag} · LightOn 1B + GLM Table Analyzer + Qwen3-VL-4B";
+
         RowsGrid.ItemsSource = _rows;
         SlabsGrid.ItemsSource = _slabs;
         AgentListBox.ItemsSource = _agentItems;
+        DrawTargetAgentCombo.ItemsSource = _agentItems;
         AgentRowsGrid.ItemsSource = _rows;
         AgentHsnGrid.ItemsSource = _rows;
+        AgentCalculationEngine.BuildOrRefreshAgentViews(_currentResult);
+        RefreshAgentListAndSelection();
 
         RuntimeBadgeText.Text = _runtime.Summary;
         RuntimeBadgeText.Foreground = _runtime.IsReady
@@ -197,6 +204,7 @@ public partial class MainWindow : Window
                 FinancialYear = _launch.FinancialYear,
                 ScanId = _launch.ScanId,
                 Mode = mode,
+                MemoryDbPath = ResolveDefaultMemoryDbPath(),
                 SourceFiles = _sourceFiles.ToList(),
                 OutputPath = _lastSavedResultPath ?? string.Empty
             };
@@ -415,7 +423,14 @@ public partial class MainWindow : Window
         }
     }
 
-    private void SaveResult_Click(object sender, RoutedEventArgs e)
+    private static string ResolveDefaultMemoryDbPath() =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Accounting Automation Hub",
+            "MobileLink",
+            "supplier_memory.db");
+
+    private async void SaveResult_Click(object sender, RoutedEventArgs e)
     {
         RowsGrid.CommitEdit(DataGridEditingUnit.Cell, true);
         RowsGrid.CommitEdit(DataGridEditingUnit.Row, true);
@@ -451,13 +466,53 @@ public partial class MainWindow : Window
                     sellerName = _currentResult.Seller.Name,
                     sellerGstin = _currentResult.Seller.Gstin,
                     sellerPan = _currentResult.Seller.Pan,
-                    sellerAddress = _currentResult.Seller.Address
+                    sellerAddress = _currentResult.Seller.Address,
+                    pendingLearnedLabelsCount = _currentResult.PendingLearnedLabels.Count
                 });
             }
         }
         catch { }
         _lastSavedResultPath = target;
-        StatusFooterText.Text = "Saved & passed to AAH: " + target;
+
+        var launchedFromAah = _launch.ClientId > 0 || !string.IsNullOrWhiteSpace(_launch.ScanId);
+        if (launchedFromAah)
+        {
+            StatusFooterText.Text = _currentResult.PendingLearnedLabels.Count > 0
+                ? $"Saved & passed to AAH ({_currentResult.PendingLearnedLabels.Count} pending label(s) will save for supplier + globally on Confirm in AAH): {target}"
+                : "Saved & passed to AAH: " + target;
+            return;
+        }
+
+        if (_currentResult.PendingLearnedLabels.Count > 0)
+        {
+            var preview = string.Join("\n", _currentResult.PendingLearnedLabels.Select(l => $"• {l.LabelText} → {l.AgentName}"));
+            var confirm = System.Windows.MessageBox.Show(
+                this,
+                $"Confirm & save {_currentResult.PendingLearnedLabels.Count} learned label name(s) for this supplier AND globally across all clients?\n\n{preview}",
+                "Confirm Global & Supplier Label Learning",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question);
+            if (confirm == MessageBoxResult.Yes)
+            {
+                try
+                {
+                    var committed = await InvoiceExtractionOrchestrator.CommitLearnedLabelsAsync(
+                        ResolveDefaultMemoryDbPath(),
+                        _currentResult.Seller.Gstin,
+                        _launch.ClientGstin,
+                        _currentResult.PendingLearnedLabels,
+                        _runtime);
+                    StatusFooterText.Text = $"Saved JSON & committed {committed} learned label(s) (supplier + global): {target}";
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    StatusFooterText.Text = $"Saved JSON (label commit failed: {ex.Message}): {target}";
+                    return;
+                }
+            }
+        }
+        StatusFooterText.Text = "Saved verified JSON: " + target;
     }
 
     private void InputSelector_SelectionChanged(object sender, SelectionChangedEventArgs e)

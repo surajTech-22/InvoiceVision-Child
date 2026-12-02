@@ -83,6 +83,31 @@ class CategoryRegistry:
 REGISTRY = CategoryRegistry()
 
 
+def _append_learned_anchors(agent_name: str, base_anchors: List[str], ctx: InvoiceWorkContext) -> List[str]:
+    out = list(base_anchors)
+    learned = ctx.agent_notes.get("_learnedRegionLabels") if isinstance(ctx.agent_notes, dict) else None
+    if not isinstance(learned, list):
+        return out
+    try:
+        from ai_self_learning import canonical_agent_name
+    except Exception:
+        def canonical_agent_name(x: str) -> str:
+            return str(x or "").strip().lower()
+    target = canonical_agent_name(agent_name)
+    seen = {re.sub(r"\s+", " ", a.lower()).strip() for a in out if a}
+    for item in learned:
+        if not isinstance(item, dict):
+            continue
+        if canonical_agent_name(str(item.get("agentName") or "")) != target:
+            continue
+        lbl = str(item.get("labelText") or "").strip()
+        key = re.sub(r"\s+", " ", lbl.lower()).strip()
+        if lbl and key not in seen:
+            out.append(lbl)
+            seen.add(key)
+    return out
+
+
 def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dict[str, Any]:
     """Build concrete text/amount/HSN evidence spans extracted for this category agent."""
     canon = ctx.canonical or {}
@@ -102,9 +127,10 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
                 seen.append(h)
         return seen
 
+    spans: Optional[Dict[str, Any]] = None
     if agent_name == "supplier_identity":
         exact = [str(x).strip() for x in (seller.get("name"), seller.get("gstin"), seller.get("phone"), seller.get("pincode")) if str(x or "").strip()]
-        return {
+        spans = {
             "bandHint": "header",
             "exactStrings": exact,
             "addressSegments": _addr_segs(seller.get("address") or ""),
@@ -112,9 +138,9 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             "amounts": [],
             "hsnCodes": [],
         }
-    if agent_name == "buyer_direction":
+    elif agent_name == "buyer_direction":
         exact = [str(x).strip() for x in (buyer.get("name"), buyer.get("gstin"), buyer.get("phone"), buyer.get("pincode")) if str(x or "").strip()]
-        return {
+        spans = {
             "bandHint": "header",
             "exactStrings": exact,
             "addressSegments": _addr_segs(buyer.get("address") or ""),
@@ -122,7 +148,7 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             "amounts": [],
             "hsnCodes": [],
         }
-    if agent_name == "invoice_header":
+    elif agent_name == "invoice_header":
         exact = [
             str(x).strip()
             for x in (
@@ -136,7 +162,7 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             )
             if str(x or "").strip()
         ]
-        return {
+        spans = {
             "bandHint": "header",
             "exactStrings": exact,
             "addressSegments": [],
@@ -144,17 +170,17 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             "amounts": [],
             "hsnCodes": [],
         }
-    if agent_name == "discount_charges":
+    elif agent_name == "discount_charges":
         scheme_lines = [
             ln.strip() for ln in raw_txt.splitlines()
             if re.search(r"(?:scheme\s*discount|bng\s*ws|total\s*scheme|disc(?:ount)?\s*allowed|round\s*off|rounding)", ln, re.IGNORECASE)
         ][:10]
         amts = [
             abs(float(v))
-            for v in (canon.get("invoiceDiscount"), canon.get("roundOff"), canon.get("otherCharges"), canon.get("creditNoteTotal"))
+            for v in (canon.get("discountTotal"), canon.get("invoiceDiscount"), canon.get("roundOff"), canon.get("otherCharges"), canon.get("creditNoteTotal"))
             if abs(float(v or 0.0)) > 0.001
         ]
-        return {
+        spans = {
             "bandHint": "footer",
             "exactStrings": scheme_lines,
             "addressSegments": [],
@@ -162,7 +188,7 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             "amounts": amts,
             "hsnCodes": [],
         }
-    if agent_name == "line_items":
+    elif agent_name == "line_items":
         descs = [str(r.get("description") or "").strip() for r in rows[:24] if str(r.get("description") or "").strip()]
         amts: List[float] = []
         for r in rows[:20]:
@@ -170,7 +196,7 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
                 v = float(r.get(k) or 0.0)
                 if v > 0.0:
                     amts.append(v)
-        return {
+        spans = {
             "bandHint": "table",
             "exactStrings": descs,
             "addressSegments": [],
@@ -178,10 +204,10 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             "amounts": amts,
             "hsnCodes": _hsn_list()[:16],
         }
-    if agent_name == "hsn_classification":
+    elif agent_name == "hsn_classification":
         hsns = _hsn_list()
         exact = [f"hsn: {c}" for c in hsns[:12]] + hsns[:12]
-        return {
+        spans = {
             "bandHint": "table_hsn",
             "exactStrings": exact,
             "addressSegments": [],
@@ -189,7 +215,7 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             "amounts": [],
             "hsnCodes": hsns[:16],
         }
-    if agent_name == "tax_summary_slab":
+    elif agent_name == "tax_summary_slab":
         slabs = canon.get("gstSlabs") or build_gst_slabs(rows)
         hsns = _hsn_list()
         amts = [
@@ -208,7 +234,7 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             for k in ("taxable", "cgst", "sgst", "igst", "rate"):
                 if float(sl.get(k) or 0.0) > 0.0:
                     amts.append(float(sl[k]))
-        return {
+        spans = {
             "bandHint": "footer",
             "exactStrings": [str(sl.get("hsn") or "").strip() for sl in slabs if sl.get("hsn")],
             "addressSegments": [],
@@ -216,12 +242,12 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             "amounts": amts,
             "hsnCodes": hsns[:12],
         }
-    if agent_name == "totals_words":
+    elif agent_name == "totals_words":
         words_str = extract_amount_in_words(raw_txt) or ""
         inv_tot = float(canon.get("invoiceTotal") or 0.0)
         ro = float(canon.get("roundOff") or 0.0)
         amts = [v for v in (inv_tot, abs(ro)) if v > 0.0]
-        return {
+        spans = {
             "bandHint": "footer_bottom",
             "exactStrings": [words_str] if words_str else [],
             "addressSegments": [],
@@ -229,7 +255,7 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             "amounts": amts,
             "hsnCodes": [],
         }
-    if agent_name == "qr_authority":
+    elif agent_name == "qr_authority":
         qr_e = (ctx.qr_info or {}).get("einvoice") or {}
         exact = [
             str(x).strip()
@@ -240,7 +266,7 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             )
             if str(x or "").strip()
         ]
-        return {
+        spans = {
             "bandHint": "qr",
             "exactStrings": exact,
             "addressSegments": [],
@@ -250,7 +276,10 @@ def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dic
             "qrBoxNorm": (ctx.qr_info or {}).get("qr_box_norm"),
             "qrPageIndex": (ctx.qr_info or {}).get("qr_page_index"),
         }
-    return {"bandHint": "auto", "exactStrings": [], "addressSegments": [], "anchorLabels": [], "amounts": [], "hsnCodes": []}
+    if spans is None:
+        spans = {"bandHint": "auto", "exactStrings": [], "addressSegments": [], "anchorLabels": [], "amounts": [], "hsnCodes": []}
+    spans["anchorLabels"] = _append_learned_anchors(agent_name, list(spans.get("anchorLabels") or []), ctx)
+    return spans
 
 
 def discover_bill_categories(ctx: InvoiceWorkContext) -> List[str]:
@@ -301,10 +330,12 @@ def initialize_base_parse(ctx: InvoiceWorkContext) -> None:
             )
             if lctx.get("rules"):
                 learned_rules = lctx["rules"]
+                ctx.agent_notes["_learnedRegionLabels"] = list(learned_rules.get("learnedRegionLabels") or [])
                 ctx.agent_notes["_layoutMemory"] = {
                     "matched": True,
                     "matchType": lctx.get("matchType", ""),
                     "layoutHash": lctx.get("layoutHash", ""),
+                    "learnedLabelCount": len(ctx.agent_notes["_learnedRegionLabels"]),
                 }
         except Exception:
             learned_rules = None

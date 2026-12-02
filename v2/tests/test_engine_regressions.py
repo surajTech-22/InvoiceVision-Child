@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.7")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.8")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -3069,6 +3069,324 @@ Net Amount Payable 7515.00"""
         # ocr_0 ran (streak=1), then th_1 and ocr_2 ran BEFORE qwen_1 (streak reached 3), then qwen_1 ran (no starvation!)
         self.assertEqual(order[:4], ["ocr_0", "th_1", "ocr_2", "qwen_1"])
         self.assertIn("ocr_3", order)
+
+    def test_v2108_confirmation_gated_supplier_and_global_label_learning_without_hardcoding(self) -> None:
+        import json
+        from unittest import mock
+        from PIL import Image
+        import ai_self_learning
+        import region_locator
+
+        sid_gstin = "29BVZPC3601A1ZR"
+        other_sup = "29AABCT1332L1ZA"
+        other_cli = "29OTHCL7777P1ZU"
+
+        raw_sid = f"""
+        SIDDAGANGA AGENCIES
+        GSTIN No : {sid_gstin}
+        BALAJI TRADING CO
+        GSTIN No : {CLIENT_GSTIN}
+        Bill No : 2603004307
+        Bill Date : 08.10.2026
+        <table>
+          <thead><tr><th>SL NO.</th><th>Item Description</th><th>HSN Code</th><th>Case/ Pcs</th><th>MRP ()</th><th>Rate (INR)</th><th>Gross Amt(INR)</th><th>Total Sch(%)</th><th>Total Sch(INR)</th><th>Other/DB Disc(INR)</th><th>GST (%)</th><th>Total Amt (INR)</th></tr></thead>
+          <tbody><tr><td>1</td><td>SAH MEN BR.CHARGE</td><td>33049910</td><td>0/72</td><td>10.00</td><td>7.70</td><td>554.70</td><td>3.00</td><td>16.64</td><td>0.00</td><td>18.00</td><td>634.92</td></tr></tbody>
+        </table>
+        <table><tbody>
+          <tr><td>Tax Amount (INR)</td><td>538.06</td><td>96.86</td><td>Net Payable Amt (INR)</td><td>635.00</td></tr>
+          <tr><td>Round Off</td><td>0.08</td></tr>
+        </tbody></table>
+        Amount In Words: Six Hundred Thirty Five Rupees
+        """
+
+        # Before any learning, Total Sch(INR) MUST NOT be hardcoded in gst_parser
+        before = gst_parser.parse_document_text_to_canonical(raw_sid, known_client_gstin=CLIENT_GSTIN)
+        self.assertAlmostEqual(before["discountTotal"], 0.0, places=2)
+        self.assertAlmostEqual(before["rows"][0]["taxable"], 554.70, places=2)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            db_path = str(td_p / "supplier_memory.db")
+            img_p = td_p / "sid_rot270.png"
+            Image.new("RGB", (600, 900), (255, 255, 255)).save(img_p)
+
+            wo = {
+                "schema": "AAH-INVOICEVISION-WORKER-V1",
+                "engineUsed": "LightOnOCR-2-1B-P2",
+                "preprocessedImages": [str(img_p)],
+                "renderedPageImages": [str(img_p)],
+                "qrInfo": {},
+                "canonical": before,
+                "rawOcrText": raw_sid,
+                "agentRegions": [
+                    {"agentName": "line_items", "pageIndex": 0, "x1": 0.45, "y1": 0.10, "x2": 0.70, "y2": 0.85, "hasRegion": True, "passed": True, "detectedOrientationDeg": 270},
+                    {"agentName": "totals_words", "pageIndex": 0, "x1": 0.28, "y1": 0.65, "x2": 0.40, "y2": 0.90, "hasRegion": True, "passed": True, "detectedOrientationDeg": 270},
+                ],
+                "agentPipelineTrace": {},
+            }
+            fake_sess = mock.MagicMock()
+            fake_sess.chat_image_stream.return_value = {
+                "text": json.dumps({
+                    "discountTotal": 16.64,
+                    "invoiceDiscount": 16.64,
+                    "discountMode": "PreTax",
+                    "roundOff": 0.08,
+                    "detectedLabels": ["Total Sch(INR)", "Net Payable Amt (INR)"],
+                })
+            }
+            res_reocr = hybrid_merger.run_user_region_reocr(
+                wo,
+                [{
+                    "agentName": "discount_charges",
+                    "pageIndex": 0,
+                    "x1": 0.46,
+                    "y1": 0.25,
+                    "x2": 0.68,
+                    "y2": 0.45,
+                    "detectedOrientationDeg": 270,
+                }],
+                llama_server=td_p / "llama-server.exe",
+                qwen_model=td_p / "qwen.gguf",
+                qwen_mmproj=None,
+                work_dir=td_p / "reocr",
+                client_gstin=CLIENT_GSTIN,
+                memory_db=db_path,
+                server_session=fake_sess,
+            )
+            self.assertTrue(res_reocr["ok"])
+            self.assertAlmostEqual(res_reocr["canonical"]["discountTotal"], 16.64, places=2)
+            self.assertAlmostEqual(res_reocr["canonical"]["taxableTotal"], 538.06, places=2)
+            self.assertAlmostEqual(res_reocr["canonical"]["cgstTotal"], 48.43, places=2)
+            self.assertAlmostEqual(res_reocr["canonical"]["sgstTotal"], 48.43, places=2)
+            self.assertAlmostEqual(res_reocr["canonical"]["roundOff"], 0.08, places=2)
+            self.assertAlmostEqual(res_reocr["canonical"]["invoiceTotal"], 635.00, places=2)
+            self.assertTrue(res_reocr["audit"]["fully_balanced"])
+
+            # Verify staged only & peer conflict blocked — ZERO rows committed to SQLite before Confirm!
+            pend_norms = {p["labelNorm"] for p in res_reocr["pendingLearnedLabels"]}
+            self.assertIn("totalschinr", pend_norms)
+            self.assertNotIn("netpayableamtinr", pend_norms)
+            skip_owners = {s["labelText"]: s["ownerAgent"] for s in res_reocr["skippedConflictLabels"]}
+            self.assertEqual(skip_owners.get("Net Payable Amt (INR)"), "totals_words")
+            self.assertEqual(ai_self_learning.load_learned_region_labels(db_path, supplier_gstin=sid_gstin), [])
+
+            # Now simulate Confirmation -> commits BOTH supplier + global rows
+            c_res = ai_self_learning.commit_learned_region_labels(
+                db_path,
+                res_reocr["pendingLearnedLabels"],
+                supplier_gstin=sid_gstin,
+                client_gstin=CLIENT_GSTIN,
+            )
+            self.assertEqual(c_res["committedCount"], 1)
+            self.assertEqual(c_res["rowsWritten"], 2)
+
+            # Replay on DIFFERENT supplier & DIFFERENT client using abbreviation "Total Scheme (INR)"
+            raw_other = f"""
+            NEW SUPPLIER TRADERS
+            GSTIN No : {other_sup}
+            OTHER CLIENT RETAIL
+            GSTIN No : {other_cli}
+            Bill No : NW-501
+            Bill Date : 10.10.2026
+            <table>
+              <thead><tr><th>SL NO.</th><th>Item Description</th><th>HSN Code</th><th>Qty</th><th>Rate (INR)</th><th>Gross Amt(INR)</th><th>Total Sch(%)</th><th>Total Scheme (INR)</th><th>GST (%)</th><th>Total Amt (INR)</th></tr></thead>
+              <tbody><tr><td>1</td><td>SOAP PACK</td><td>33049910</td><td>10</td><td>55.47</td><td>554.70</td><td>3.00</td><td>16.64</td><td>18.00</td><td>634.92</td></tr></tbody>
+            </table>
+            Round Off 0.08
+            Net Payable Amt (INR) 635.00
+            Amount In Words: Six Hundred Thirty Five Rupees
+            """
+            replayed = gst_parser.parse_document_text_to_canonical(raw_other, known_client_gstin=other_cli, memory_db=db_path)
+            self.assertAlmostEqual(replayed["discountTotal"], 16.64, places=2)
+            self.assertAlmostEqual(replayed["taxableTotal"], 538.06, places=2)
+            self.assertAlmostEqual(replayed["cgstTotal"], 48.43, places=2)
+            self.assertAlmostEqual(replayed["sgstTotal"], 48.43, places=2)
+            self.assertTrue(replayed["_audit"]["fully_balanced"])
+
+            # Verify region_locator also assigns discount_charges using the globally learned label name
+            import re as _re
+            boxes_other = [
+                {"x1": 0.10, "y1": 0.30, "x2": 0.90, "y2": 0.48, "text": "SOAP PACK 33049910"},
+                {"x1": 0.62, "y1": 0.25, "x2": 0.72, "y2": 0.29, "text": "Total Scheme (INR)"},
+                {"x1": 0.63, "y1": 0.31, "x2": 0.71, "y2": 0.35, "text": "16.64"},
+                {"x1": 0.75, "y1": 0.72, "x2": 0.92, "y2": 0.76, "text": "Net Payable Amt (INR) 635.00"},
+            ]
+            learned_loaded = ai_self_learning.load_learned_region_labels(db_path, supplier_gstin=other_sup)
+            orig_det = region_locator._detect_word_boxes
+            try:
+                region_locator._detect_word_boxes = lambda _p, cache_dir=None: (1000, 1000, boxes_other)
+                regs = region_locator.locate_agent_regions(
+                    [str(img_p)],
+                    replayed,
+                    audit=replayed["_audit"],
+                    learned_region_labels=learned_loaded,
+                )
+                d_reg = next(r for r in regs if r["agentName"] == "discount_charges")
+                self.assertTrue(d_reg["hasRegion"])
+                self.assertEqual((d_reg.get("properties") or {}).get("zoneMethod"), "learned_label_match")
+                self.assertLessEqual(d_reg["x2"], 0.76)
+            finally:
+                region_locator._detect_word_boxes = orig_det
+
+    def test_v2108_3layer_peer_conflict_guard_and_270_crop_rotation(self) -> None:
+        from PIL import Image, ImageDraw
+        import ai_self_learning
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src_img = Path(td) / "rot270_guard.png"
+            # Raw 200x400 image: green target at top-right, blue peer block at bottom-center
+            im = Image.new("RGB", (200, 400), (255, 255, 255))
+            drw = ImageDraw.Draw(im)
+            drw.rectangle((40, 60, 160, 160), fill=(0, 180, 0))
+            drw.rectangle((40, 240, 160, 340), fill=(0, 0, 200))
+            im.save(src_img)
+
+            crop_out = Path(td) / "cropped_upright.png"
+            hybrid_merger._crop_normalized_region_png(
+                src_img,
+                crop_out,
+                0.15,
+                0.10,
+                0.85,
+                0.90,
+                min_width=100,
+                orient_deg=270,
+                mask_boxes_norm=[(0.15, 0.58, 0.85, 0.88)],
+            )
+            with Image.open(crop_out) as cim:
+                cw, ch = cim.size
+                # Before ROTATE_90: w=140, h=320 -> after ROTATE_90 upright: width > height!
+                self.assertGreater(cw, ch)
+                pxs = list(cim.getdata())
+                # Target green preserved; genuine peer blue masked out with white
+                self.assertTrue(any(g > 150 and r < 50 and b < 50 for r, g, b in pxs))
+                self.assertFalse(any(b > 150 and r < 50 and g < 50 for r, g, b in pxs))
+
+        # Layer 2 ownership checks
+        c1, o1, _ = ai_self_learning.check_label_ownership_conflict("Net Payable Amt (INR)", "discount_charges")
+        self.assertTrue(c1)
+        self.assertEqual(o1, "totals_words")
+        c2, o2, _ = ai_self_learning.check_label_ownership_conflict("Taxable Amt(INR)", "discount_charges")
+        self.assertTrue(c2)
+        self.assertEqual(o2, "tax_summary_slab")
+        c3, _, _ = ai_self_learning.check_label_ownership_conflict("Total Sch(INR)", "discount_charges")
+        self.assertFalse(c3)
+
+    def test_v2108_sbaf_1409_mixed_exempt_and_5pct_rice_guard(self) -> None:
+        raw_sbaf = f"""
+        S B AGRO FOODS
+        GSTIN: 29ABDFS1111F1ZL
+        BALAJI TRADING CO.
+        GSTIN: {CLIENT_GSTIN}
+        Invoice No : SBAF/1409/26-27
+        Invoice Date : 14/10/2026
+        <table>
+          <thead><tr><th>Sl</th><th>Description of Goods</th><th>HSN/SAC</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>BRANDED SONA RICE 25KG</td><td>10063020</td><td>10</td><td>1340.00</td><td>13,400.00</td></tr>
+            <tr><td>2</td><td>UNBRANDED RICE 25KG</td><td>10063020</td><td>30</td><td>1144.00</td><td>34,320.00</td></tr>
+            <tr><td>3</td><td>BULK RICE BAG 25KG</td><td>10063020</td><td>25</td><td>1045.20</td><td>26,130.00</td></tr>
+          </tbody>
+        </table>
+        <table>
+          <thead><tr><th rowspan="2">HSN/SAC</th><th rowspan="2">Taxable Value</th><th colspan="2">CGST</th><th colspan="2">SGST/UTGST</th><th rowspan="2">Total Tax Amount</th></tr>
+          <tr><th>Rate</th><th>Amount</th><th>Rate</th><th>Amount</th></tr></thead>
+          <tbody><tr><td>10063020</td><td>13,400.00</td><td>2.5%</td><td>335.00</td><td>2.5%</td><td>335.00</td><td>670.00</td></tr></tbody>
+        </table>
+        Grand Total: 74,520.00
+        """
+        can = gst_parser.parse_document_text_to_canonical(raw_sbaf, known_client_gstin=CLIENT_GSTIN)
+        self.assertEqual(len(can["rows"]), 3)
+        self.assertAlmostEqual(can["rows"][0]["gstRate"], 5.0, places=2)
+        self.assertAlmostEqual(can["rows"][1]["gstRate"], 0.0, places=2)
+        self.assertAlmostEqual(can["rows"][2]["gstRate"], 0.0, places=2)
+        self.assertEqual(can["rows"][1]["gstRateSource"], "exempt_header_tax_guard")
+        self.assertAlmostEqual(can["cgstTotal"], 335.00, places=2)
+        self.assertAlmostEqual(can["sgstTotal"], 335.00, places=2)
+        self.assertAlmostEqual(can["invoiceTotal"], 74520.00, places=2)
+        self.assertTrue(can["_audit"]["fully_balanced"])
+
+    def test_v2108_anvi_repetition_loop_bottom_strip_064_retry(self) -> None:
+        import json
+        import time
+        from unittest import mock
+        from PIL import Image
+
+        base_page = f"""
+        ANVI MARKETING
+        GSTIN: 29ANVPM1234K1ZG
+        BALAJI TRADING CO
+        GSTIN: {CLIENT_GSTIN}
+        Invoice No: SR4A510538 Date: 12/10/2026
+        <table>
+          <thead><tr><th>Sr</th><th>Product</th><th>HSN</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST %</th><th>CGST</th><th>SGST</th><th>Net Amt</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>TEA PACK 250G</td><td>09023010</td><td>5</td><td>715.68</td><td>3578.40</td><td>5</td><td>89.46</td><td>89.46</td><td>3757.32</td></tr>
+            <tr><td>2</td><td>TEA PACK 500G</td><td>09023010</td><td>5</td><td>715.68</td><td>3578.40</td><td>5</td><td>89.46</td><td>89.46</td><td>3757.32</td></tr>
+          </tbody>
+        </table>
+        """
+        footer_bot = "Round Off 0.36\nNet Amount Payable 7,515.00\nRupees Seven Thousand Five Hundred Fifteen Only"
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            p2 = td_p / "p2.png"
+            Image.new("RGB", (600, 900), (255, 255, 255)).save(p2)
+            out_p = td_p / "out.json"
+            mgr = batch_manager.ManagerAgent(
+                llama_server=td_p / "llama-server.exe",
+                lighton_model=td_p / "lighton.gguf",
+                lighton_mmproj=td_p / "mmproj.gguf",
+                paddlex_cache=td_p / "paddlex",
+                cache_dir=td_p / "cache",
+            )
+            try:
+                job = batch_manager.BatchJob(
+                    invoice_id="anvi_sr4a510538",
+                    input_paths=[p2],
+                    output_path=out_p,
+                    work_dir=td_p / "work",
+                    client_gstin=CLIENT_GSTIN,
+                    mode="ocr_only",
+                )
+                mgr.tracker.register(job.invoice_id, p2.name, [str(p2)])
+                with mgr._active_lock:
+                    mgr._pending_count += 1
+                pkt = {
+                    "job": job,
+                    "started": time.perf_counter(),
+                    "p2_paths": [p2],
+                    "raw_pages": [p2],
+                    "prep_records": [],
+                    "page_shas": ["sha_anvi_064"],
+                    "page_texts": [base_page],
+                    "combined_ocr": base_page,
+                    "ocr_truncated": False,
+                    "finish_reasons": ["repetition_loop"],
+                    "cache_hit": True,
+                    "has_cached_override": False,
+                    "qr_info": {},
+                    "document_index": {},
+                }
+
+                calls = []
+                def fake_band(inv_id, img_p, wd, *, top_ratio=0.48, bottom_ratio=1.0, max_tokens=1200, prompt=None, child_name=""):
+                    calls.append((top_ratio, child_name))
+                    if abs(top_ratio - 0.48) < 0.05:
+                        return ("<table><tr><td>1</td><td>TEA PACK repeat</td></tr></table>", "repetition_loop")
+                    return (footer_bot, "stop")
+
+                with mock.patch.object(mgr, "repair_vertical_band_with_meta", side_effect=fake_band):
+                    mgr._q_dispatch.put(pkt)
+                    mgr.wait_all()
+
+                out_doc = json.loads(out_p.read_text(encoding="utf-8"))
+                self.assertIn((0.48, "visual_ocr_footer_strip_child"), calls)
+                self.assertIn((0.64, "visual_ocr_footer_bottom_child"), calls)
+                self.assertAlmostEqual(out_doc["canonical"]["roundOff"], 0.36, places=2)
+                self.assertAlmostEqual(out_doc["canonical"]["invoiceTotal"], 7515.00, places=2)
+                self.assertTrue(out_doc["audit"]["fully_balanced"])
+            finally:
+                mgr.shutdown()
 
 
 if __name__ == "__main__":

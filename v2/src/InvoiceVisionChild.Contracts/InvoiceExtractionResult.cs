@@ -156,6 +156,12 @@ public sealed class InvoiceExtractionResult
 
     [JsonPropertyName("agentRegions")]
     public List<AgentRegionBox> AgentRegions { get; set; } = [];
+
+    [JsonPropertyName("pendingLearnedLabels")]
+    public List<PendingLearnedLabel> PendingLearnedLabels { get; set; } = [];
+
+    [JsonPropertyName("skippedConflictLabels")]
+    public List<SkippedConflictLabel> SkippedConflictLabels { get; set; } = [];
 }
 
 public sealed class SupplierMemorySummary

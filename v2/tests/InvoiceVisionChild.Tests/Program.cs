@@ -869,5 +869,56 @@ internal static class Program
         Check(einvOcrOnly.AckNo == "112632897763375" && einvOcrOnly.AckDate == "2026-10-09", "AckNo and AckDate must round-trip");
         var qrAgentOcrOnly = einvOcrOnly.AgentRegions.First(r => r.AgentName == "qr_authority");
         Check(qrAgentOcrOnly.Properties.TryGetValue("irn", out var propIrn) && propIrn == einvOcrOnly.Irn, "qr_authority agent properties must include OCR-fallback IRN");
+
+        // 7. Confirmation-staged PendingLearnedLabels & SkippedConflictLabels round-trip cleanly
+        var pendingJson = JsonSerializer.Serialize(new
+        {
+            engineUsed = "LightOnOCR-2-1B-P2+UserRegionReOCR",
+            elapsedSec = 2.5,
+            qrInfo = new { },
+            pendingLearnedLabels = new[]
+            {
+                new
+                {
+                    agentName = "discount_charges",
+                    fieldRole = "disc",
+                    labelText = "Total Sch(INR)",
+                    labelNorm = "totalschinr",
+                    userHint = "Scheme discount",
+                    discountMode = "PreTax",
+                    source = "user_region_reocr"
+                }
+            },
+            skippedConflictLabels = new[]
+            {
+                new
+                {
+                    labelText = "Net Payable Amt (INR)",
+                    requestedAgent = "discount_charges",
+                    ownerAgent = "totals_words",
+                    reason = "genuine_peer_owner_conflict"
+                }
+            },
+            canonical = new
+            {
+                documentType = "Tax Invoice",
+                invoiceNumber = "2603004307",
+                invoiceDate = "2026-10-08",
+                taxBasis = "Exclusive",
+                seller = new { name = "SIDDAGANGA AGENCIES", gstin = seller },
+                buyer = new { name = "BALAJI", gstin = buyer },
+                taxableTotal = 538.06m,
+                cgstTotal = 48.43m,
+                sgstTotal = 48.43m,
+                roundOff = 0.08m,
+                invoiceTotal = 635.00m,
+                rows = new[] { new { description = "SAH MEN", hsnSac = "33049910", discount = 16.64m, taxable = 538.06m, gstRate = 18m, cgst = 48.43m, sgst = 48.43m, lineTotal = 635.00m } }
+            }
+        });
+        var pendingConv = InvoiceExtractionOrchestrator.ConvertWorkerPayloadToResult(pendingJson, new InvoiceExtractionRequest { ClientGstin = buyer }, []);
+        Check(pendingConv.PendingLearnedLabels.Count == 1 && pendingConv.PendingLearnedLabels[0].LabelText == "Total Sch(INR)",
+            "PendingLearnedLabels must round-trip cleanly from worker JSON");
+        Check(pendingConv.SkippedConflictLabels.Count == 1 && pendingConv.SkippedConflictLabels[0].OwnerAgent == "totals_words",
+            "SkippedConflictLabels must round-trip cleanly from worker JSON");
     }
 }

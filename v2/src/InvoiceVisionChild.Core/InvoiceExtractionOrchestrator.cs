@@ -480,6 +480,43 @@ public static class InvoiceExtractionOrchestrator
             }
         }
 
+        if (root.TryGetProperty("pendingLearnedLabels", out var pendArr) && pendArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var pEl in pendArr.EnumerateArray())
+            {
+                if (pEl.ValueKind != JsonValueKind.Object) continue;
+                var lbl = new PendingLearnedLabel
+                {
+                    AgentName = ReadStr(pEl, "agentName"),
+                    FieldRole = ReadStr(pEl, "fieldRole"),
+                    LabelText = ReadStr(pEl, "labelText"),
+                    LabelNorm = ReadStr(pEl, "labelNorm"),
+                    UserHint = ReadStr(pEl, "userHint"),
+                    DiscountMode = ReadStr(pEl, "discountMode"),
+                    Source = ReadStr(pEl, "source")
+                };
+                if (!string.IsNullOrWhiteSpace(lbl.AgentName) && !string.IsNullOrWhiteSpace(lbl.LabelText))
+                    result.PendingLearnedLabels.Add(lbl);
+            }
+        }
+
+        if (root.TryGetProperty("skippedConflictLabels", out var skipArr) && skipArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var sEl in skipArr.EnumerateArray())
+            {
+                if (sEl.ValueKind != JsonValueKind.Object) continue;
+                var sk = new SkippedConflictLabel
+                {
+                    LabelText = ReadStr(sEl, "labelText"),
+                    RequestedAgent = ReadStr(sEl, "requestedAgent"),
+                    OwnerAgent = ReadStr(sEl, "ownerAgent"),
+                    Reason = ReadStr(sEl, "reason")
+                };
+                if (!string.IsNullOrWhiteSpace(sk.LabelText))
+                    result.SkippedConflictLabels.Add(sk);
+            }
+        }
+
         return result;
     }
 
@@ -714,7 +751,8 @@ public static class InvoiceExtractionOrchestrator
             Direction = baseRequest.DirectionHint ?? "Auto",
             Canonical = canonMap,
             RawOcrText = current.RawOcrText ?? string.Empty,
-            Regions = regions.ToList()
+            Regions = regions.ToList(),
+            ExistingRegions = current.AgentRegions.ToList()
         };
         WriteJsonAtomically(reqPath, reocrReq);
 
@@ -850,6 +888,31 @@ public static class InvoiceExtractionOrchestrator
             }
         }
 
+        // Preserve pending learned labels from previously edited agents not touched in this call
+        static string CanonAg(string s) => (s ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "buyer_identity" => "buyer_direction",
+            "item_table" => "line_items",
+            "discount_roundoff" => "discount_charges",
+            "footer_grand_total" => "totals_words",
+            "qr_cross_check" => "qr_authority",
+            var other => other
+        };
+        var updatedCanonSet = regions.Select(r => CanonAg(r.AgentName)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var mergedPending = updated.PendingLearnedLabels.ToList();
+        var seenPending = mergedPending
+            .Select(p => $"{CanonAg(p.AgentName)}|{p.FieldRole}|{p.LabelNorm}")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var prevPend in current.PendingLearnedLabels)
+        {
+            if (updatedCanonSet.Contains(CanonAg(prevPend.AgentName)))
+                continue;
+            var keyP = $"{CanonAg(prevPend.AgentName)}|{prevPend.FieldRole}|{prevPend.LabelNorm}";
+            if (seenPending.Add(keyP))
+                mergedPending.Add(prevPend);
+        }
+        updated.PendingLearnedLabels = mergedPending;
+
         InvoiceMathVerifier.Verify(updated, baseRequest.ClientGstin, baseRequest.DirectionHint);
         AgentCalculationEngine.BuildOrRefreshAgentViews(updated);
 
@@ -858,5 +921,57 @@ public static class InvoiceExtractionOrchestrator
 
         onProgress?.Invoke(100, $"Updated {regions.Count} region(s) via {updated.EngineUsed}");
         return updated;
+    }
+
+    public static async Task<int> CommitLearnedLabelsAsync(
+        string memoryDbPath,
+        string supplierGstin,
+        string clientGstin,
+        IReadOnlyList<PendingLearnedLabel> labels,
+        OcrRuntimePaths? runtimeOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(memoryDbPath) || labels is null || labels.Count == 0)
+            return 0;
+
+        var runtime = runtimeOverride ?? OcrRuntimeLocator.Locate();
+        if (!runtime.HasPython || !File.Exists(runtime.WorkerScript))
+            return 0;
+
+        var workDir = Path.Combine(Path.GetTempPath(), "ivc_commit_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(workDir);
+        var reqPath = Path.Combine(workDir, "commit_labels.json");
+        var outPath = Path.Combine(workDir, "commit_result.json");
+        WriteJsonAtomically(reqPath, new
+        {
+            memoryDbPath = Path.GetFullPath(memoryDbPath),
+            supplierGstin = supplierGstin ?? string.Empty,
+            clientGstin = clientGstin ?? string.Empty,
+            labels
+        });
+
+        var psi = new ProcessStartInfo(runtime.PythonExe)
+        {
+            WorkingDirectory = Path.GetDirectoryName(runtime.WorkerScript)!,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
+        psi.ArgumentList.Add("-B");
+        psi.ArgumentList.Add("-u");
+        psi.ArgumentList.Add(runtime.WorkerScript);
+        psi.ArgumentList.Add("--commit-learned-labels");
+        psi.ArgumentList.Add(reqPath);
+        psi.ArgumentList.Add("--output");
+        psi.ArgumentList.Add(outPath);
+
+        using var proc = new Process { StartInfo = psi };
+        if (!proc.Start()) return 0;
+        await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        if (proc.ExitCode != 0 || !File.Exists(outPath)) return 0;
+        using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(outPath, cancellationToken).ConfigureAwait(false));
+        return doc.RootElement.TryGetProperty("committedCount", out var cc) && cc.TryGetInt32(out var n) ? n : 0;
     }
 }

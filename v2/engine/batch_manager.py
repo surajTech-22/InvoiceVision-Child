@@ -597,7 +597,7 @@ class ManagerAgent:
         )
         return {"idx": idx, "text": txt, "finish_reason": fr, "truncated": tr, "cached": False}
 
-    def repair_vertical_band(
+    def repair_vertical_band_with_meta(
         self,
         invoice_id: str,
         p2_img_path: Path,
@@ -607,8 +607,8 @@ class ManagerAgent:
         max_tokens: int = 1200,
         prompt: Optional[str] = None,
         child_name: str = "visual_ocr_band_child",
-    ) -> str:
-        """Spawn a targeted Stage-2 child OCR call on a vertical crop band."""
+    ) -> Tuple[str, str]:
+        """Spawn a targeted Stage-2 child OCR call on a vertical crop band and return (text, finish_reason)."""
         t0 = time.perf_counter()
         tag = f"{int(round(top_ratio * 100))}_{int(round(bottom_ratio * 100))}"
         src_img = p2_img_path
@@ -642,14 +642,60 @@ class ManagerAgent:
                     timeout_s=180,
                 )
         txt = str(res.get("text") or "")
+        fr = str(res.get("finish_reason") or "")
         self.tracker.record_child_agent(
             invoice_id,
             "VISUAL_OCR",
             child_name,
             (time.perf_counter() - t0) * 1000.0,
-            detail={"chars": len(txt), "finishReason": res.get("finish_reason", ""), "topRatio": top_ratio, "bottomRatio": bottom_ratio},
+            detail={"chars": len(txt), "finishReason": fr, "topRatio": top_ratio, "bottomRatio": bottom_ratio},
+        )
+        return txt, fr
+
+    def repair_vertical_band(
+        self,
+        invoice_id: str,
+        p2_img_path: Path,
+        work_dir: Path,
+        top_ratio: float = 0.48,
+        bottom_ratio: float = 1.0,
+        max_tokens: int = 1200,
+        prompt: Optional[str] = None,
+        child_name: str = "visual_ocr_band_child",
+    ) -> str:
+        """Spawn a targeted Stage-2 child OCR call on a vertical crop band."""
+        txt, _ = self.repair_vertical_band_with_meta(
+            invoice_id,
+            p2_img_path,
+            work_dir,
+            top_ratio=top_ratio,
+            bottom_ratio=bottom_ratio,
+            max_tokens=max_tokens,
+            prompt=prompt,
+            child_name=child_name,
         )
         return txt
+
+    def repair_footer_strip_with_meta(
+        self,
+        invoice_id: str,
+        p2_img_path: Path,
+        work_dir: Path,
+        top_ratio: float = 0.48,
+        max_tokens: int = 1200,
+        prompt: Optional[str] = None,
+        child_name: str = "visual_ocr_footer_strip_child",
+    ) -> Tuple[str, str]:
+        return self.repair_vertical_band_with_meta(
+            invoice_id,
+            p2_img_path,
+            work_dir,
+            top_ratio=top_ratio,
+            bottom_ratio=1.0,
+            max_tokens=max_tokens,
+            prompt=prompt,
+            child_name=child_name,
+        )
 
     def repair_footer_strip(
         self,
@@ -662,16 +708,16 @@ class ManagerAgent:
         child_name: str = "visual_ocr_footer_strip_child",
     ) -> str:
         """Spawn a fast targeted Stage-2 child OCR call on a bottom footer strip."""
-        return self.repair_vertical_band(
+        txt, _ = self.repair_footer_strip_with_meta(
             invoice_id,
             p2_img_path,
             work_dir,
             top_ratio=top_ratio,
-            bottom_ratio=1.0,
             max_tokens=max_tokens,
             prompt=prompt,
             child_name=child_name,
         )
+        return txt
 
     def _ocr_one_job(self, pkt: Dict[str, Any]) -> None:
         job: BatchJob = pkt["job"]
@@ -982,6 +1028,22 @@ class ManagerAgent:
                     and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_low))
                 )
                 has_rep_loop = any("repetition_loop" in str(fr).lower() for fr in (pkt.get("finish_reasons") or []))
+                _c_ro = float((ctx.canonical or {}).get("roundOff") or 0.0)
+                _c_tot = float((ctx.canonical or {}).get("invoiceTotal") or 0.0)
+                _c_exp = (
+                    float((ctx.canonical or {}).get("taxableTotal") or 0.0)
+                    + float((ctx.canonical or {}).get("cgstTotal") or 0.0)
+                    + float((ctx.canonical or {}).get("sgstTotal") or 0.0)
+                    + float((ctx.canonical or {}).get("igstTotal") or 0.0)
+                    + float((ctx.canonical or {}).get("cessTotal") or 0.0)
+                    - float((ctx.canonical or {}).get("creditNoteTotal") or 0.0)
+                )
+                _missing_ro_gap = (
+                    not audit.get("grand_balanced")
+                    and abs(_c_ro) < 0.001
+                    and _c_tot > 0.0
+                    and 0.04 <= abs(_c_tot - _c_exp) <= 0.99
+                )
                 if (
                     not audit.get("fully_balanced")
                     and not is_page1_cont
@@ -992,9 +1054,10 @@ class ManagerAgent:
                         or "printed grand total" in issues_low
                         or "truncated mid-table" in issues_low
                         or ("tax sum" in issues_low and "incl" in raw_low)
+                        or _missing_ro_gap
                     )
                     and pkt.get("p2_paths")
-                    and not pkt.get("cache_hit")
+                    and (not pkt.get("cache_hit") or has_rep_loop or "printed grand total" in issues_low or _missing_ro_gap)
                 ):
                     target_img = Path(pkt["p2_paths"][-1])
                     if (is_trunc or has_rep_loop) and len(ctx.canonical.get("rows") or []) <= 1:
@@ -1021,7 +1084,38 @@ class ManagerAgent:
                             ),
                         ]
                     else:
-                        recovered_parts = [self.repair_footer_strip(job.invoice_id, target_img, Path(job.work_dir), max_tokens=1800)]
+                        ft_txt, ft_fr = self.repair_footer_strip_with_meta(
+                            job.invoice_id,
+                            target_img,
+                            Path(job.work_dir),
+                            max_tokens=1800,
+                        )
+                        ft_low = ft_txt.lower()
+                        _need_bottom_retry = (
+                            "repetition_loop" in ft_fr.lower()
+                            or not ft_txt.strip()
+                            or not any(
+                                k in ft_low
+                                for k in ("net amount payable", "net payable", "grand total", "round off", "rounding", "gross / gst")
+                            )
+                        )
+                        if _need_bottom_retry:
+                            bot_txt, _ = self.repair_vertical_band_with_meta(
+                                job.invoice_id,
+                                target_img,
+                                Path(job.work_dir),
+                                top_ratio=0.64,
+                                bottom_ratio=1.00,
+                                max_tokens=1400,
+                                prompt="Extract ONLY the tax summary, Gross/GST totals, Scheme Discount, Round Off, Net Amount Payable, and Amount in Words from this invoice bottom section.",
+                                child_name="visual_ocr_footer_bottom_child",
+                            )
+                            if "repetition_loop" in ft_fr.lower() or not ft_txt.strip():
+                                recovered_parts = [bot_txt] if bot_txt.strip() else ([ft_txt] if ft_txt.strip() else [])
+                            else:
+                                recovered_parts = [ft_txt, bot_txt] if bot_txt.strip() else [ft_txt]
+                        else:
+                            recovered_parts = [ft_txt]
 
                     cleaned_parts: List[str] = []
                     for part_txt in recovered_parts:

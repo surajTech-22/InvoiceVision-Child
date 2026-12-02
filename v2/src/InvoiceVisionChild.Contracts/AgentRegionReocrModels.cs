@@ -99,6 +99,48 @@ public sealed class AgentRegionReocrItem
 
     [JsonPropertyName("imagePath")]
     public string ImagePath { get; set; } = string.Empty;
+
+    [JsonPropertyName("detectedOrientationDeg")]
+    public int DetectedOrientationDeg { get; set; }
+}
+
+public sealed class PendingLearnedLabel
+{
+    [JsonPropertyName("agentName")]
+    public string AgentName { get; set; } = string.Empty;
+
+    [JsonPropertyName("fieldRole")]
+    public string FieldRole { get; set; } = string.Empty;
+
+    [JsonPropertyName("labelText")]
+    public string LabelText { get; set; } = string.Empty;
+
+    [JsonPropertyName("labelNorm")]
+    public string LabelNorm { get; set; } = string.Empty;
+
+    [JsonPropertyName("userHint")]
+    public string UserHint { get; set; } = string.Empty;
+
+    [JsonPropertyName("discountMode")]
+    public string DiscountMode { get; set; } = string.Empty;
+
+    [JsonPropertyName("source")]
+    public string Source { get; set; } = string.Empty;
+}
+
+public sealed class SkippedConflictLabel
+{
+    [JsonPropertyName("labelText")]
+    public string LabelText { get; set; } = string.Empty;
+
+    [JsonPropertyName("requestedAgent")]
+    public string RequestedAgent { get; set; } = string.Empty;
+
+    [JsonPropertyName("ownerAgent")]
+    public string OwnerAgent { get; set; } = string.Empty;
+
+    [JsonPropertyName("reason")]
+    public string Reason { get; set; } = string.Empty;
 }
 
 public sealed class AgentRegionReocrRequest
@@ -141,4 +183,7 @@ public sealed class AgentRegionReocrRequest
 
     [JsonPropertyName("regions")]
     public List<AgentRegionReocrItem> Regions { get; set; } = [];
+
+    [JsonPropertyName("existingRegions")]
+    public List<AgentRegionBox> ExistingRegions { get; set; } = [];
 }
