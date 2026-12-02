@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Lightweight single-GPU-slot LAN server for InvoiceVision-Child.
+"""Lightweight GPU LAN server for InvoiceVision-Child.
 
 Designed for 6 GB VRAM / 8 GB RAM laptops (e.g. RTX 3050 Laptop GPU):
-- Keeps AT MOST ONE llama-server.exe GPU model active at a time
-  ("ocr" = LightOnOCR-2-1B OR "qwen" = Qwen3-VL-4B).
-- Terminates and frees VRAM before swapping roles.
+- Keeps small 1B/OCR models ("ocr" LightOnOCR-2-1B + "table_helper" GLM-OCR-Q8_0)
+  warm simultaneously (Dual-Small-Slot co-residency, ~2.76 GB weights total) with
+  automatic single-slot fallback if co-loading hits VRAM limits.
+- Terminates active small models and waits for free VRAM before loading large "qwen" (Qwen3-VL-4B).
 - Auto-unloads idle GPU processes so the laptop reclaims full VRAM/RAM.
 - Proxies /v1/chat/completions (streaming SSE and standard JSON).
 """
@@ -29,7 +30,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-WORKER_VERSION = "2.10.5"
+WORKER_VERSION = "2.10.6"
+SMALL_CO_RESIDENT_ROLES = ("ocr", "table_helper")
 GLM_OCR_MODEL_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf"
 GLM_OCR_MMPROJ_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf"
 
@@ -148,12 +150,14 @@ def attach_kill_on_close(pid: int) -> Optional[int]:
 
 
 class SingleSlotGpuSupervisor:
-    """Guarantees strictly one llama-server.exe GPU model is loaded at any moment."""
+    """Manages GPU llama-server.exe slots with Dual-Small-Slot co-residency ('ocr' + 'table_helper') and exclusive 'qwen'."""
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.lock = threading.Lock()
         self.state_lock = threading.Lock()
+        self.loaded_slots: Dict[str, Dict[str, Any]] = {}
+        self.co_residency_enabled: bool = True
         self.active_role: str = ""
         self.active_port: int = 0
         self.active_proc: Optional[subprocess.Popen] = None
@@ -252,9 +256,33 @@ class SingleSlotGpuSupervisor:
 
         threading.Thread(target=_bg, daemon=True, name="table-helper-dl").start()
 
-    def _stop_current_locked(self) -> None:
-        proc = self.active_proc
-        role = self.active_role
+    def _sync_legacy_active_locked(self, preferred_role: str = "") -> None:
+        with self.state_lock:
+            alive_slots = {
+                r: sl for r, sl in list(self.loaded_slots.items())
+                if sl.get("proc") is not None and sl["proc"].poll() is None and int(sl.get("port") or 0) > 0
+            }
+            chosen_role = preferred_role if preferred_role in alive_slots else (next(iter(alive_slots)) if alive_slots else "")
+            if chosen_role:
+                sl = alive_slots[chosen_role]
+                self.active_role = chosen_role
+                self.active_port = int(sl["port"])
+                self.active_proc = sl["proc"]
+                self.active_job = sl.get("job")
+                self.active_log_file = sl.get("log_file")
+            else:
+                self.active_role = ""
+                self.active_port = 0
+                self.active_proc = None
+                self.active_job = None
+                self.active_log_file = None
+
+    def _stop_slot_locked(self, role: str) -> None:
+        with self.state_lock:
+            sl = self.loaded_slots.pop(role, None)
+        if sl is None:
+            return
+        proc = sl.get("proc")
         if proc is not None and proc.poll() is None:
             print(f"[GPU Worker] Unloading '{role}' (pid={proc.pid})...", flush=True)
             proc.terminate()
@@ -266,42 +294,54 @@ class SingleSlotGpuSupervisor:
                     proc.wait(timeout=4)
                 except Exception:
                     pass
-        if self.active_log_file is not None:
+        log_fp = sl.get("log_file")
+        if log_fp is not None:
             try:
-                self.active_log_file.close()
+                log_fp.close()
             except Exception:
                 pass
-            self.active_log_file = None
-        if self.active_job is not None and os.name == "nt":
+        job_h = sl.get("job")
+        if job_h is not None and os.name == "nt":
             try:
-                ctypes.windll.kernel32.CloseHandle(self.active_job)
+                ctypes.windll.kernel32.CloseHandle(job_h)
             except Exception:
                 pass
-            self.active_job = None
+        self._sync_legacy_active_locked()
+
+    def _stop_current_locked(self) -> None:
+        for role in list(self.loaded_slots.keys()):
+            self._stop_slot_locked(role)
         with self.state_lock:
             self.active_proc = None
             self.active_role = ""
             self.active_port = 0
+            self.active_job = None
+            self.active_log_file = None
 
-    def _role_cmd(self, role: str, port: int) -> tuple[list[str], Path]:
+    def _role_cmd(self, role: str, port: int, *, coresident: bool = False) -> tuple[list[str], Path]:
         if role == "qwen":
             model = Path(self.args.qwen_model)
             mmproj = Path(self.args.qwen_mmproj)
-            ctx = str(self.args.qwen_ctx)
+            ctx_val = int(self.args.qwen_ctx)
             rp = "1.05"
             ngl = str(self.args.qwen_ngl)
         elif role == "table_helper":
             model = Path(self.args.table_helper_model)
             mmproj = Path(self.args.table_helper_mmproj)
-            ctx = str(self.args.table_helper_ctx)
+            ctx_val = int(self.args.table_helper_ctx)
+            if coresident:
+                ctx_val = min(ctx_val, 8192)
             rp = "1.05"
             ngl = str(self.args.table_helper_ngl)
         else:
             model = Path(self.args.lighton_model)
             mmproj = Path(self.args.lighton_mmproj)
-            ctx = str(self.args.ocr_ctx)
+            ctx_val = int(self.args.ocr_ctx)
+            if coresident:
+                ctx_val = min(ctx_val, 8192)
             rp = "1.12"
             ngl = str(self.args.ocr_ngl)
+        ctx = str(ctx_val)
         if not model.is_file():
             raise FileNotFoundError(f"Model file missing for role={role}: {model}")
         cmd = [
@@ -326,6 +366,57 @@ class SingleSlotGpuSupervisor:
             cmd.extend(["--mmproj", str(mmproj)])
         return cmd, model
 
+    def _start_slot_locked(self, norm_role: str, *, coresident: bool) -> int:
+        port = free_local_port()
+        cmd, model = self._role_cmd(norm_role, port, coresident=coresident)
+        log_path = self.log_dir / f"gpu_{norm_role}_{model.stem}.log"
+        log_fp = open(log_path, "w", encoding="utf-8", errors="replace")
+        tag = "Dual-Small" if coresident else "Single-Slot"
+        print(f"[GPU Worker] Loading '{norm_role}' ({model.name}, {tag}) on 127.0.0.1:{port}...", flush=True)
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            creationflags=cflags,
+        )
+        job_h = attach_kill_on_close(proc.pid)
+        slot_rec = {
+            "role": norm_role,
+            "port": port,
+            "proc": proc,
+            "job": job_h,
+            "log_file": log_fp,
+            "last_used": time.monotonic(),
+            "coresident": coresident,
+        }
+        with self.state_lock:
+            self.loaded_slots[norm_role] = slot_rec
+        self._sync_legacy_active_locked(preferred_role=norm_role)
+
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                rc = proc.returncode
+                self._stop_slot_locked(norm_role)
+                raise RuntimeError(f"GPU llama-server exited early ({rc}):\n{tail}")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+                    if resp.status == 200:
+                        now = time.monotonic()
+                        with self.state_lock:
+                            slot_rec["last_used"] = now
+                            self.last_used = now
+                        print(f"[GPU Worker] '{norm_role}' ready on port {port}.", flush=True)
+                        return port
+            except Exception:
+                pass
+            time.sleep(0.35)
+        self._stop_slot_locked(norm_role)
+        raise TimeoutError(f"GPU llama-server health timeout for role={norm_role}")
+
     def ensure_role(self, role: str) -> int:
         r_low = str(role or "").strip().lower()
         if r_low in ("qwen", "vision", "text"):
@@ -336,56 +427,55 @@ class SingleSlotGpuSupervisor:
             norm_role = "ocr"
         with self.lock:
             with self.state_lock:
-                self.last_used = time.monotonic()
+                now = time.monotonic()
+                self.last_used = now
+                existing = self.loaded_slots.get(norm_role)
                 if (
-                    self.active_role == norm_role
-                    and self.active_proc is not None
-                    and self.active_proc.poll() is None
-                    and self.active_port > 0
+                    existing is not None
+                    and existing.get("proc") is not None
+                    and existing["proc"].poll() is None
+                    and int(existing.get("port") or 0) > 0
                 ):
-                    return self.active_port
+                    existing["last_used"] = now
+                    port_ok = int(existing["port"])
+                    self.active_role = norm_role
+                    self.active_port = port_ok
+                    self.active_proc = existing["proc"]
+                    return port_ok
                 self.swapping = True
                 self.target_role = norm_role
             try:
-                self._stop_current_locked()
-                port = free_local_port()
-                cmd, model = self._role_cmd(norm_role, port)
-                log_path = self.log_dir / f"gpu_{norm_role}_{model.stem}.log"
-                self.active_log_file = open(log_path, "w", encoding="utf-8", errors="replace")
-                print(f"[GPU Worker] Loading '{norm_role}' ({model.name}) on 127.0.0.1:{port}...", flush=True)
-                cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=self.active_log_file,
-                    stderr=subprocess.STDOUT,
-                    creationflags=cflags,
-                )
-                self.active_job = attach_kill_on_close(proc.pid)
-                with self.state_lock:
-                    self.active_proc = proc
-                    self.active_role = norm_role
-                    self.active_port = port
+                # Reap any crashed dead slot records first
+                for dead_r in [
+                    r for r, sl in list(self.loaded_slots.items())
+                    if sl.get("proc") is None or sl["proc"].poll() is not None
+                ]:
+                    self._stop_slot_locked(dead_r)
 
-                deadline = time.time() + 120
-                while time.time() < deadline:
-                    if proc.poll() is not None:
-                        tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
-                        rc = proc.returncode
-                        self._stop_current_locked()
-                        raise RuntimeError(f"GPU llama-server exited early ({rc}):\n{tail}")
+                if norm_role in SMALL_CO_RESIDENT_ROLES and self.co_residency_enabled:
+                    # Unload large 'qwen' if loaded, keep the sibling small model warm
+                    if "qwen" in self.loaded_slots:
+                        self._stop_slot_locked("qwen")
+                    has_sibling = any(
+                        r in self.loaded_slots and r != norm_role
+                        for r in SMALL_CO_RESIDENT_ROLES
+                    )
                     try:
-                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
-                            if resp.status == 200:
-                                with self.state_lock:
-                                    self.last_used = time.monotonic()
-                                print(f"[GPU Worker] '{norm_role}' ready on port {port}.", flush=True)
-                                return port
-                    except Exception:
-                        pass
-                    time.sleep(0.35)
-                self._stop_current_locked()
-                raise TimeoutError(f"GPU llama-server health timeout for role={norm_role}")
+                        return self._start_slot_locked(norm_role, coresident=has_sibling)
+                    except Exception as co_ex:
+                        if not has_sibling:
+                            raise
+                        print(
+                            f"[GPU Worker] Co-resident start of '{norm_role}' failed ({co_ex}); "
+                            "falling back to single-slot mode.",
+                            flush=True,
+                        )
+                        self.co_residency_enabled = False
+                        self._stop_current_locked()
+                        return self._start_slot_locked(norm_role, coresident=False)
+                else:
+                    self._stop_current_locked()
+                    return self._start_slot_locked(norm_role, coresident=False)
             finally:
                 with self.state_lock:
                     self.swapping = False
@@ -395,24 +485,33 @@ class SingleSlotGpuSupervisor:
         if idle_sec <= 0:
             return
         with self.lock:
+            now = time.monotonic()
             with self.state_lock:
-                should_unload = (
-                    self.active_proc is not None
-                    and self.busy_requests == 0
-                    and (time.monotonic() - self.last_used) >= idle_sec
-                )
-            if should_unload:
-                self._stop_current_locked()
+                if self.busy_requests > 0:
+                    return
+                stale_roles = [
+                    r for r, sl in self.loaded_slots.items()
+                    if sl.get("proc") is not None and (now - float(sl.get("last_used") or 0.0)) >= idle_sec
+                ]
+            for r in stale_roles:
+                self._stop_slot_locked(r)
 
     def status_snapshot(self) -> Dict[str, Any]:
         with self.state_lock:
             proc = self.active_proc
             alive = bool(proc is not None and proc.poll() is None)
+            loaded_roles = sorted(
+                r for r, sl in list(self.loaded_slots.items())
+                if sl.get("proc") is not None and sl["proc"].poll() is None
+            )
             snap = {
                 "ok": True,
                 "workerVersion": WORKER_VERSION,
-                "activeRole": self.active_role if alive else "",
+                "activeRole": self.active_role if alive else (loaded_roles[0] if loaded_roles else ""),
                 "activePid": proc.pid if (alive and proc) else None,
+                "loadedRoles": loaded_roles,
+                "coResident": len(loaded_roles) > 1,
+                "coResidencyEnabled": bool(self.co_residency_enabled),
                 "busyRequests": self.busy_requests,
                 "swapping": self.swapping,
                 "targetRole": self.target_role if self.swapping else "",
@@ -597,7 +696,15 @@ def main() -> int:
                     finally:
                         with sup.state_lock:
                             sup.busy_requests = max(0, sup.busy_requests - 1)
-                            sup.last_used = time.monotonic()
+                            now = time.monotonic()
+                            sup.last_used = now
+                            r_low = role.strip().lower()
+                            norm_r = (
+                                "qwen" if r_low in ("qwen", "vision", "text")
+                                else ("table_helper" if r_low in ("table_helper", "table-helper", "table", "glm_ocr", "glm-ocr") else "ocr")
+                            )
+                            if norm_r in sup.loaded_slots:
+                                sup.loaded_slots[norm_r]["last_used"] = now
             except Exception as ex:
                 if headers_sent:
                     print(f"[GPU Worker] Client stream closed mid-response: {ex}", flush=True)

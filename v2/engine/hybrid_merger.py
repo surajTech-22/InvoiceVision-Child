@@ -12,7 +12,9 @@ import time
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from table_verifier import verify_and_repair_table_html
 
 
 def _attach_kill_on_close_job(pid: int) -> Optional[int]:
@@ -2044,6 +2046,183 @@ def splice_table_helper_html(base_page_text: str, helper_table_text: str) -> str
     return f"{base_s[:target_m.start()].rstrip()}\n\n{replacement_html}\n\n{base_s[target_m.end():].lstrip()}".strip()
 
 
+def _crop_exact_table_box(
+    src_path: Path,
+    dst_path: Path,
+    norm_box: Tuple[float, float, float, float],
+    orientation_deg: int = 0,
+) -> Path:
+    """Crop an item-table bounding box given in upright normalized reading coords (u1, v1, u2, v2)."""
+    from PIL import Image
+
+    u1, v1, u2, v2 = [float(v) for v in norm_box]
+    u1 = max(0.0, min(1.0, u1 - 0.015))
+    v1 = max(0.0, min(1.0, v1 - 0.018))
+    u2 = max(u1 + 0.05, min(1.0, u2 + 0.015))
+    v2 = max(v1 + 0.05, min(1.0, v2 + 0.015))
+    with Image.open(src_path) as im:
+        deg = int(orientation_deg or 0) % 360
+        if deg == 90:
+            im = im.transpose(Image.Transpose.ROTATE_270)
+        elif deg == 180:
+            im = im.transpose(Image.Transpose.ROTATE_180)
+        elif deg == 270:
+            im = im.transpose(Image.Transpose.ROTATE_90)
+        w, h = im.size
+        px1 = max(0, min(w - 32, int(round(u1 * w))))
+        py1 = max(0, min(h - 32, int(round(v1 * h))))
+        px2 = max(px1 + 32, min(w, int(round(u2 * w))))
+        py2 = max(py1 + 32, min(h, int(round(v2 * h))))
+        cropped = im.crop((px1, py1, px2, py2))
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        cropped.save(dst_path, format="PNG")
+    return dst_path
+
+
+def _inject_repaired_table_html(orig_pg: str, repaired_txt: str) -> str:
+    """Replace existing item table in orig_pg or append verified HTML table when page had none."""
+    if not str(repaired_txt or "").strip():
+        return orig_pg
+    spliced = splice_table_helper_html(orig_pg, repaired_txt)
+    if spliced != orig_pg:
+        return spliced
+    if "<table" not in (orig_pg or "").lower() and "<table" in repaired_txt.lower():
+        return (orig_pg.rstrip() + "\n\n" + repaired_txt.strip()).strip()
+    return orig_pg
+
+
+def run_primary_table_analyzer_on_pages(
+    *,
+    p2_paths: List[Path],
+    page_texts: List[str],
+    work_dir: Path,
+    server_session: Any,
+    table_crop_boxes: Optional[Dict[int, Tuple[float, float, float, float]]] = None,
+    word_boxes_by_page: Optional[Dict[int, List[Dict[str, Any]]]] = None,
+    orientation_by_page: Optional[Dict[int, int]] = None,
+    client_gstin: str = "",
+    direction: str = "Auto",
+    qr_einvoice: Optional[Dict[str, Any]] = None,
+    qr_upi_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run GLM-OCR primary table analyzer + spatial OCR TableRowVerifier across all pages before sub-agents."""
+    from gst_math import audit_invoice_math, math_fitness
+    from gst_parser import parse_document_text_to_canonical
+    from preprocess import crop_table_region
+
+    if not p2_paths or server_session is None:
+        return {
+            "ran": False,
+            "changed_pages": 0,
+            "page_texts": list(page_texts),
+            "verifier_reports": [],
+            "reason": "no_session_or_pages",
+        }
+
+    orig_pages = [str(p or "") for p in page_texts]
+    while len(orig_pages) < len(p2_paths):
+        orig_pages.append("")
+    raw_orig = "\n\n<!-- PAGE BREAK -->\n\n".join(orig_pages)
+    base_canon = parse_document_text_to_canonical(
+        raw_orig,
+        qr_einvoice=qr_einvoice,
+        known_client_gstin=client_gstin,
+        direction_hint=direction,
+        qr_upi_meta=qr_upi_meta,
+    )
+    base_audit = audit_invoice_math(base_canon)
+    base_fit = math_fitness(base_canon)
+    base_rows = len(base_canon.get("rows") or [])
+    summary_taxable = float(base_canon.get("taxableTotal") or 0.0)
+    invoice_total = float(base_canon.get("invoiceTotal") or 0.0)
+
+    cand_pages = list(orig_pages)
+    prep_dir = Path(work_dir) / "table_primary"
+    prep_dir.mkdir(parents=True, exist_ok=True)
+    reports: List[Dict[str, Any]] = []
+    changed_pages = 0
+
+    for idx, p_path in enumerate(p2_paths):
+        crop_dst = prep_dir / f"{Path(p_path).stem}_table_primary.png"
+        orient_deg = int((orientation_by_page or {}).get(idx, 0) or 0)
+        exact_box = (table_crop_boxes or {}).get(idx)
+        if exact_box is not None:
+            tbl_img = _crop_exact_table_box(Path(p_path), crop_dst, exact_box, orientation_deg=orient_deg)
+        else:
+            tbl_img = crop_table_region(Path(p_path), crop_dst)
+
+        res = server_session.chat_image_stream(
+            img_to_data_url(str(tbl_img)),
+            TABLE_HELPER_PROMPT,
+            max_tokens=TABLE_HELPER_MAX_TOKENS,
+            timeout_s=420,
+        )
+        helper_txt = str((res or {}).get("text") or "").strip()
+        if not helper_txt:
+            reports.append({"pageIndex": idx, "status": "empty_glm"})
+            continue
+
+        orig_pg = orig_pages[idx]
+        repaired_txt, rep_meta = verify_and_repair_table_html(
+            helper_txt,
+            full_page_ocr_text=orig_pg,
+            word_boxes=(word_boxes_by_page or {}).get(idx),
+            orientation_deg=orient_deg,
+            summary_taxable=summary_taxable,
+            invoice_total=invoice_total,
+        )
+        spliced_pg = _inject_repaired_table_html(orig_pg, repaired_txt)
+        if spliced_pg != orig_pg:
+            cand_pages[idx] = spliced_pg
+            changed_pages += 1
+        reports.append({"pageIndex": idx, "status": "verified", **rep_meta})
+
+    if changed_pages == 0:
+        return {
+            "ran": True,
+            "adopted": False,
+            "changed_pages": 0,
+            "page_texts": orig_pages,
+            "verifier_reports": reports,
+            "reason": "no_page_diff",
+        }
+
+    cand_raw = "\n\n<!-- PAGE BREAK -->\n\n".join(cand_pages)
+    cand_canon = parse_document_text_to_canonical(
+        cand_raw,
+        qr_einvoice=qr_einvoice,
+        known_client_gstin=client_gstin,
+        direction_hint=direction,
+        qr_upi_meta=qr_upi_meta,
+    )
+    cand_audit = audit_invoice_math(cand_canon)
+    cand_fit = math_fitness(cand_canon)
+    cand_rows = len(cand_canon.get("rows") or [])
+
+    base_bal = bool(base_audit.get("fully_balanced"))
+    cand_bal = bool(cand_audit.get("fully_balanced"))
+    adopt = bool(
+        cand_rows > 0
+        and (
+            cand_fit >= base_fit
+            or (cand_bal and not base_bal)
+            or (base_rows == 0 and cand_rows > 0)
+        )
+    )
+    return {
+        "ran": True,
+        "adopted": adopt,
+        "changed_pages": changed_pages if adopt else 0,
+        "page_texts": cand_pages if adopt else orig_pages,
+        "verifier_reports": reports,
+        "base_fit": base_fit,
+        "cand_fit": cand_fit,
+        "base_rows": base_rows,
+        "cand_rows": cand_rows,
+        "reason": "adopted_primary" if adopt else "kept_lighton_base",
+    }
+
+
 def apply_table_helper_to_worker_payload(
     wo: Dict[str, Any],
     *,
@@ -2057,12 +2236,16 @@ def apply_table_helper_to_worker_payload(
     server_session: Optional[Any] = None,
     table_helper_model: Optional[Path] = None,
     table_helper_mmproj: Optional[Path] = None,
+    primary_mode: bool = False,
+    table_crop_boxes: Optional[Dict[int, Tuple[float, float, float, float]]] = None,
+    word_boxes_by_page: Optional[Dict[int, List[Dict[str, Any]]]] = None,
+    orientation_by_page: Optional[Dict[int, int]] = None,
 ) -> Dict[str, Any]:
-    """Run GLM-OCR as an auxiliary table helper, splice clean table HTML back, and adopt strictly on math_fitness gain."""
+    """Run GLM-OCR as primary or auxiliary table analyzer, verify via spatial OCR, splice HTML, and adopt on math gain."""
     raw_orig = str(wo.get("rawOcrText") or "")
     base_audit = wo.get("audit") or {}
     base_canon = wo.get("canonical") or {}
-    if not should_attempt_table_helper(base_audit, raw_orig, base_canon):
+    if (not primary_mode) and (not should_attempt_table_helper(base_audit, raw_orig, base_canon)):
         return {"improved": False, "skipped": True, "reason": "not_needed"}
 
     p2_paths = [Path(str(p)) for p in (wo.get("preprocessedImages") or []) if str(p).strip() and Path(str(p)).is_file()]
@@ -2128,7 +2311,12 @@ def apply_table_helper_to_worker_payload(
         prep_dir = Path(work_dir) / "preprocessed"
         for idx in target_indices:
             crop_dst = prep_dir / f"{p2_paths[idx].stem}_table_crop.png"
-            tbl_img = crop_table_region(p2_paths[idx], crop_dst)
+            orient_deg = int((orientation_by_page or {}).get(idx, 0) or 0)
+            exact_box = (table_crop_boxes or {}).get(idx)
+            if exact_box is not None:
+                tbl_img = _crop_exact_table_box(p2_paths[idx], crop_dst, exact_box, orientation_deg=orient_deg)
+            else:
+                tbl_img = crop_table_region(p2_paths[idx], crop_dst)
             res = sess.chat_image_stream(
                 img_to_data_url(str(tbl_img)),
                 TABLE_HELPER_PROMPT,
@@ -2139,7 +2327,15 @@ def apply_table_helper_to_worker_payload(
             if not helper_txt:
                 continue
             orig_pg = pages[idx] if idx < len(pages) else ""
-            spliced_pg = splice_table_helper_html(orig_pg, helper_txt)
+            repaired_txt, _rep_meta = verify_and_repair_table_html(
+                helper_txt,
+                full_page_ocr_text=orig_pg,
+                word_boxes=(word_boxes_by_page or {}).get(idx),
+                orientation_deg=orient_deg,
+                summary_taxable=float(base_canon.get("taxableTotal") or 0.0),
+                invoice_total=float(base_canon.get("invoiceTotal") or 0.0),
+            )
+            spliced_pg = _inject_repaired_table_html(orig_pg, repaired_txt)
             if spliced_pg != orig_pg:
                 pages[idx] = spliced_pg
                 changed_pages += 1
@@ -2177,9 +2373,12 @@ def apply_table_helper_to_worker_payload(
 
         base_fit = math_fitness(base_canon)
         cand_fit = math_fitness(cand_canon)
+        cand_rows = len(cand_canon.get("rows") or [])
+        base_rows = len(base_canon.get("rows") or [])
         improved = bool(
             cand_fit > base_fit
             or (cand_audit.get("fully_balanced") and not base_audit.get("fully_balanced"))
+            or (primary_mode and cand_rows > 0 and (cand_fit >= base_fit or base_rows == 0))
         )
         if not improved:
             return {"improved": False, "skipped": False, "reason": "no_math_gain"}

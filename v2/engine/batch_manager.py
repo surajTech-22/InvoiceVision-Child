@@ -49,11 +49,13 @@ from hybrid_merger import (
     img_to_data_url,
     is_partial_continuation_payload,
     resolve_table_helper_model_paths,
+    run_primary_table_analyzer_on_pages,
     should_attempt_stage25_text_ai,
     should_attempt_table_helper,
 )
 from preprocess import configure_isolated_paddlex, crop_footer_strip, crop_vertical_band, orient_image_upright, preprocess_pages_p2, render_input_to_images
 from qr_decode import decode_qr_from_image
+from region_locator import build_document_line_index, locate_agent_regions
 from supplier_memory import apply_supplier_memory
 
 LIGHTON_PROMPT = "Extract all text and tables from this invoice accurately."
@@ -132,21 +134,25 @@ class ManagerAgent:
         self.tracker = InvoiceStageTracker(progress_cb=progress_cb)
         self._prep_job_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="PrepJob")
         self._prep_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="PrepQRChild")
-        self._ocr_job_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="OCRJob")
+        self._ocr_job_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="OCRJob")
+        self._table_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="TableAnalyzer")
         self._cache_ocr_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="CacheOCRJob")
         self._ocr_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="VisualOCRChild")
         self.pool = ThreadPoolExecutor(max_workers=max(2, subagent_workers), thread_name_prefix="SubAgent")
         self._audit_pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="AuditChild")
+        self._handoff_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="FinalHandoff")
         self._ocr_slot_sem = threading.Semaphore(1)
-        # Serializes each bill from Visual OCR -> Audit -> Warm Stage-2 Qwen so the next bill starts OCR immediately after.
-        self._bill_pipeline_sem = threading.Semaphore(1)
+        self._table_slot_sem = threading.Semaphore(1)
         self._infer_lock = threading.Lock()
         self._infer_cond = threading.Condition(self._infer_lock)
         self._active_ocr_slots = 0
+        self._active_table_slots = 0
         self._qwen_active = False
+        self._qwen_waiters = 0
 
         self._q_prep: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
         self._q_ocr: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
+        self._q_table: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
         self._q_dispatch: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
         self._q_audit: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
         self._q_handoff: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
@@ -166,6 +172,7 @@ class ManagerAgent:
         self._threads = [
             threading.Thread(target=self._run_prep_stage, name="PrepQRStage", daemon=True),
             threading.Thread(target=self._run_visual_ocr_stage, name="VisualOCRStage", daemon=True),
+            threading.Thread(target=self._run_table_stage, name="TableAnalyzerStage", daemon=True),
             threading.Thread(target=self._run_dispatch_stage, name="CategoryDispatchStage", daemon=True),
             threading.Thread(target=self._run_audit_stage, name="AuditorAgent", daemon=True),
             threading.Thread(target=self._run_handoff_stage, name="FinalHandoffAgent", daemon=True),
@@ -190,11 +197,21 @@ class ManagerAgent:
     def shutdown(self) -> None:
         with self._active_lock:
             self._stopped = True
-        for q in (self._q_prep, self._q_ocr, self._q_dispatch, self._q_audit, self._q_handoff):
+        for q in (self._q_prep, self._q_ocr, self._q_table, self._q_dispatch, self._q_audit, self._q_handoff):
             q.put(None)
         for t in self._threads:
             t.join(timeout=15)
-        for p in (self._prep_job_pool, self._prep_pool, self._ocr_job_pool, self._cache_ocr_pool, self._ocr_pool, self.pool, self._audit_pool):
+        for p in (
+            self._prep_job_pool,
+            self._prep_pool,
+            self._ocr_job_pool,
+            self._table_pool,
+            self._cache_ocr_pool,
+            self._ocr_pool,
+            self.pool,
+            self._audit_pool,
+            self._handoff_pool,
+        ):
             p.shutdown(wait=True)
         self._close_ocr_session()
         self._close_text_session()
@@ -323,17 +340,21 @@ class ManagerAgent:
         log_dir: Path,
         fn: Callable[[Any], Any],
     ) -> Any:
-        """Execute table helper strictly inside the single-GPU-slot gate using remote GPU worker when ready or local GGUF."""
-        with self.exclusive_qwen_gate():
-            rcfg = get_remote_gpu_config(self.cache_dir)
-            if rcfg:
-                if not bool((rcfg.get("health") or {}).get("tableHelperReady")):
-                    return {"improved": False, "skipped": True, "reason": "remote_table_helper_not_ready"}
+        """Execute GLM-OCR table analyzer via Dual-Small-Slot co-residency when GPU supports it, else exclusive gate."""
+        rcfg = get_remote_gpu_config(self.cache_dir)
+        if rcfg:
+            health = rcfg.get("health") or {}
+            if not bool(health.get("tableHelperReady")):
+                return {"improved": False, "skipped": True, "reason": "remote_table_helper_not_ready"}
+            coresident = bool(health.get("coResidencyEnabled", True))
+            gate = self._table_helper_inference_slot() if coresident else self.exclusive_qwen_gate()
+            with gate:
                 srv = RemoteLlamaSession(str(rcfg["url"]), role="table_helper", api_key=str(rcfg.get("apiKey") or ""))
                 return fn(srv)
-            th_m, th_mm = resolve_table_helper_model_paths(self.llama_server)
-            if th_m is None or th_mm is None:
-                return {"improved": False, "skipped": True, "reason": "local_table_helper_missing"}
+        th_m, th_mm = resolve_table_helper_model_paths(self.llama_server)
+        if th_m is None or th_mm is None:
+            return {"improved": False, "skipped": True, "reason": "local_table_helper_missing"}
+        with self.exclusive_qwen_gate():
             with LlamaServerSession(
                 str(self.llama_server),
                 str(th_m),
@@ -359,11 +380,7 @@ class ManagerAgent:
                     self._text_session_model = None
 
     def _release_bill_sem(self, pkt: Dict[str, Any]) -> None:
-        if pkt.pop("holds_bill_sem", False):
-            try:
-                self._bill_pipeline_sem.release()
-            except ValueError:
-                pass
+        pkt.pop("holds_bill_sem", None)
 
     def _ocr_cache_path(self, img_sha: str) -> Path:
         return self.ocr_cache_dir / f"{img_sha}.json"
@@ -412,7 +429,7 @@ class ManagerAgent:
     def _lighton_inference_slot(self):
         with self._ocr_slot_sem:
             with self._infer_cond:
-                while self._qwen_active:
+                while self._qwen_active or self._qwen_waiters > 0:
                     self._infer_cond.wait(timeout=0.5)
                 self._active_ocr_slots += 1
             try:
@@ -423,11 +440,29 @@ class ManagerAgent:
                     self._infer_cond.notify_all()
 
     @contextmanager
+    def _table_helper_inference_slot(self):
+        with self._table_slot_sem:
+            with self._infer_cond:
+                while self._qwen_active or self._qwen_waiters > 0:
+                    self._infer_cond.wait(timeout=0.5)
+                self._active_table_slots += 1
+            try:
+                yield
+            finally:
+                with self._infer_cond:
+                    self._active_table_slots = max(0, self._active_table_slots - 1)
+                    self._infer_cond.notify_all()
+
+    @contextmanager
     def exclusive_qwen_gate(self):
         with self._infer_cond:
-            while self._qwen_active or self._active_ocr_slots > 0:
-                self._infer_cond.wait(timeout=0.5)
-            self._qwen_active = True
+            self._qwen_waiters += 1
+            try:
+                while self._qwen_active or self._active_ocr_slots > 0 or self._active_table_slots > 0:
+                    self._infer_cond.wait(timeout=0.5)
+                self._qwen_active = True
+            finally:
+                self._qwen_waiters = max(0, self._qwen_waiters - 1)
         try:
             yield
         finally:
@@ -490,6 +525,19 @@ class ManagerAgent:
                 p2_paths = [Path(str(r["p2_path"])) for r in prep_records]
 
             qr_info = fut_qr.result()
+            doc_index: Optional[Dict[str, Any]] = None
+            try:
+                t_idx = time.perf_counter()
+                doc_index = build_document_line_index(p2_paths, canonical={}, cache_dir=self.cache_dir)
+                self.tracker.record_child_agent(
+                    job.invoice_id,
+                    "PREP_QR",
+                    "doc_line_index_child",
+                    (time.perf_counter() - t_idx) * 1000.0,
+                    detail={"pages": len(p2_paths), "tables": len((doc_index or {}).get("tableCropBoxes") or {})},
+                )
+            except Exception:
+                doc_index = None
             job.source_sha256 = src_meta
             pkt.update(
                 {
@@ -498,6 +546,7 @@ class ManagerAgent:
                     "p2_paths": p2_paths,
                     "page_shas": page_shas,
                     "qr_info": qr_info,
+                    "document_index": doc_index,
                     "all_cached_ready": all_cached_ready,
                 }
             )
@@ -626,9 +675,6 @@ class ManagerAgent:
 
     def _ocr_one_job(self, pkt: Dict[str, Any]) -> None:
         job: BatchJob = pkt["job"]
-        if not pkt.get("all_cached_ready"):
-            self._bill_pipeline_sem.acquire()
-            pkt["holds_bill_sem"] = True
         try:
             self.tracker.transition(job.invoice_id, "VISUAL_OCR")
             p2_paths: List[Path] = pkt["p2_paths"]
@@ -680,10 +726,11 @@ class ManagerAgent:
                     "ocr_truncated": ocr_truncated,
                     "finish_reasons": finish_reasons,
                     "cache_hit": all_cached,
+                    "has_cached_override": cached_override is not None,
                 }
             )
             self.tracker.transition(job.invoice_id, "VISUAL_OCR", {"cacheHit": all_cached})
-            self._q_dispatch.put(pkt)
+            self._q_table.put(pkt)
         except Exception as ex:
             self._mark_job_failed(pkt, f"Stage2 VisualOCR error: {ex}")
 
@@ -694,6 +741,122 @@ class ManagerAgent:
                 break
             target_pool = self._cache_ocr_pool if pkt.get("all_cached_ready") else self._ocr_job_pool
             target_pool.submit(self._ocr_one_job, pkt)
+
+    # ---------------- Stage 2B/2C: Primary GLM-OCR Table Analyzer + OCR Cross-Verifier ----------------
+    def _table_one_job(self, pkt: Dict[str, Any]) -> None:
+        job: BatchJob = pkt["job"]
+        try:
+            pkt.setdefault("table_analyzer_ran", False)
+            pkt.setdefault("table_verifier_reports", [])
+            page_texts: List[str] = list(pkt.get("page_texts") or [])
+            p2_paths: List[Path] = list(pkt.get("p2_paths") or [])
+            page_shas: List[str] = [str(s) for s in (pkt.get("page_shas") or []) if s]
+            has_override = bool(pkt.get("has_cached_override"))
+            if (
+                job.mode in ("auto", "hybrid")
+                and not has_override
+                and p2_paths
+                and page_texts
+                and any(str(t or "").strip() for t in page_texts)
+            ):
+                sidecar_path: Optional[Path] = None
+                if len(page_shas) == len(p2_paths) and page_shas:
+                    tbl_key = hashlib.sha256(("|".join(page_shas)).encode("utf-8")).hexdigest()[:24]
+                    sidecar_path = self.ocr_cache_dir / f"{tbl_key}_tbl_v2106.json"
+                if pkt.get("cache_hit") and sidecar_path is not None and sidecar_path.is_file():
+                    try:
+                        sc = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                        sc_pages = sc.get("page_texts")
+                        if isinstance(sc_pages, list) and len(sc_pages) == len(page_texts):
+                            pkt["page_texts"] = [str(x or "") for x in sc_pages]
+                            pkt["combined_ocr"] = "\n\n<!-- PAGE BREAK -->\n\n".join(pkt["page_texts"])
+                            pkt["table_verifier_reports"] = list(sc.get("verifier_reports") or [])
+                            pkt["table_analyzer_ran"] = True
+                            self.tracker.record_child_agent(
+                                job.invoice_id,
+                                "TABLE_ANALYZER",
+                                "glm_primary_table_cache",
+                                0.0,
+                                detail={"cacheHit": True, "adopted": True},
+                            )
+                            self._q_dispatch.put(pkt)
+                            return
+                    except Exception:
+                        pass
+
+                rcfg = get_remote_gpu_config(self.cache_dir)
+                gpu_th_ready = bool(rcfg and (rcfg.get("health") or {}).get("tableHelperReady"))
+                cpu_primary = os.environ.get("IV_CPU_PRIMARY_TABLE", "") == "1"
+                if gpu_th_ready or cpu_primary:
+                    t0 = time.perf_counter()
+                    self.tracker.transition(job.invoice_id, "TABLE_ANALYZER")
+                    doc_idx = pkt.get("document_index") or {}
+                    qr_info = pkt.get("qr_info") or {}
+                    log_dir = Path(job.work_dir) / "logs"
+                    th_res = self._run_table_helper_or_remote(
+                        log_dir,
+                        lambda srv: run_primary_table_analyzer_on_pages(
+                            p2_paths=p2_paths,
+                            page_texts=page_texts,
+                            work_dir=Path(job.work_dir),
+                            server_session=srv,
+                            table_crop_boxes=doc_idx.get("tableCropBoxes"),
+                            word_boxes_by_page=doc_idx.get("wordBoxesByPage"),
+                            orientation_by_page=doc_idx.get("orientationByPage"),
+                            client_gstin=job.client_gstin,
+                            direction=job.direction,
+                            qr_einvoice=qr_info.get("einvoice"),
+                            qr_upi_meta=qr_info.get("upi"),
+                        ),
+                    )
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    if isinstance(th_res, dict) and th_res.get("ran"):
+                        pkt["table_analyzer_ran"] = True
+                        pkt["table_verifier_reports"] = list(th_res.get("verifier_reports") or [])
+                        if th_res.get("adopted") and isinstance(th_res.get("page_texts"), list):
+                            pkt["page_texts"] = th_res["page_texts"]
+                            pkt["combined_ocr"] = "\n\n<!-- PAGE BREAK -->\n\n".join(th_res["page_texts"])
+                            if sidecar_path is not None:
+                                try:
+                                    sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+                                    tmp_sc = sidecar_path.with_suffix(".tmp")
+                                    tmp_sc.write_text(
+                                        json.dumps(
+                                            {
+                                                "page_texts": th_res["page_texts"],
+                                                "verifier_reports": pkt["table_verifier_reports"],
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                        encoding="utf-8",
+                                    )
+                                    os.replace(tmp_sc, sidecar_path)
+                                except Exception:
+                                    pass
+                        self.tracker.record_child_agent(
+                            job.invoice_id,
+                            "TABLE_ANALYZER",
+                            "glm_primary_table_child",
+                            elapsed_ms,
+                            detail={
+                                "adopted": bool(th_res.get("adopted")),
+                                "changedPages": int(th_res.get("changed_pages") or 0),
+                                "reason": str(th_res.get("reason") or ""),
+                            },
+                        )
+            self._q_dispatch.put(pkt)
+        except Exception as ex:
+            # Table analyzer failure must never drop the bill; degrade cleanly to LightOnOCR text
+            pkt["table_analyzer_ran"] = False
+            pkt["table_analyzer_error"] = str(ex)
+            self._q_dispatch.put(pkt)
+
+    def _run_table_stage(self) -> None:
+        while True:
+            pkt = self._q_table.get()
+            if pkt is None:
+                break
+            self._table_pool.submit(self._table_one_job, pkt)
 
     # ---------------- Stage 3: Dynamic Category Dispatcher + Reusable Sub-Agent Pool ----------------
     def _run_category_wave(self, ctx: InvoiceWorkContext, categories: List[str], directives: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
@@ -747,6 +910,7 @@ class ManagerAgent:
                     client_gstin=job.client_gstin,
                     direction=job.direction,
                     memory_db=job.memory_db,
+                    document_index=pkt.get("document_index"),
                 )
                 initialize_base_parse(ctx)
                 categories = discover_bill_categories(ctx)
@@ -1021,169 +1185,201 @@ class ManagerAgent:
                 self._mark_job_failed(pkt, f"Stage4 Auditor error: {ex}")
 
     # ---------------- Stage 5: Dedicated Continuous FinalHandoffAgent ----------------
-    def _run_handoff_stage(self) -> None:
-        while True:
-            pkt = self._q_handoff.get()
-            if pkt is None:
-                break
-            job: BatchJob = pkt["job"]
-            ctx: InvoiceWorkContext = pkt["ctx"]
-            try:
-                self.tracker.transition(job.invoice_id, "FINAL_HANDOFF")
-                canon = dict(ctx.canonical)
-                canon.pop("_audit", None)
-                enforce_post_extraction_ground_rules(
-                    canon,
-                    raw_text=ctx.raw_ocr_text or "",
-                    known_client_gstin=job.client_gstin,
-                    direction_hint=job.direction,
-                    memory_db=str(job.memory_db or ""),
-                )
-                audit = audit_invoice_math(
-                    canon,
-                    raw_text=ctx.raw_ocr_text or "",
-                    qr_einvoice=(pkt.get("qr_info") or {}).get("einvoice"),
-                    known_client_gstin=job.client_gstin,
-                    direction_hint=job.direction,
-                )
-                canon.pop("_audit", None)
-                raw_tables = list(canon.pop("rawTablesHtml", []) or [])
+    def _handoff_one_job(self, pkt: Dict[str, Any]) -> None:
+        job: BatchJob = pkt["job"]
+        ctx: InvoiceWorkContext = pkt["ctx"]
+        try:
+            self.tracker.transition(job.invoice_id, "FINAL_HANDOFF")
+            canon = dict(ctx.canonical)
+            canon.pop("_audit", None)
+            enforce_post_extraction_ground_rules(
+                canon,
+                raw_text=ctx.raw_ocr_text or "",
+                known_client_gstin=job.client_gstin,
+                direction_hint=job.direction,
+                memory_db=str(job.memory_db or ""),
+            )
+            audit = audit_invoice_math(
+                canon,
+                raw_text=ctx.raw_ocr_text or "",
+                qr_einvoice=(pkt.get("qr_info") or {}).get("einvoice"),
+                known_client_gstin=job.client_gstin,
+                direction_hint=job.direction,
+            )
+            canon.pop("_audit", None)
+            raw_tables = list(canon.pop("rawTablesHtml", []) or [])
 
-                memory_meta: Dict[str, Any] = {
-                    "profileFound": False,
-                    "gstin": "",
-                    "canonicalName": "",
-                    "confirmedCount": 0,
-                    "preferredDirection": "",
-                    "preferredRecognitionMode": "",
-                    "appliedRules": [],
-                }
-                saved_agents: List[str] = []
-                if job.memory_db:
-                    if audit.get("fully_balanced"):
-                        memory_meta = apply_supplier_memory(canon, str(job.memory_db), client_gstin=job.client_gstin)
-                        saved_agents = persist_learned_agent_memories(ctx)
-                        try:
-                            from ai_self_learning import synthesize_and_save_layout_rule
-
-                            sl_res = synthesize_and_save_layout_rule(
-                                str(job.memory_db),
-                                ctx.raw_ocr_text or "",
-                                None,
-                                {**canon, "_audit": audit},
-                                source="auto_verified_batch",
-                                client_gstin=job.client_gstin,
-                            )
-                            if sl_res.get("saved"):
-                                memory_meta.setdefault("appliedRules", []).append(f"Indexed layout exemplar ({sl_res.get('layoutHash', '')})")
-                        except Exception:
-                            pass
-                    else:
-                        memory_meta["skippedReason"] = "audit_not_balanced"
-
-                elapsed = round(time.perf_counter() - float(pkt["started"]), 2)
-                engine_tag = "LightOnOCR-2-1B-P2-Cached" if pkt.get("cache_hit") else "LightOnOCR-2-1B-P2"
-                snap = self.tracker.snapshot(job.invoice_id)
-                audit_children = pkt.get("audit_children") or []
-                trace = {
-                    "invoiceId": job.invoice_id,
-                    "dispatchedCategories": pkt.get("categories", []),
-                    "categoryAgentCount": len(pkt.get("categories", [])),
-                    "auditAgentCount": len(audit_children),
-                    "auditChildAgents": audit_children,
-                    "stageChildAgents": snap.get("stageChildAgents", {}),
-                    "llamaParallelSlots": self.llama_parallel,
-                    "passCount": ctx.pass_no,
-                    "cacheHit": bool(pkt.get("cache_hit")),
-                    "finishReasons": pkt.get("finish_reasons", []),
-                    "savedAgentMemories": saved_agents,
-                    "agentNotes": ctx.agent_notes,
-                    "agentWarnings": [],
-                    "peerMessages": self.bus.trace_for_invoice(job.invoice_id),
-                    "stageHistory": snap.get("stageHistory", []),
-                }
-
-                payload = {
-                    "schema": "AAH-INVOICEVISION-WORKER-V1",
-                    "engineUsed": engine_tag,
-                    "elapsedSec": elapsed,
-                    "preprocessing": pkt["prep_records"],
-                    "preprocessedImages": [str(p) for p in pkt["p2_paths"]],
-                    "renderedPageImages": [str(p) for p in pkt["raw_pages"]],
-                    "qrInfo": pkt["qr_info"],
-                    "sourceFiles": job.source_sha256,
-                    "canonical": canon,
-                    "audit": audit,
-                    "supplierMemory": memory_meta,
-                    "rawOcrText": ctx.raw_ocr_text,
-                    "rawTablesHtml": raw_tables,
-                    "agentPipelineTrace": trace,
-                }
-
-                work_dir = Path(job.work_dir)
-                log_dir = work_dir / "logs"
-                cur_audit = payload.get("audit") or {}
-                if (
-                    job.mode in ("auto", "hybrid")
-                    and str(ctx.raw_ocr_text or "").strip()
-                    and not is_partial_continuation_payload(payload)
-                    and should_attempt_table_helper(cur_audit, str(ctx.raw_ocr_text or ""), payload.get("canonical"))
-                ):
+            memory_meta: Dict[str, Any] = {
+                "profileFound": False,
+                "gstin": "",
+                "canonicalName": "",
+                "confirmedCount": 0,
+                "preferredDirection": "",
+                "preferredRecognitionMode": "",
+                "appliedRules": [],
+            }
+            saved_agents: List[str] = []
+            if job.memory_db:
+                if audit.get("fully_balanced"):
+                    memory_meta = apply_supplier_memory(canon, str(job.memory_db), client_gstin=job.client_gstin)
+                    saved_agents = persist_learned_agent_memories(ctx)
                     try:
-                        th_res = self._run_table_helper_or_remote(
+                        from ai_self_learning import synthesize_and_save_layout_rule
+
+                        sl_res = synthesize_and_save_layout_rule(
+                            str(job.memory_db),
+                            ctx.raw_ocr_text or "",
+                            None,
+                            {**canon, "_audit": audit},
+                            source="auto_verified_batch",
+                            client_gstin=job.client_gstin,
+                        )
+                        if sl_res.get("saved"):
+                            memory_meta.setdefault("appliedRules", []).append(f"Indexed layout exemplar ({sl_res.get('layoutHash', '')})")
+                    except Exception:
+                        pass
+                else:
+                    memory_meta["skippedReason"] = "audit_not_balanced"
+
+            elapsed = round(time.perf_counter() - float(pkt["started"]), 2)
+            engine_tag = "LightOnOCR-2-1B-P2-Cached" if pkt.get("cache_hit") else "LightOnOCR-2-1B-P2"
+            snap = self.tracker.snapshot(job.invoice_id)
+            audit_children = pkt.get("audit_children") or []
+            trace = {
+                "invoiceId": job.invoice_id,
+                "dispatchedCategories": pkt.get("categories", []),
+                "categoryAgentCount": len(pkt.get("categories", [])),
+                "auditAgentCount": len(audit_children),
+                "auditChildAgents": audit_children,
+                "stageChildAgents": snap.get("stageChildAgents", {}),
+                "llamaParallelSlots": self.llama_parallel,
+                "passCount": ctx.pass_no,
+                "cacheHit": bool(pkt.get("cache_hit")),
+                "tableAnalyzerRan": bool(pkt.get("table_analyzer_ran")),
+                "tableVerifierReports": pkt.get("table_verifier_reports") or [],
+                "finishReasons": pkt.get("finish_reasons", []),
+                "savedAgentMemories": saved_agents,
+                "agentNotes": ctx.agent_notes,
+                "agentWarnings": [],
+                "peerMessages": self.bus.trace_for_invoice(job.invoice_id),
+                "stageHistory": snap.get("stageHistory", []),
+            }
+
+            payload = {
+                "schema": "AAH-INVOICEVISION-WORKER-V1",
+                "engineUsed": engine_tag,
+                "elapsedSec": elapsed,
+                "preprocessing": pkt["prep_records"],
+                "preprocessedImages": [str(p) for p in pkt["p2_paths"]],
+                "renderedPageImages": [str(p) for p in pkt["raw_pages"]],
+                "qrInfo": pkt["qr_info"],
+                "sourceFiles": job.source_sha256,
+                "canonical": canon,
+                "audit": audit,
+                "supplierMemory": memory_meta,
+                "rawOcrText": ctx.raw_ocr_text,
+                "rawTablesHtml": raw_tables,
+                "agentPipelineTrace": trace,
+            }
+
+            work_dir = Path(job.work_dir)
+            log_dir = work_dir / "logs"
+            cur_audit = payload.get("audit") or {}
+            doc_idx = pkt.get("document_index") or {}
+            if (
+                job.mode in ("auto", "hybrid")
+                and not pkt.get("table_analyzer_ran")
+                and str(ctx.raw_ocr_text or "").strip()
+                and not is_partial_continuation_payload(payload)
+                and should_attempt_table_helper(cur_audit, str(ctx.raw_ocr_text or ""), payload.get("canonical"))
+            ):
+                try:
+                    th_res = self._run_table_helper_or_remote(
+                        log_dir,
+                        lambda srv_th: apply_table_helper_to_worker_payload(
+                            payload,
+                            llama_server=self.llama_server,
+                            work_dir=work_dir,
+                            client_gstin=job.client_gstin,
+                            direction=job.direction,
+                            memory_db=str(job.memory_db or ""),
+                            threads=self.threads,
+                            cache_dir=self.cache_dir,
+                            server_session=srv_th,
+                            table_crop_boxes=doc_idx.get("tableCropBoxes"),
+                            word_boxes_by_page=doc_idx.get("wordBoxesByPage"),
+                            orientation_by_page=doc_idx.get("orientationByPage"),
+                        ),
+                    )
+                    if isinstance(th_res, dict) and th_res.get("improved"):
+                        ctx.raw_ocr_text = str(payload.get("rawOcrText") or ctx.raw_ocr_text)
+                except Exception as th_ex:
+                    trace["agentWarnings"].append(f"TableHelper skipped: {type(th_ex).__name__}: {th_ex}")
+
+            eff_text_model = job.text_model or self.default_text_model
+            eff_qwen_mmproj = job.qwen_mmproj or self.qwen_mmproj
+            if (
+                eff_text_model is not None
+                and eff_text_model.is_file()
+                and str(ctx.raw_ocr_text or "").strip()
+                and not is_partial_continuation_payload(payload)
+            ):
+                cur_audit = payload.get("audit") or {}
+                reg = classify_disagreement_regions(cur_audit, payload.get("canonical"), str(ctx.raw_ocr_text or ""))
+                if job.mode in ("auto", "hybrid") and (reg.get("header") or reg.get("footer")):
+                    try:
+                        reg_res = self._run_text_or_remote(
+                            eff_text_model,
                             log_dir,
-                            lambda srv_th: apply_table_helper_to_worker_payload(
+                            lambda srv_reg: apply_targeted_region_reocr_to_worker_payload(
                                 payload,
                                 llama_server=self.llama_server,
+                                qwen_model=eff_text_model,
+                                qwen_mmproj=eff_qwen_mmproj,
                                 work_dir=work_dir,
                                 client_gstin=job.client_gstin,
                                 direction=job.direction,
                                 memory_db=str(job.memory_db or ""),
                                 threads=self.threads,
                                 cache_dir=self.cache_dir,
-                                server_session=srv_th,
+                                server_session=srv_reg,
                             ),
+                            mmproj_path=eff_qwen_mmproj,
                         )
-                        if isinstance(th_res, dict) and th_res.get("improved"):
+                        if isinstance(reg_res, dict) and reg_res.get("improved"):
                             ctx.raw_ocr_text = str(payload.get("rawOcrText") or ctx.raw_ocr_text)
-                    except Exception as th_ex:
-                        trace["agentWarnings"].append(f"TableHelper skipped: {type(th_ex).__name__}: {th_ex}")
+                    except Exception as reg_ex:
+                        trace["agentWarnings"].append(f"Targeted RegionReOCR skipped: {type(reg_ex).__name__}: {reg_ex}")
 
-                eff_text_model = job.text_model or self.default_text_model
-                eff_qwen_mmproj = job.qwen_mmproj or self.qwen_mmproj
-                if (
-                    eff_text_model is not None
-                    and eff_text_model.is_file()
-                    and str(ctx.raw_ocr_text or "").strip()
-                    and not is_partial_continuation_payload(payload)
-                ):
-                    cur_audit = payload.get("audit") or {}
-                    reg = classify_disagreement_regions(cur_audit, payload.get("canonical"), str(ctx.raw_ocr_text or ""))
-                    if job.mode in ("auto", "hybrid") and (reg.get("header") or reg.get("footer")):
-                        try:
-                            reg_res = self._run_text_or_remote(
-                                eff_text_model,
-                                log_dir,
-                                lambda srv_reg: apply_targeted_region_reocr_to_worker_payload(
-                                    payload,
-                                    llama_server=self.llama_server,
-                                    qwen_model=eff_text_model,
-                                    qwen_mmproj=eff_qwen_mmproj,
-                                    work_dir=work_dir,
-                                    client_gstin=job.client_gstin,
-                                    direction=job.direction,
-                                    memory_db=str(job.memory_db or ""),
-                                    threads=self.threads,
-                                    cache_dir=self.cache_dir,
-                                    server_session=srv_reg,
-                                ),
+                cur_audit = payload.get("audit") or {}
+                need_esc = (
+                    not cur_audit.get("fully_balanced")
+                    or int(cur_audit.get("row_count") or 0) == 0
+                    or not cur_audit.get("seller_gstin_valid")
+                    or not cur_audit.get("buyer_gstin_valid")
+                    or bool(cur_audit.get("missing_invoice_date"))
+                )
+                if job.mode == "hybrid" and need_esc and should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical")):
+                    try:
+                        self._run_text_or_remote(
+                            eff_text_model,
+                            log_dir,
+                            lambda srv_txt: apply_text_ai_repair_to_worker_payload(
+                                payload,
+                                llama_server=self.llama_server,
+                                text_model=eff_text_model,
+                                work_dir=work_dir,
+                                client_gstin=job.client_gstin,
+                                direction=job.direction,
+                                memory_db=str(job.memory_db or ""),
+                                threads=self.threads,
+                                server_session=srv_txt,
                                 mmproj_path=eff_qwen_mmproj,
-                            )
-                            if isinstance(reg_res, dict) and reg_res.get("improved"):
-                                ctx.raw_ocr_text = str(payload.get("rawOcrText") or ctx.raw_ocr_text)
-                        except Exception as reg_ex:
-                            trace["agentWarnings"].append(f"Targeted RegionReOCR skipped: {type(reg_ex).__name__}: {reg_ex}")
-
+                            ),
+                            mmproj_path=eff_qwen_mmproj,
+                        )
+                    except Exception as s25_ex:
+                        trace["agentWarnings"].append(f"Stage2.5 TextAI skipped: {type(s25_ex).__name__}: {s25_ex}")
                     cur_audit = payload.get("audit") or {}
                     need_esc = (
                         not cur_audit.get("fully_balanced")
@@ -1192,119 +1388,96 @@ class ManagerAgent:
                         or not cur_audit.get("buyer_gstin_valid")
                         or bool(cur_audit.get("missing_invoice_date"))
                     )
-                    if job.mode == "hybrid" and need_esc and should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical")):
-                        try:
-                            self._run_text_or_remote(
-                                eff_text_model,
-                                log_dir,
-                                lambda srv_txt: apply_text_ai_repair_to_worker_payload(
-                                    payload,
-                                    llama_server=self.llama_server,
-                                    text_model=eff_text_model,
-                                    work_dir=work_dir,
-                                    client_gstin=job.client_gstin,
-                                    direction=job.direction,
-                                    memory_db=str(job.memory_db or ""),
-                                    threads=self.threads,
-                                    server_session=srv_txt,
-                                    mmproj_path=eff_qwen_mmproj,
-                                ),
+
+                # Skip redundant GPU swap on 100% Stage-1-agreed balanced bills; only swap when needs_ai_crosscheck is True.
+                two_stg = cur_audit.get("two_stage_verification") or {}
+                if (
+                    not two_stg.get("stage2AiCrossChecked")
+                    and not (job.mode == "hybrid" and need_esc)
+                    and (job.mode == "qwen" or bool(cur_audit.get("needs_ai_crosscheck")))
+                ):
+                    try:
+                        self._run_text_or_remote(
+                            eff_text_model,
+                            log_dir,
+                            lambda srv_txt: apply_two_stage_cross_verify_to_worker_payload(
+                                payload,
+                                llama_server=self.llama_server,
+                                text_model=eff_text_model,
+                                work_dir=work_dir,
+                                client_gstin=job.client_gstin,
+                                direction=job.direction,
+                                memory_db=str(job.memory_db or ""),
+                                threads=self.threads,
+                                server_session=srv_txt,
                                 mmproj_path=eff_qwen_mmproj,
-                            )
-                        except Exception as s25_ex:
-                            trace["agentWarnings"].append(f"Stage2.5 TextAI skipped: {type(s25_ex).__name__}: {s25_ex}")
-                        cur_audit = payload.get("audit") or {}
-                        need_esc = (
-                            not cur_audit.get("fully_balanced")
-                            or int(cur_audit.get("row_count") or 0) == 0
-                            or not cur_audit.get("seller_gstin_valid")
-                            or not cur_audit.get("buyer_gstin_valid")
-                            or bool(cur_audit.get("missing_invoice_date"))
+                            ),
+                            mmproj_path=eff_qwen_mmproj,
                         )
-
-                    # Skip redundant GPU swap on 100% Stage-1-agreed balanced bills; only swap when needs_ai_crosscheck is True.
-                    two_stg = cur_audit.get("two_stage_verification") or {}
-                    if (
-                        not two_stg.get("stage2AiCrossChecked")
-                        and not (job.mode == "hybrid" and need_esc)
-                        and (job.mode == "qwen" or bool(cur_audit.get("needs_ai_crosscheck")))
-                    ):
-                        try:
-                            self._run_text_or_remote(
-                                eff_text_model,
-                                log_dir,
-                                lambda srv_txt: apply_two_stage_cross_verify_to_worker_payload(
-                                    payload,
-                                    llama_server=self.llama_server,
-                                    text_model=eff_text_model,
-                                    work_dir=work_dir,
-                                    client_gstin=job.client_gstin,
-                                    direction=job.direction,
-                                    memory_db=str(job.memory_db or ""),
-                                    threads=self.threads,
-                                    server_session=srv_txt,
-                                    mmproj_path=eff_qwen_mmproj,
-                                ),
-                                mmproj_path=eff_qwen_mmproj,
-                            )
-                        except Exception as s2_ex:
-                            trace["agentWarnings"].append(f"Stage2 CrossVerify skipped: {type(s2_ex).__name__}: {s2_ex}")
-                    elif not two_stg.get("stage2AiCrossChecked") and cur_audit.get("fully_balanced") and not cur_audit.get("needs_ai_crosscheck"):
-                        fast_s2 = {
-                            "enabled": True,
-                            "stage1AuditCrossVerified": True,
-                            "stage1Passed": True,
-                            "stage2AiCrossChecked": False,
-                            "stage2Model": eff_text_model.name,
-                            "stage2Method": "stage1_unanimous_fast_pass",
-                            "agreed": True,
-                            "correctionsApplied": [],
-                            "aiNotes": "Stage 1 Audit and LightOnOCR 100% balanced and agreed; skipped redundant GPU swap.",
-                            "suspectFieldsRemaining": [],
-                            "elapsedSec": 0.0,
-                        }
-                        cur_audit["two_stage_verification"] = fast_s2
-                        if isinstance(trace, dict):
-                            trace["twoStageVerification"] = fast_s2
-
-                try:
-                    from region_locator import locate_agent_regions
-
-                    img_list = [str(p) for p in (pkt.get("p2_paths") or pkt.get("raw_pages") or [])]
-                    payload["agentRegions"] = locate_agent_regions(
-                        img_list,
-                        payload.get("canonical") or {},
-                        audit=payload.get("audit") or {},
-                        agent_notes=ctx.agent_notes,
-                        qr_info=pkt.get("qr_info") or {},
-                        cache_dir=self.cache_dir,
-                        audit_child_agents=audit_children,
-                        engine_used=str(payload.get("engineUsed") or ""),
-                        pipeline_trace=trace,
-                        supplier_memory=payload.get("supplierMemory"),
-                    )
-                except Exception as rl_ex:
-                    payload.setdefault("agentRegions", [])
+                    except Exception as s2_ex:
+                        trace["agentWarnings"].append(f"Stage2 CrossVerify skipped: {type(s2_ex).__name__}: {s2_ex}")
+                elif not two_stg.get("stage2AiCrossChecked") and cur_audit.get("fully_balanced") and not cur_audit.get("needs_ai_crosscheck"):
+                    fast_s2 = {
+                        "enabled": True,
+                        "stage1AuditCrossVerified": True,
+                        "stage1Passed": True,
+                        "stage2AiCrossChecked": False,
+                        "stage2Model": eff_text_model.name,
+                        "stage2Method": "stage1_unanimous_fast_pass",
+                        "agreed": True,
+                        "correctionsApplied": [],
+                        "aiNotes": "Stage 1 Audit and LightOnOCR 100% balanced and agreed; skipped redundant GPU swap.",
+                        "suspectFieldsRemaining": [],
+                        "elapsedSec": 0.0,
+                    }
+                    cur_audit["two_stage_verification"] = fast_s2
                     if isinstance(trace, dict):
-                        trace.setdefault("agentWarnings", []).append(f"RegionLocator skipped: {type(rl_ex).__name__}: {rl_ex}")
+                        trace["twoStageVerification"] = fast_s2
 
-                payload["elapsedSec"] = round(time.perf_counter() - float(pkt["started"]), 2)
-                out_path = Path(job.output_path).resolve()
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = out_path.with_suffix(".json.tmp")
-                tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-                os.replace(tmp, out_path)
+            try:
+                img_list = [str(p) for p in (pkt.get("p2_paths") or pkt.get("raw_pages") or [])]
+                payload["agentRegions"] = locate_agent_regions(
+                    img_list,
+                    payload.get("canonical") or {},
+                    audit=payload.get("audit") or {},
+                    agent_notes=ctx.agent_notes,
+                    qr_info=pkt.get("qr_info") or {},
+                    cache_dir=self.cache_dir,
+                    audit_child_agents=audit_children,
+                    engine_used=str(payload.get("engineUsed") or ""),
+                    pipeline_trace=trace,
+                    supplier_memory=payload.get("supplierMemory"),
+                    document_index=pkt.get("document_index"),
+                )
+            except Exception as rl_ex:
+                payload.setdefault("agentRegions", [])
+                if isinstance(trace, dict):
+                    trace.setdefault("agentWarnings", []).append(f"RegionLocator skipped: {type(rl_ex).__name__}: {rl_ex}")
 
-                job.result_payload = payload
-                self._release_bill_sem(pkt)
-                self.tracker.transition(job.invoice_id, "DONE")
-                self.bus.clear_invoice(job.invoice_id)
-                job.done_event.set()
-                with self._active_lock:
-                    self._pending_count = max(0, self._pending_count - 1)
-                    self._all_done_cond.notify_all()
-            except Exception as ex:
-                self._mark_job_failed(pkt, f"Stage5 FinalHandoff error: {ex}")
+            payload["elapsedSec"] = round(time.perf_counter() - float(pkt["started"]), 2)
+            out_path = Path(job.output_path).resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, out_path)
+
+            job.result_payload = payload
+            self._release_bill_sem(pkt)
+            self.tracker.transition(job.invoice_id, "DONE")
+            self.bus.clear_invoice(job.invoice_id)
+            job.done_event.set()
+            with self._active_lock:
+                self._pending_count = max(0, self._pending_count - 1)
+                self._all_done_cond.notify_all()
+        except Exception as ex:
+            self._mark_job_failed(pkt, f"Stage5 FinalHandoff error: {ex}")
+
+    def _run_handoff_stage(self) -> None:
+        while True:
+            pkt = self._q_handoff.get()
+            if pkt is None:
+                break
+            self._handoff_pool.submit(self._handoff_one_job, pkt)
 
 
 def run_batch_jobs(

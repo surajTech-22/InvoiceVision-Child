@@ -675,6 +675,7 @@ def _find_table_header_band(r_boxes: List[Dict[str, Any]]) -> List[Dict[str, Any
     bad_row_norms = _TABLE_FOOTER_REJECT + (
         "taxinvoice", "billto", "billedto", "gstin", "invoiceno", "billno", "materialvalue",
         "statename", "statecode", "buyersstate", "sellersstate", "karnataka", "tumkur", "email",
+        "taxsummary", "hsnsummary", "hsnwisesummary",
     )
 
     candidates = []
@@ -927,6 +928,994 @@ def _build_agent_provenance(
     return extracted_by, sub_agent, child_agent, chain
 
 
+def _cluster_boxes_into_lines(r_boxes: List[Dict[str, Any]], max_v_diff: float = 0.013) -> List[Dict[str, Any]]:
+    """Group reading-space word boxes into sorted horizontal lines."""
+    if not r_boxes:
+        return []
+    ordered = sorted(r_boxes, key=lambda b: (b["vc"], b["u1"]))
+    raw_lines: List[List[Dict[str, Any]]] = []
+    for b in ordered:
+        v_tol = max(max_v_diff, 0.55 * max(0.012, float(b["v2"]) - float(b["v1"])))
+        placed = False
+        for ln in reversed(raw_lines[-6:]):
+            avg_vc = sum(x["vc"] for x in ln) / len(ln)
+            if abs(b["vc"] - avg_vc) <= v_tol:
+                ln.append(b)
+                placed = True
+                break
+        if not placed:
+            raw_lines.append([b])
+
+    lines: List[Dict[str, Any]] = []
+    for ln in raw_lines:
+        ln.sort(key=lambda b: b["u1"])
+        txt = " ".join(str(b.get("text") or "").strip() for b in ln if str(b.get("text") or "").strip())
+        lines.append({
+            "u1": min(b["u1"] for b in ln),
+            "v1": min(b["v1"] for b in ln),
+            "u2": max(b["u2"] for b in ln),
+            "v2": max(b["v2"] for b in ln),
+            "vc": sum(b["vc"] for b in ln) / len(ln),
+            "boxes": ln,
+            "text": txt,
+            "low": txt.lower(),
+            "norm": _norm_alnum(txt),
+        })
+    return lines
+
+
+def _detect_secondary_tax_table_bounds(
+    lines: List[Dict[str, Any]],
+    v_after: float,
+) -> Optional[Tuple[float, float, float, float]]:
+    """Detect separate HSN Tax Summary table printed beneath the main item table (e.g. Sree Vinayaka, Nilgiri, SK)."""
+    hdr_idx: Optional[int] = None
+    for idx, ln in enumerate(lines):
+        if ln["v1"] < v_after:
+            continue
+        low = ln["low"]
+        norm = ln["norm"]
+        has_tax_hdr = (
+            ("hsn" in low or "sac" in low or "rate%" in low or "taxdesc" in norm)
+            and any(k in norm for k in ("taxable", "cgst", "sgst", "igst", "totaltax", "taxamt", "gstamt", "tax%"))
+            and not any(k in norm for k in ("qty", "mrp", "itemname", "itemdesc", "descriptionofgoods", "particulars", "slno", "srno", "sno"))
+        )
+        if has_tax_hdr:
+            hdr_idx = idx
+            break
+        if any(k in norm for k in ("taxsummary", "hsnsummary", "hsnwisesummary", "gstsummary")):
+            hdr_idx = idx
+            break
+
+    if hdr_idx is None:
+        return None
+
+    hdr_ln = lines[hdr_idx]
+    # Narrow horizontal span to the tax-summary columns (exclude unrelated right-column discounts/Signature)
+    tax_col_boxes = [
+        b for b in hdr_ln["boxes"]
+        if any(k in b["norm"] for k in ("hsn", "sac", "tax", "cgst", "sgst", "igst", "rate", "amt", "desc", "value", "summary", "gst"))
+    ] or list(hdr_ln["boxes"])
+    hdr_u_lo = max(0.0, min(b["u1"] for b in tax_col_boxes) - 0.015)
+    hdr_u_hi = min(1.0, max(b["u2"] for b in tax_col_boxes) + 0.015)
+    tbl_boxes: List[Dict[str, Any]] = list(tax_col_boxes)
+    end_stop_re = re.compile(
+        r"\b(?:amount\s*(?:in\s*words|chargeable)|in\s*words\b|tax\s*amount\s*\(in\s*words\)|reverse\s*charge|"
+        r"bank\s*details|declaration|authorised|authorized|terms\s*&|total\s*save\s*bill)\b",
+        re.IGNORECASE,
+    )
+    for ln in lines[hdr_idx + 1:]:
+        if ln["v1"] - max(b["v2"] for b in tbl_boxes) > 0.048:
+            break
+        low = ln["low"]
+        in_col_boxes = [b for b in ln["boxes"] if (hdr_u_lo - 0.008) <= b["uc"] <= (hdr_u_hi + 0.012)]
+        in_col_raw = " ".join(b["low"] for b in in_col_boxes)
+        in_col_txt = " ".join(b["norm"] for b in in_col_boxes)
+        if end_stop_re.search(in_col_raw):
+            break
+        sub_boxes = [
+            b for b in in_col_boxes
+            if not re.search(r"\b(?:net\s*amount|grand\s*total|balance|received|bank\s*name|a/c\s*no|ifsc|signature|total\s*qty|scheme|disc|tcs|bng)\b", b["low"])
+        ]
+        if not sub_boxes:
+            if any(k in in_col_txt for k in ("scheme", "tradedisc", "cashdisc", "tcs")):
+                break
+            if len(tbl_boxes) > len(tax_col_boxes):
+                break
+            continue
+        has_digits = any(re.search(r"\d", b["text"]) for b in sub_boxes)
+        is_subhdr = any(k in in_col_txt for k in ("amt", "rate", "taxable", "cgst", "sgst", "igst", "total", "hsn", "taxdesc"))
+        if not has_digits and not is_subhdr:
+            if len(tbl_boxes) > len(tax_col_boxes):
+                break
+            continue
+        tbl_boxes.extend(sub_boxes)
+        if re.search(r"(?:^|\s)total\s*[\d,]+", in_col_raw) and "total qty" not in in_col_raw:
+            break
+
+    if len(tbl_boxes) <= len(tax_col_boxes):
+        return None
+    return _union_reading_boxes(tbl_boxes, pad_u=0.010, pad_v=0.008)
+
+
+def _find_footer_divider_v(r_boxes: List[Dict[str, Any]], lines: List[Dict[str, Any]], v_hdr_bot: float) -> float:
+    """Locate earliest summary/footer divider below item rows (strictly excluding table headers & item lines)."""
+    candidates: List[float] = []
+    for ln in lines:
+        if ln["v1"] <= v_hdr_bot + 0.020:
+            continue
+        low = ln["low"]
+        norm = ln["norm"]
+        if re.search(
+            r"\b(?:no\.?\s*of\s*items|material\s*value|scheme\s*discount\s*details|total\s*scheme\s*discount|"
+            r"tax\s*summary|tax\s*desc|hsn\s*(?:wise\s*)?summary|output\s*(?:cgst|sgst|igst)|"
+            r"net\s*invoice\s*amount|net\s*amount\s*payable|grand\s*total|sub\s*total|subtotal)\b",
+            low,
+        ):
+            candidates.append(ln["v1"])
+        elif re.match(r"^\s*(?:cgst|sgst|igst)\b(?:\s*@|\s+\d)", low):
+            candidates.append(ln["v1"])
+        elif "netamt" in norm and ln["v1"] > 0.48:
+            candidates.append(ln["v1"])
+    sec_tbl = _detect_secondary_tax_table_bounds(lines, v_hdr_bot + 0.020)
+    if sec_tbl is not None:
+        candidates.append(sec_tbl[1])
+    return min(candidates) if candidates else 0.90
+
+
+def _locate_primary_table_for_index(
+    r_boxes: List[Dict[str, Any]],
+    lines: List[Dict[str, Any]],
+    canonical: Optional[Dict[str, Any]] = None,
+) -> Optional[Tuple[float, float, float, float]]:
+    canon = canonical or {}
+    tbl_uv, v_top, v_bot = _locate_table_band_and_box(r_boxes, canon)
+    hdr_boxes = _find_table_header_band(r_boxes)
+    hdr_bot = max((b["v2"] for b in hdr_boxes), default=(v_top + 0.03 if hdr_boxes else 0.34))
+    hdr_top = min((b["v1"] for b in hdr_boxes), default=v_top)
+
+    div_v = _find_footer_divider_v(r_boxes, lines, hdr_bot)
+    # Include full horizontal header span on table header band (e.g. left S No | HSN Code + right Net Amt)
+    if hdr_boxes:
+        hdr_vc = sum(b["vc"] for b in hdr_boxes) / len(hdr_boxes)
+        for rb in r_boxes:
+            if (min(hdr_top, hdr_vc - 0.024) <= rb["vc"] <= max(hdr_bot, hdr_vc + 0.024)) and 0.01 <= rb["uc"] <= 0.98:
+                if any(k in rb["norm"] for k in ("sno", "slno", "srno", "hsncode", "hsnsac", "hsn", "item", "desc", "mrp", "qty", "rate", "disc", "taxable", "gst", "amt", "netamt")):
+                    if rb not in hdr_boxes and not _box_is_rejected(rb, ("ordertype", "statename", "buyersstate", "sellersstate")):
+                        hdr_boxes.append(rb)
+        hdr_top = min(b["v1"] for b in hdr_boxes)
+        hdr_bot = max(b["v2"] for b in hdr_boxes)
+
+    # Handle creased/failed row extraction (rows == 0) using header + horizontal line geometry
+    if (tbl_uv is None or not (canon.get("rows") or [])) and hdr_boxes:
+        item_band_boxes = list(hdr_boxes)
+        for ln in lines:
+            if ln["v1"] >= hdr_bot - 0.006 and ln["vc"] < div_v - 0.002:
+                has_digit = any(re.search(r"\d", b["text"]) for b in ln["boxes"])
+                if has_digit and not re.search(r"\b(?:state\s*name|buyers\s*state|bill\s*to|order\s*type|tax\s*desc)\b", ln["low"]):
+                    item_band_boxes.extend(ln["boxes"])
+        if len(item_band_boxes) > len(hdr_boxes):
+            return _union_reading_boxes(item_band_boxes, pad_u=0.012, pad_v=0.008)
+        return _union_reading_boxes(hdr_boxes, pad_u=0.012, pad_v=0.008)
+
+    if tbl_uv is not None:
+        clamped_v1 = max(hdr_top - 0.006 if hdr_boxes else tbl_uv[1], tbl_uv[1])
+        clamped_v2 = min(tbl_uv[3], max(clamped_v1 + 0.035, div_v - 0.004))
+        for ln in lines:
+            if ln["v2"] <= hdr_bot + 0.010 and ln["v1"] >= clamped_v1 - 0.012:
+                if any(k in ln["norm"] for k in ("statename", "statecode", "buyersstate", "sellersstate", "billto", "gstinno", "ordertype")):
+                    if not any(k in ln["norm"] for k in ("slno", "srno", "item", "hsn", "description", "mrp", "rate", "qty")):
+                        clamped_v1 = max(clamped_v1, ln["v2"] + 0.003)
+        u_lo = min(tbl_uv[0], min((b["u1"] for b in hdr_boxes), default=tbl_uv[0]))
+        u_hi = max(tbl_uv[2], max((b["u2"] for b in hdr_boxes), default=tbl_uv[2]))
+        if hdr_boxes:
+            row_boxes = [
+                b for b in r_boxes
+                if (clamped_v1 - 0.003) <= b["vc"] <= (clamped_v2 + 0.003)
+                and (u_lo - 0.02) <= b["uc"] <= (u_hi + 0.02)
+                and not _box_is_rejected(b, ("originalfor", "buyerstate", "sellerstate", "ordertype"))
+            ]
+            if row_boxes:
+                return _union_reading_boxes(row_boxes, pad_u=0.010, pad_v=0.007)
+        return (round(u_lo, 4), round(clamped_v1, 4), round(u_hi, 4), round(max(clamped_v1 + 0.03, clamped_v2), 4))
+    return None
+
+
+def build_document_line_index(
+    image_paths: List[str] | List[Path],
+    canonical: Optional[Dict[str, Any]] = None,
+    *,
+    cache_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Scan all pages once with RapidOCR (cached) and build orientation-aware multi-page line/table index."""
+    canon = canonical or {}
+    pages: List[Dict[str, Any]] = []
+    table_crop_boxes: Dict[int, Tuple[float, float, float, float]] = {}
+    word_boxes_by_page: Dict[int, List[Dict[str, Any]]] = {}
+    orientation_by_page: Dict[int, int] = {}
+
+    for p_idx, raw_p in enumerate(image_paths or []):
+        p_path = Path(raw_p) if raw_p else None
+        raw_boxes: List[Dict[str, Any]] = []
+        img_w, img_h = 0, 0
+        if p_path is not None and p_path.is_file():
+            img_w, img_h, raw_boxes = _detect_word_boxes(p_path, cache_dir=cache_dir)
+        orient = _detect_reading_orientation(raw_boxes, canon)
+        orient_deg = _orient_deg(orient)
+        r_boxes = _to_reading_boxes(raw_boxes, orient)
+        lines = _cluster_boxes_into_lines(r_boxes)
+        prim_tbl = _locate_primary_table_for_index(r_boxes, lines, canon)
+        hdr_boxes = _find_table_header_band(r_boxes)
+        hdr_bot = max((b["v2"] for b in hdr_boxes), default=(prim_tbl[1] + 0.03 if prim_tbl else 0.34))
+        sec_tbl = _detect_secondary_tax_table_bounds(lines, hdr_bot + 0.025)
+
+        if prim_tbl is not None:
+            table_crop_boxes[p_idx] = prim_tbl
+        word_boxes_by_page[p_idx] = raw_boxes
+        orientation_by_page[p_idx] = orient_deg
+        pages.append({
+            "pageIndex": p_idx,
+            "imagePath": str(p_path) if p_path else "",
+            "width": img_w,
+            "height": img_h,
+            "orient": orient,
+            "detectedOrientationDeg": orient_deg,
+            "rawBoxes": raw_boxes,
+            "readingBoxes": r_boxes,
+            "lines": lines,
+            "primaryTableBox": prim_tbl,
+            "secondaryTableBox": sec_tbl,
+        })
+
+    return {
+        "pages": pages,
+        "tableCropBoxes": table_crop_boxes,
+        "wordBoxesByPage": word_boxes_by_page,
+        "orientationByPage": orientation_by_page,
+    }
+
+
+def _reorient_document_index(doc_index: Dict[str, Any], canonical: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Refine cached DocumentLineIndex reading coords once final canonical party/table data is known (0 RapidOCR calls)."""
+    refined: List[Dict[str, Any]] = []
+    for pg in (doc_index.get("pages") or []):
+        raw_boxes = pg.get("rawBoxes") or []
+        orient = _detect_reading_orientation(raw_boxes, canonical)
+        orient_deg = _orient_deg(orient)
+        if orient == pg.get("orient") and pg.get("readingBoxes") is not None:
+            r_boxes = pg["readingBoxes"]
+            lines = pg.get("lines") or _cluster_boxes_into_lines(r_boxes)
+            prim_tbl = _locate_primary_table_for_index(r_boxes, lines, canonical) or pg.get("primaryTableBox")
+            sec_tbl = pg.get("secondaryTableBox")
+        else:
+            r_boxes = _to_reading_boxes(raw_boxes, orient)
+            lines = _cluster_boxes_into_lines(r_boxes)
+            prim_tbl = _locate_primary_table_for_index(r_boxes, lines, canonical)
+            hdr_boxes = _find_table_header_band(r_boxes)
+            hdr_bot = max((b["v2"] for b in hdr_boxes), default=(prim_tbl[1] + 0.03 if prim_tbl else 0.34))
+            sec_tbl = _detect_secondary_tax_table_bounds(lines, hdr_bot + 0.025)
+        refined.append({
+            "pageIndex": int(pg.get("pageIndex") or 0),
+            "imagePath": pg.get("imagePath") or "",
+            "orient": orient,
+            "detectedOrientationDeg": orient_deg,
+            "rawBoxes": raw_boxes,
+            "readingBoxes": r_boxes,
+            "lines": lines,
+            "primaryTableBox": prim_tbl,
+            "secondaryTableBox": sec_tbl,
+        })
+    return refined
+
+
+def _page_band_ceil(pg: Dict[str, Any]) -> float:
+    prim = pg.get("primaryTableBox")
+    if prim is not None:
+        return max(0.14, prim[1] - 0.004)
+    return 0.45
+
+
+def _column_locked_party_box(
+    anchors: List[Dict[str, Any]],
+    r_boxes: List[Dict[str, Any]],
+    *,
+    v_ceil: float,
+    other_anchors: List[Dict[str, Any]],
+    is_seller: bool,
+    extra_reject: Tuple[str, ...],
+    keep_norms: Tuple[str, ...],
+) -> Optional[Tuple[float, float, float, float]]:
+    if not anchors:
+        return None
+    narrow = [b for b in anchors if (b["u2"] - b["u1"]) <= 0.42] or anchors
+    u_min = min(b["u1"] for b in narrow)
+    u_max = max(b["u2"] for b in narrow)
+    u_mid = 0.5 * (u_min + u_max)
+    v_anc_top = min(b["v1"] for b in narrow)
+    v_anc_bot = max(b["v2"] for b in narrow)
+
+    other_hdr = [b for b in other_anchors if b["v1"] <= v_ceil and (b["u2"] - b["u1"]) <= 0.45] or [b for b in other_anchors if b["v1"] <= v_ceil]
+    col_left = max(0.0, u_min - 0.040)
+    col_right = min(1.0, u_max + 0.050)
+    v_top_limit = max(0.0, v_anc_top - 0.055)
+    v_bot_limit = min(v_ceil, v_anc_bot + 0.095)
+
+    for ob in other_hdr:
+        horiz_overlap = max(col_left, ob["u1"]) < min(col_right, ob["u2"]) - 0.03
+        # Side-by-side vs vertically stacked detection:
+        v_separated_down = ob["v1"] >= v_anc_top + 0.032 and abs(ob["uc"] - u_mid) <= 0.25
+        v_separated_up = ob["v2"] <= v_anc_bot - 0.032 and abs(ob["uc"] - u_mid) <= 0.25
+        if horiz_overlap and (v_separated_down or v_separated_up):
+            if is_seller and v_separated_down:
+                v_bot_limit = min(v_bot_limit, ob["v1"] - 0.004)
+            elif (not is_seller) and v_separated_up:
+                v_top_limit = max(v_top_limit, ob["v2"] + 0.004)
+        else:
+            if ob["uc"] > u_mid:
+                col_right = min(col_right, ob["u1"] - 0.008)
+            elif ob["uc"] < u_mid:
+                col_left = max(col_left, ob["u2"] + 0.008)
+
+    # Strict vertical boundary checks for stacked Seller-above-Buyer ("BUYER", "Consignee", "Party:", "Billed To", "Bill To")
+    for rb in r_boxes:
+        if rb["v1"] > v_ceil or (rb["u2"] - rb["u1"]) > 0.55:
+            continue
+        low = rb["low"]
+        is_buyer_hdr = bool(re.search(r"\b(?:buyer|consignee|billed\s*to|shipped\s*to|bill/ship\s*to|bill\s*to|ship\s*to|party\s*:|to\s*:)\b", low)) and "buyer's state" not in low and "original" not in low
+        if is_seller and is_buyer_hdr:
+            if max(col_left, rb["u1"]) < min(col_right, rb["u2"]) + 0.04 and rb["vc"] > v_anc_top + 0.015:
+                v_bot_limit = min(v_bot_limit, rb["v1"] - 0.004)
+            elif rb["uc"] > u_mid + 0.04:
+                col_right = min(col_right, rb["u1"] - 0.008)
+        elif (not is_seller) and is_buyer_hdr:
+            # Ensure buyer block ALWAYS includes its GSTIN/State below Party/Buyer label if right below
+            if rb["u1"] >= col_left - 0.03 and rb["u2"] <= col_right + 0.05:
+                v_top_limit = min(v_top_limit, rb["v1"] - 0.003)
+
+    # Never stretch across right-side invoice header metadata or "Original For Buyer" / IRN / Ack stamps
+    for rb in r_boxes:
+        if rb["v1"] > v_ceil:
+            continue
+        if any(tok in rb["norm"] for tok in ("invoiceno", "billno", "invoicedate", "originalforbuyer", "originalforrecipient", "irn", "ackno", "ackdate")):
+            if rb["uc"] > u_mid + 0.05 and rb["v1"] <= v_bot_limit and rb["v2"] >= v_top_limit:
+                col_right = min(col_right, rb["u1"] - 0.008)
+
+    col_boxes = [b for b in narrow if col_left - 0.01 <= b["uc"] <= col_right + 0.01 and v_top_limit - 0.005 <= b["vc"] <= v_bot_limit + 0.005]
+    if not col_boxes:
+        col_boxes = list(narrow)
+    seen = {id(b) for b in col_boxes}
+    for rb in r_boxes:
+        if id(rb) in seen:
+            continue
+        if (rb["u2"] - rb["u1"]) > 0.48 and (col_right - col_left) < 0.46:
+            continue
+        if not (v_top_limit <= rb["vc"] <= v_bot_limit and col_left <= rb["uc"] <= col_right):
+            continue
+        if _box_is_rejected(rb, extra_reject + ("originalfor", "taxinvoice", "irn:", "ackdate", "ackno", "e-invoice")):
+            continue
+        if rb["u1"] < col_right and rb["u2"] > col_left:
+            if any(k in rb["norm"] for k in keep_norms) or rb["v1"] >= v_anc_top - 0.025:
+                col_boxes.append(rb)
+                seen.add(id(rb))
+
+    col_boxes = _cluster_filter(col_boxes, max_v_gap=0.075, max_u_gap=0.14)
+    return _union_reading_boxes(col_boxes, pad_u=0.007, pad_v=0.005)
+
+
+def _locate_table_hsn_box(
+    r_boxes: List[Dict[str, Any]],
+    lines: List[Dict[str, Any]],
+    prim_tbl: Tuple[float, float, float, float],
+    canonical: Dict[str, Any],
+) -> Optional[Tuple[float, float, float, float]]:
+    """Locate HSN classification column or inline HSN: group rows strictly inside primary item table."""
+    tu1, tv1, tu2, tv2 = prim_tbl
+    rows = canonical.get("rows") or []
+    hsn_pats = _compile_hsn_patterns([str(r.get("hsnSac") or "") for r in rows[:16]])
+
+    in_tbl = [b for b in r_boxes if (tv1 - 0.005) <= b["vc"] <= (tv2 + 0.005) and (tu1 - 0.01) <= b["uc"] <= (tu2 + 0.01)]
+    inline_hsn = [b for b in in_tbl if re.search(r"hsn\s*[:\-]", b["low"])]
+    hdr_hsn = [
+        b for b in in_tbl
+        if b["vc"] <= tv1 + 0.055 and any(k in b["norm"] for k in ("hsn", "hsncode", "hsnsac"))
+        and not any(k in b["norm"] for k in ("gst%", "cgst%", "sgst%", "igst%"))
+    ]
+    adjusted_hdr_hsn: List[Dict[str, Any]] = []
+    for hb in hdr_hsn:
+        if any(k in hb["norm"] for k in ("sno", "slno", "srno")) and "hsn" in hb["norm"]:
+            w_span = hb["u2"] - hb["u1"]
+            hb = {**hb, "u1": hb["u1"] + 0.36 * w_span}
+            hb["uc"] = 0.5 * (hb["u1"] + hb["u2"])
+        adjusted_hdr_hsn.append(hb)
+    hdr_hsn = adjusted_hdr_hsn
+
+    if inline_hsn and not hdr_hsn:
+        u_lo = max(tu1, min(b["u1"] for b in inline_hsn) - 0.03)
+        u_hi = min(tu2, max(b["u2"] for b in inline_hsn) + 0.08)
+        grp_v1 = min(b["v1"] for b in inline_hsn)
+        item_v2 = max(
+            [b["v2"] for b in in_tbl if b["vc"] >= grp_v1 and (b["uc"] <= u_hi + 0.06)],
+            default=tv2,
+        )
+        return (round(u_lo, 4), round(max(tv1, grp_v1 - 0.006), 4), round(max(u_lo + 0.10, u_hi), 4), round(min(tv2, item_v2 + 0.006), 4))
+
+    col_matches: List[Dict[str, Any]] = list(hdr_hsn)
+    for pat in hsn_pats:
+        for b in in_tbl:
+            if pat.search(b["text"]) and not any(k in b["norm"] for k in ("gst%", "cgst%", "sgst%", "igst%")):
+                col_matches.append(b)
+    if col_matches:
+        if hdr_hsn:
+            hu1 = min(b["u1"] for b in hdr_hsn) - 0.006
+            hu2 = max(b["u2"] for b in hdr_hsn) + 0.018
+            s_no_x2 = max((b["u2"] for b in in_tbl if b["vc"] <= tv1 + 0.055 and b["norm"] in ("sno", "slno", "srno")), default=-1.0)
+            if s_no_x2 > 0:
+                hu1 = max(hu1, s_no_x2 + 0.002)
+            col_cells = [
+                b for b in in_tbl
+                if (hu1 - 0.004) <= b["uc"] <= (hu2 + 0.020)
+                and b["vc"] >= min(x["v1"] for x in hdr_hsn) - 0.002
+                and b["v2"] <= tv2 + 0.003
+                and not _box_is_rejected(b, ("materialvalue", "noofitems", "total", "slno", "srno", "sno"))
+            ]
+            # Strictly ensure left edge doesn't cross left into S.No numbers 1..9
+            col_cells = [b for b in col_cells if not (b["text"].strip().isdigit() and len(b["text"].strip()) <= 2 and b["u1"] < hu1 + 0.015)]
+            col_matches = col_cells or col_matches
+        col_matches = _cluster_filter(col_matches, max_v_gap=0.18, max_u_gap=0.10)
+        return _union_reading_boxes(col_matches, pad_u=0.004, pad_v=0.005)
+    return None
+
+
+def _locate_footer_tax_box(
+    pg: Dict[str, Any],
+    canonical: Dict[str, Any],
+) -> Optional[Tuple[Tuple[float, float, float, float], float]]:
+    """Locate tax_summary_slab on a page, returning (uv_box, score)."""
+    r_boxes = pg["readingBoxes"]
+    lines = pg["lines"]
+    prim_tbl = pg["primaryTableBox"]
+    v_floor = (prim_tbl[3] - 0.004) if prim_tbl is not None else 0.42
+    hdr_boxes = _find_table_header_band(r_boxes)
+    hdr_bot = max((b["v2"] for b in hdr_boxes), default=(prim_tbl[1] + 0.03 if prim_tbl else 0.34))
+
+    sec_tbl = pg.get("secondaryTableBox") or _detect_secondary_tax_table_bounds(lines, hdr_bot + 0.020)
+    if sec_tbl is not None:
+        return sec_tbl, 3.5
+
+    amts = [
+        float(v)
+        for v in (
+            canonical.get("taxableTotal"),
+            canonical.get("cgstTotal"),
+            canonical.get("sgstTotal"),
+            canonical.get("igstTotal"),
+            float(canonical.get("cgstTotal") or 0) + float(canonical.get("sgstTotal") or 0) + float(canonical.get("igstTotal") or 0),
+        )
+        if float(v or 0.0) > 0.0
+    ]
+    amt_pats = _compile_amount_patterns(amts)
+    tax_rows: List[Dict[str, Any]] = []
+    reject_tax_norms = (
+        "scheme", "roundoff", "grandtotal", "netpayable", "netinvoice", "netamount", "materialvalue",
+        "subtotal", "amountinwords", "amountchargeable", "tradedisc", "adjval", "balance", "crnot", "drnote",
+        "creditadj", "tcsbase", "bngws", "invoiceamt",
+    )
+    for ln in lines:
+        if ln["v1"] < v_floor - 0.015:
+            continue
+        norm = ln["norm"]
+        if any(rj in norm for rj in ("materialvalue", "grandtotal", "amountinwords", "amountchargeable")) and not any(
+            k in norm for k in ("taxableamt", "gst(%)", "gst(inr)", "cgst", "sgst", "igst", "rate%", "taxsummary", "taxamount", "subtotal")
+        ):
+            continue
+        has_kw = any(k in norm for k in ("taxsummary", "hsnsummary", "outputcgst", "outputsgst", "cgst@", "sgst@", "igst@", "totaltax", "gst(inr)", "gstinr", "rate%", "cgstamt", "sgstamt", "taxableamt", "taxablevalue", "taxamount(inr)")) or norm in ("cgst", "sgst") or re.search(r"\b(?:cgst|sgst)\s+\d", ln["low"])
+        has_amt = any(p.search(ln["text"]) for p in amt_pats)
+        if has_kw or (has_amt and any(k in norm for k in ("cgst", "sgst", "igst", "tax%", "gst")) and "netpayable" not in norm):
+            # Clip out unrelated side-panel values at or right of Discount / RoundOff / GrandTotal / NetAmount anchors
+            side_cut = min(
+                (
+                    b["u1"] for b in ln["boxes"]
+                    if any(rj in b["norm"] for rj in ("discount", "roundoff", "grandtotal", "netpayable", "netamount", "adjval", "creditadj", "drnote", "crnote"))
+                    and not any(tk in b["norm"] for tk in ("totaltax", "gst", "taxamt", "taxable"))
+                ),
+                default=1.0,
+            )
+            row_keep = [
+                b for b in ln["boxes"]
+                if not any(rj in b["norm"] for rj in reject_tax_norms)
+                and b["uc"] < side_cut - 0.004
+            ]
+            # Clip horizontally to the tax breakdown sub-table (exclude right Cr.Not/AdjVal/Balance or left BNG Scheme)
+            if any(k in norm for k in ("rate%", "taxableamt", "gst(inr)", "hsn", "total")):
+                u_st = min((b["u1"] for b in row_keep if any(k in b["norm"] for k in ("rate%", "hsn", "taxable", "cgst", "sgst"))), default=0.0)
+                u_en = max((b["u2"] for b in row_keep if any(k in b["norm"] for k in ("gst(inr)", "gstamt", "totaltax", "sgstamt", "cgstamt", "igstamt", "taxamount"))), default=1.0)
+                if u_en > u_st > 0.0:
+                    row_keep = [b for b in row_keep if b["uc"] >= u_st - 0.02 and b["uc"] <= u_en + 0.04]
+            if row_keep:
+                tax_rows.extend(row_keep)
+    if not tax_rows:
+        return None
+    has_wide_output_cgst = any(any(k in b["norm"] for k in ("outputcgst", "outputsgst", "outputigst")) for b in tax_rows)
+    tax_rows = _cluster_filter(tax_rows, max_v_gap=0.070, max_u_gap=(0.72 if has_wide_output_cgst else 0.35))
+    v_lo = min(b["v1"] for b in tax_rows) - 0.008
+    v_hi = max(b["v2"] for b in tax_rows) + 0.006
+    u_lo = max(0.0, min(b["u1"] for b in tax_rows) - 0.015)
+    u_hi = min(1.0, (0.96 if has_wide_output_cgst else max(b["u2"] for b in tax_rows) + 0.020))
+    pulled = list(tax_rows)
+    seen = {id(b) for b in pulled}
+    for ln in lines:
+        if v_lo <= ln["vc"] <= v_hi:
+            for b in ln["boxes"]:
+                if id(b) in seen or b["uc"] < u_lo or b["uc"] > u_hi:
+                    continue
+                if not any(rj in b["norm"] for rj in reject_tax_norms) and re.search(r"(?:\b(?:rate|tax|cgst|sgst|igst|hsn|gst)\b|%|\d[\d,]*\.\d{2})", b["low"]):
+                    pulled.append(b)
+                    seen.add(id(b))
+    uv = _union_reading_boxes(pulled, pad_u=0.009, pad_v=0.006)
+    return (uv, 2.0 + 0.1 * len(pulled)) if uv is not None else None
+
+
+def _locate_footer_discount_box(
+    pg: Dict[str, Any],
+    canonical: Dict[str, Any],
+) -> Optional[Tuple[Tuple[float, float, float, float], float]]:
+    lines = pg["lines"]
+    prim_tbl = pg["primaryTableBox"]
+    hdr_boxes = _find_table_header_band(pg["readingBoxes"])
+    hdr_bot = max((b["v2"] for b in hdr_boxes), default=(prim_tbl[1] + 0.03 if prim_tbl else 0.34))
+    sec_tbl = pg.get("secondaryTableBox") or _detect_secondary_tax_table_bounds(lines, hdr_bot + 0.020)
+    v_floor = (prim_tbl[3] - 0.004) if prim_tbl is not None else 0.15
+    reject_toks = ("netamount", "netpayable", "grandtotal", "totaltax", "drnote", "crnote", "adjval", "creditadj", "openingbalance", "closingbalance", "cgst", "sgst", "igst", "amountinwords", "tcsbase", "hsncode", "taxable")
+
+    matches: List[Dict[str, Any]] = []
+    ro = float(canonical.get("roundOff") or 0.0)
+    disc = float(canonical.get("invoiceDiscount") or 0.0)
+    amt_pats = _compile_amount_patterns([abs(x) for x in (ro, disc) if abs(x) > 0.001])
+    for ln in lines:
+        if ln["v1"] < v_floor - 0.02:
+            continue
+        norm = ln["norm"]
+        if any(k in norm for k in ("schemediscount", "totalschemediscount", "bngws", "roundoff", "rounding", "lessdisc", "tradedisc", "cashdisc", "schemedisc", "totaldisc", "invdisc")):
+            if "creditadj" in norm and "round" not in norm and "scheme" not in norm:
+                continue
+            row_cells = [b for b in ln["boxes"] if not any(rj in b["norm"] for rj in reject_toks)]
+            if not row_cells:
+                continue
+            row_kept: List[Dict[str, Any]] = []
+            if "round" in norm:
+                lbl_b = [b for b in row_cells if any(k in b["low"] for k in ("round", "off", "rounding"))]
+                anchor_u = max((b["u2"] for b in lbl_b), default=0.0)
+                amt_b = [b for b in row_cells if b["u1"] >= anchor_u - 0.02 and (any(p.search(b["text"]) for p in amt_pats) or re.match(r"^\s*[-+]?0?\.\d{2}\s*$", b["text"]))]
+                row_kept = lbl_b + amt_b
+            elif any(k in norm for k in ("schemedisc", "totaldisc", "invdisc", "cashdisc")) and not any(k in norm for k in ("bngws", "schemediscount", "totalschemediscount")):
+                anch_u = min((b["u1"] for b in row_cells if any(k in b["norm"] for k in ("scheme", "totaldisc", "invdisc", "cashdisc"))), default=0.0)
+                u_end = min((b["u1"] for b in ln["boxes"] if any(rj in b["norm"] for rj in ("netamount", "creditadj", "netpayable", "tcs"))), default=1.0)
+                row_kept = [b for b in row_cells if anch_u - 0.02 <= b["uc"] <= u_end - 0.005]
+            else:
+                u_cut = min((b["u1"] for b in ln["boxes"] if any(rj in b["norm"] for rj in ("netamount", "creditadj", "netpayable", "taxablevalue", "hsncode"))), default=1.0)
+                row_kept = [b for b in row_cells if b["u2"] <= u_cut + 0.01]
+
+            if sec_tbl is not None and (sec_tbl[1] - 0.015) <= ln["vc"] <= (sec_tbl[3] + 0.015) and row_kept:
+                anch_uc = next(
+                    (b["uc"] for b in row_kept if any(k in b["norm"] for k in ("scheme", "bngws", "disc", "round"))),
+                    row_kept[0]["uc"],
+                )
+                if anch_uc < sec_tbl[0]:
+                    row_kept = [b for b in row_kept if b["uc"] < sec_tbl[0] - 0.005]
+                elif anch_uc > sec_tbl[2]:
+                    net_u1 = min((b["u1"] for b in ln["boxes"] if any(rj in b["norm"] for rj in ("netamount", "netpayable", "creditadj", "tcs"))), default=1.0)
+                    row_kept = [b for b in row_kept if b["uc"] > sec_tbl[2] + 0.005 and b["uc"] < net_u1 - 0.005]
+            matches.extend(row_kept)
+    if not matches:
+        return None
+    matches = _cluster_filter(matches, max_v_gap=0.06, max_u_gap=0.25)
+    uv = _union_reading_boxes(matches, pad_u=0.008, pad_v=0.006)
+    return (uv, 1.5 + 0.15 * len(matches)) if uv is not None else None
+
+
+def _locate_footer_totals_box(
+    pg: Dict[str, Any],
+    canonical: Dict[str, Any],
+    audit: Dict[str, Any],
+    raw_text: str = "",
+) -> Optional[Tuple[Tuple[float, float, float, float], float]]:
+    lines = pg["lines"]
+    prim_tbl = pg["primaryTableBox"]
+    hdr_boxes = _find_table_header_band(pg["readingBoxes"])
+    hdr_bot = max((b["v2"] for b in hdr_boxes), default=(prim_tbl[1] + 0.03 if prim_tbl else 0.34))
+    sec_tbl = pg.get("secondaryTableBox") or _detect_secondary_tax_table_bounds(lines, hdr_bot + 0.020)
+    v_floor = (prim_tbl[3] - 0.006) if prim_tbl is not None else 0.15
+    inv_tot = float(canonical.get("invoiceTotal") or 0.0)
+    amt_pats = _compile_amount_patterns([inv_tot] if inv_tot > 0 else [])
+
+    right_tot_anchors = [
+        b for ln in lines if ln["v1"] >= v_floor
+        for b in ln["boxes"]
+        if b["uc"] >= 0.55 and any(k in b["norm"] for k in ("netamount", "netinvoiceamount", "netamountpayable", "netpayable", "grandtotal"))
+    ]
+    split_u_min = (min(b["u1"] for b in right_tot_anchors) - 0.025) if right_tot_anchors else 0.0
+
+    tot_boxes: List[Dict[str, Any]] = []
+    words_boxes: List[Dict[str, Any]] = []
+    words_score = 0.0
+    tot_score = 0.0
+    for idx, ln in enumerate(lines):
+        if ln["v1"] < v_floor:
+            continue
+        # Stop BEFORE secondary HSN/SAC summary table on Tally invoices (Nilgiri #05 / Sri Bhagavan #06)
+        if sec_tbl is not None and not right_tot_anchors and ln["v1"] >= sec_tbl[1] - 0.005:
+            if tot_boxes:
+                break
+        low = ln["low"]
+        norm = ln["norm"]
+        has_words_phrase = (
+            any(k in norm for k in ("amountinwords", "amountchargeableinwords", "rupeesinwords", "inwords"))
+            or (re.search(r"\b(?:only|paise)\b", low) and re.search(r"\b(?:rupees|inr|thousand|hundred|lakh|crore)\b", low) and "taxamount" not in norm)
+            or (re.search(r"\b(?:rupees|inr)\b", low) and re.search(r"\b(?:thousand|hundred|lakh|crore)\b", low) and "taxamount" not in norm)
+        )
+        if has_words_phrase:
+            if "paymode" in norm:
+                w_keep = [b for b in ln["boxes"] if any(w in b["low"] for w in ("rupees", "hundred", "thousand", "lakh", "crore", "only", "paise", "six", "seven", "eight", "nine", "one", "two", "three", "four", "five", "words"))]
+                words_boxes.extend(w_keep or ln["boxes"])
+            else:
+                words_boxes.extend(ln["boxes"])
+            words_score += 2.0
+            # Include immediate wrapped continuation lines (e.g. TWELVE THOUSAND ONE / HUNDRED AND EIGHTY TWO / RUPEES)
+            for nxt_i in (idx + 1, idx + 2):
+                if nxt_i < len(lines) and (lines[nxt_i]["v1"] - lines[nxt_i - 1]["v2"]) <= 0.024:
+                    nxt = lines[nxt_i]
+                    if re.search(r"\b(?:only|hundred|thousand|rupees|paise|and|ten|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\b", nxt["low"]):
+                        words_boxes.extend([b for b in nxt["boxes"] if abs(b["uc"] - sum(x["uc"] for x in words_boxes[-2:]) / max(1, len(words_boxes[-2:]))) < 0.35 or b["u1"] >= 0.45])
+
+        is_tot_lbl = any(k in norm for k in ("netamount", "netinvoiceamount", "netamountpayable", "grandtotal", "invoicetotal", "netpayable")) or (
+            norm.startswith("total") and any(p.search(ln["text"]) for p in amt_pats)
+        )
+        if is_tot_lbl:
+            min_u_cut = split_u_min if split_u_min >= 0.45 else min((b["u1"] for b in ln["boxes"] if any(k in b["norm"] for k in ("net", "grand", "total", "payable", "invoiceamt"))), default=0.0) - 0.05
+            row_keep = [
+                b for b in ln["boxes"]
+                if b["uc"] >= min_u_cut
+                and not any(rj in b["norm"] for rj in ("scheme", "taxsummary", "hsncode", "roundoff", "taxableamt"))
+            ]
+            if row_keep:
+                tot_boxes.extend(row_keep)
+                tot_score += 2.2 if any(p.search(ln["text"]) for p in amt_pats) else 1.0
+        elif split_u_min >= 0.45 and amt_pats and any(p.search(ln["text"]) for p in amt_pats) and any(k in norm for k in ("net", "payable", "total")):
+            tot_boxes.extend([b for b in ln["boxes"] if b["uc"] >= split_u_min])
+            tot_score += 1.5
+        elif not right_tot_anchors and amt_pats and any(p.search(ln["text"]) for p in amt_pats) and any(k in norm for k in ("inr", "rs", "₹", "total", "payable", "grand")):
+            tot_boxes.extend([b for b in ln["boxes"] if b["uc"] >= 0.35 or "total" in b["low"] or any(p.search(b["text"]) for p in amt_pats)])
+            tot_score += 1.5
+
+    cand_boxes = list(tot_boxes)
+    if words_boxes:
+        if tot_boxes:
+            t_v2 = max(b["v2"] for b in tot_boxes)
+            w_v1 = min(b["v1"] for b in words_boxes)
+            # Only union words with totals if vertical gap is small and words sit cleanly with/right below totals (not separated by unrelated sections)
+            if (sec_tbl is None or max(b["v2"] for b in words_boxes) <= sec_tbl[1] + 0.004 or right_tot_anchors) and abs(w_v1 - t_v2) <= 0.065:
+                cand_boxes.extend(words_boxes)
+        else:
+            cand_boxes = words_boxes
+
+    if not cand_boxes:
+        return None
+    cand_boxes = _cluster_filter(cand_boxes, max_v_gap=0.11, max_u_gap=0.65, prefer_v_high=True)
+    uv = _union_reading_boxes(cand_boxes, pad_u=0.009, pad_v=0.006)
+    return (uv, words_score + tot_score + 0.05 * len(cand_boxes)) if uv is not None else None
+
+
+def locate_agent_regions_from_agents(
+    pages_idx: List[Dict[str, Any]],
+    canonical: Dict[str, Any],
+    audit: Dict[str, Any],
+    agent_notes: Dict[str, Any],
+    qr_info: Dict[str, Any],
+) -> Dict[str, Tuple[int, Optional[Tuple[float, float, float, float]], float]]:
+    """Method A: Link each sub-agent's emitted evidenceSpans directly to multi-page DocumentLineIndex."""
+    results: Dict[str, Tuple[int, Optional[Tuple[float, float, float, float]], float]] = {}
+    if not pages_idx:
+        return results
+
+    pg0 = pages_idx[0]
+    seller = canonical.get("seller") if isinstance(canonical.get("seller"), dict) else {}
+    buyer = canonical.get("buyer") if isinstance(canonical.get("buyer"), dict) else {}
+
+    def _find_anchors_for_party(pg: Dict[str, Any], spans: Dict[str, Any], other_gstin: str, is_seller: bool) -> List[Dict[str, Any]]:
+        v_ceil = _page_band_ceil(pg)
+        exact = [_norm_alnum(x) for x in (spans.get("exactStrings") or []) if len(_norm_alnum(x)) >= 4]
+        segs = [_norm_alnum(x) for x in (spans.get("addressSegments") or []) if len(_norm_alnum(x)) >= 6]
+        reject_other = ("buyersstate", "billto", "shipto", "originalfor", "consignee", "irn:", "ackno", "ackdate", "billedto", "shippedto") if is_seller else ("sellersstate", "soldby", "sellerdetails", "originalfor", "irn:", "ackno", "ackdate", "from:")
+        other_norm = _norm_alnum(other_gstin)
+        matched = []
+        for b in pg["readingBoxes"]:
+            if b["v1"] > v_ceil or _box_is_rejected(b, reject_other):
+                continue
+            tn = b["norm"]
+            # Ignore 64-char hex e-Invoice IRN hashes and wide cross-column full lines
+            if re.fullmatch(r"[0-9a-f\-]{24,}", b["low"].strip()):
+                continue
+            if other_norm and other_norm in tn:
+                continue
+            hit = any(ex in tn or (len(tn) >= 6 and tn in ex) for ex in exact) or any(sg in tn for sg in segs)
+            if (not is_seller) and any(lbl in tn for lbl in ("billto", "shipto", "billedto", "buyer(", "party:")):
+                hit = True
+            if hit:
+                # Split giant full-page-width line boxes containing multiple header phrases horizontally if needed
+                if (b["u2"] - b["u1"]) > 0.45 and (
+                    ("from" in tn and ("to" in tn or "bill" in tn))
+                    or ("fssai" in tn and tn.count("fssai") >= 2)
+                    or ("state" in tn and tn.count("state") >= 2)
+                    or ("gst" in tn and tn.count("gst") >= 2)
+                ):
+                    sub_u2 = b["u1"] + 0.46 * (b["u2"] - b["u1"]) if is_seller else b["u2"]
+                    sub_u1 = b["u1"] if is_seller else (b["u1"] + 0.48 * (b["u2"] - b["u1"]))
+                    b = {**b, "u1": sub_u1, "u2": sub_u2, "uc": 0.5 * (sub_u1 + sub_u2)}
+                matched.append(b)
+        return matched
+
+    # Evaluate each agent
+    for ag in ("qr_authority", "supplier_identity", "buyer_direction", "invoice_header", "line_items", "hsn_classification", "tax_summary_slab", "discount_charges", "totals_words"):
+        note = agent_notes.get(ag) if isinstance(agent_notes.get(ag), dict) else {}
+        spans = note.get("evidenceSpans") if isinstance(note.get("evidenceSpans"), dict) else {}
+        if not spans:
+            continue
+
+        if ag == "qr_authority":
+            best_p, best_uv, best_conf = 0, None, 0.0
+            for pg in pages_idx:
+                p_path = Path(pg["imagePath"]) if pg.get("imagePath") else None
+                if qr_info.get("einvoice") and p_path is not None and p_path.is_file():
+                    q_img = _detect_qr_box(p_path)
+                    if q_img is not None:
+                        q_uv = _image_box_to_reading(q_img[0], q_img[1], q_img[2], q_img[3], pg["orient"])
+                        best_p, best_uv, best_conf = pg["pageIndex"], q_uv, 0.95
+                        break
+            if best_uv is not None:
+                results[ag] = (best_p, best_uv, best_conf)
+            continue
+
+        if ag in ("supplier_identity", "buyer_direction"):
+            is_sel = (ag == "supplier_identity")
+            other_note = agent_notes.get("buyer_direction" if is_sel else "supplier_identity") or {}
+            other_spans = other_note.get("evidenceSpans") if isinstance(other_note.get("evidenceSpans"), dict) else {}
+            other_gstin = str((buyer if is_sel else seller).get("gstin") or "")
+            anchors = _find_anchors_for_party(pg0, spans, other_gstin, is_sel)
+            other_anchors = _find_anchors_for_party(pg0, other_spans, str((seller if is_sel else buyer).get("gstin") or ""), not is_sel)
+            if anchors:
+                uv = _column_locked_party_box(
+                    anchors,
+                    pg0["readingBoxes"],
+                    v_ceil=_page_band_ceil(pg0),
+                    other_anchors=other_anchors,
+                    is_seller=is_sel,
+                    extra_reject=("buyersstate", "billto", "shipto", "consignee") if is_sel else ("sellersstate", "soldby", "sellerdetails"),
+                    keep_norms=("gstin", "state", "tel", "mob", "ph", "pan", "pin", "fssai", "email") if is_sel else ("gstin", "state", "tel", "mob", "ph", "billto", "shipto", "pan", "pin", "urp", "buyer"),
+                )
+                if uv is not None:
+                    results[ag] = (pg0["pageIndex"], uv, min(0.95, 0.55 + 0.08 * len(anchors)))
+            continue
+
+        if ag == "invoice_header":
+            v_ceil = _page_band_ceil(pg0)
+            ex_norms = [_norm_alnum(x) for x in (spans.get("exactStrings") or []) if len(_norm_alnum(x)) >= 4]
+            anc_norms = [_norm_alnum(x) for x in (spans.get("anchorLabels") or [])]
+            # Keep invoice_header out of Seller name/address block when Invoice No/Date sit in their own header box/strip
+            sel_norms = [_norm_alnum(seller.get("name") or ""), _norm_alnum(seller.get("gstin") or "")]
+            hits = [
+                b for b in pg0["readingBoxes"]
+                if b["v1"] <= v_ceil
+                and not _box_is_rejected(b, ("billto", "shipto", "sellername", "originalfor", "taxinvoice", "irn:", "ackdate", "ackno"))
+                and not any(sn and len(sn) >= 6 and sn[:10] in b["norm"] for sn in sel_norms)
+                and (any(ex in b["norm"] for ex in ex_norms) or any(an in b["norm"] for an in anc_norms))
+            ]
+            hits = _cluster_filter(hits, max_v_gap=0.055, max_u_gap=0.14)
+            if hits:
+                # Expand within invoice metadata column only
+                u_lo = max(0.0, min(b["u1"] for b in hits) - 0.03)
+                u_hi = min(1.0, max(b["u2"] for b in hits) + 0.04)
+                v_lo = max(0.0, min(b["v1"] for b in hits) - 0.015)
+                v_hi = min(v_ceil, max(b["v2"] for b in hits) + 0.025)
+                col_hits = [
+                    b for b in pg0["readingBoxes"]
+                    if v_lo <= b["vc"] <= v_hi and u_lo <= b["uc"] <= u_hi
+                    and not _box_is_rejected(b, ("billto", "shipto", "sellername", "originalfor", "taxinvoice"))
+                ]
+                uv = _union_reading_boxes(col_hits or hits, pad_u=0.008, pad_v=0.006)
+                if uv is not None:
+                    results[ag] = (pg0["pageIndex"], uv, min(0.92, 0.50 + 0.06 * len(col_hits or hits)))
+            continue
+
+        if ag == "line_items":
+            prim = pg0.get("primaryTableBox")
+            if prim is not None:
+                ex_toks = {t for s in (spans.get("exactStrings") or []) for t in re.findall(r"[a-z0-9]{3,}", s.lower())}
+                in_tbl = [b for b in pg0["readingBoxes"] if prim[1] <= b["vc"] <= prim[3] and prim[0] <= b["uc"] <= prim[2]]
+                hit_cnt = sum(1 for b in in_tbl if any(w in b["low"] for w in ex_toks))
+                conf = 0.90 if hit_cnt >= 2 else (0.72 if in_tbl else 0.35)
+                results[ag] = (pg0["pageIndex"], prim, conf)
+            continue
+
+        if ag == "hsn_classification":
+            prim = pg0.get("primaryTableBox")
+            if prim is not None:
+                uv = _locate_table_hsn_box(pg0["readingBoxes"], pg0["lines"], prim, canonical)
+                if uv is not None:
+                    results[ag] = (pg0["pageIndex"], uv, 0.88)
+            continue
+
+        if ag == "tax_summary_slab":
+            best = None
+            for pg in pages_idx:
+                cand = _locate_footer_tax_box(pg, canonical)
+                if cand is not None and (best is None or cand[1] > best[2]):
+                    best = (pg["pageIndex"], cand[0], cand[1])
+            if best is not None:
+                results[ag] = (best[0], best[1], min(0.95, 0.55 + 0.1 * best[2]))
+            continue
+
+        if ag == "discount_charges":
+            best = None
+            for pg in pages_idx:
+                cand = _locate_footer_discount_box(pg, canonical)
+                if cand is not None and (best is None or cand[1] > best[2]):
+                    best = (pg["pageIndex"], cand[0], cand[1])
+            if best is not None:
+                results[ag] = (best[0], best[1], min(0.92, 0.55 + 0.1 * best[2]))
+            continue
+
+        if ag == "totals_words":
+            best = None
+            for pg in pages_idx:
+                cand = _locate_footer_totals_box(pg, canonical, audit)
+                if cand is not None and (best is None or cand[1] > best[2]):
+                    best = (pg["pageIndex"], cand[0], cand[1])
+            if best is not None:
+                results[ag] = (best[0], best[1], min(0.96, 0.50 + 0.1 * best[2]))
+            continue
+
+    return results
+
+
+def _polish_method_b_multipage(
+    pages_idx: List[Dict[str, Any]],
+    uv_by_agent: Dict[str, Optional[Tuple[float, float, float, float]]],
+    canonical: Dict[str, Any],
+    audit: Dict[str, Any],
+    qr_info: Dict[str, Any],
+) -> Dict[str, Tuple[int, Optional[Tuple[float, float, float, float]]]]:
+    """Apply all multi-page & secondary-table heuristic refinements (Method B) over Page-0 boxes."""
+    out: Dict[str, Tuple[int, Optional[Tuple[float, float, float, float]]]] = {
+        ag: (0, uv_by_agent.get(ag))
+        for ag in AGENT_ORDER
+    }
+    if not pages_idx:
+        return out
+
+    pg0 = pages_idx[0]
+    r0 = pg0["readingBoxes"]
+    l0 = pg0["lines"]
+    prim0 = pg0.get("primaryTableBox")
+    v_ceil0 = _page_band_ceil(pg0)
+
+    def _boxes_inside(uv: Optional[Tuple[float, float, float, float]], r_boxes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if uv is None:
+            return []
+        return [b for b in r_boxes if uv[0] - 0.004 <= b["uc"] <= uv[2] + 0.004 and uv[1] - 0.004 <= b["vc"] <= uv[3] + 0.004]
+
+    def _contains_any_norm(uv: Optional[Tuple[float, float, float, float]], r_boxes: List[Dict[str, Any]], bad_norms: Tuple[str, ...]) -> bool:
+        return any(_box_is_rejected(b, bad_norms) for b in _boxes_inside(uv, r_boxes))
+
+    # 1. line_items: clamp strictly above secondary HSN summary / No.of Items sold / Material Value / CGST@
+    if prim0 is not None:
+        cur_li = out["line_items"][1]
+        if (
+            cur_li is None
+            or not (canonical.get("rows") or [])
+            or cur_li[3] > prim0[3] + 0.012
+            or cur_li[1] < prim0[1] - 0.012
+            or cur_li[0] > prim0[0] + 0.04
+            or (cur_li[3] - cur_li[1]) < 0.075
+        ):
+            out["line_items"] = (0, prim0)
+        else:
+            out["line_items"] = (
+                0,
+                (
+                    round(min(cur_li[0], prim0[0]), 4),
+                    round(max(cur_li[1], prim0[1]), 4),
+                    round(max(cur_li[2], prim0[2]), 4),
+                    round(min(cur_li[3], prim0[3]), 4),
+                ),
+            )
+
+    # 2. hsn_classification: cover last HSN group item row, exclude S.No & Material Value & secondary tables
+    if prim0 is not None:
+        hsn_uv = _locate_table_hsn_box(r0, l0, prim0, canonical)
+        if hsn_uv is not None:
+            cur_hsn = out["hsn_classification"][1]
+            cur_bad = _contains_any_norm(cur_hsn, r0, ("slno", "srno", "sno", "materialvalue", "noofitems", "gst%", "cgst%", "sgst%"))
+            if cur_hsn is None or cur_bad or cur_hsn[3] > prim0[3] + 0.012 or abs(hsn_uv[3] - cur_hsn[3]) > 0.035 or cur_hsn[0] < (out["line_items"][1] or prim0)[0] + 0.015:
+                out["hsn_classification"] = (0, hsn_uv)
+
+    # 3. supplier_identity & buyer_direction: clamp Original For Buyer / IRN / Ack Date & split bled seller/buyer columns
+    seller = canonical.get("seller") if isinstance(canonical.get("seller"), dict) else {}
+    buyer = canonical.get("buyer") if isinstance(canonical.get("buyer"), dict) else {}
+    cur_sup = out["supplier_identity"][1]
+    cur_buy = out["buyer_direction"][1]
+    overlap_parties = (
+        cur_sup is not None
+        and cur_buy is not None
+        and max(cur_sup[0], cur_buy[0]) < min(cur_sup[2], cur_buy[2]) - 0.03
+        and max(cur_sup[1], cur_buy[1]) < min(cur_sup[3], cur_buy[3]) - 0.02
+    )
+    sup_bad = _contains_any_norm(cur_sup, r0, ("irn", "ackno", "ackdate", "buyersstate", "billto", "originalfor"))
+    buy_bad = _contains_any_norm(cur_buy, r0, ("irn", "ackno", "ackdate", "sellersstate", "originalfor"))
+    if overlap_parties or sup_bad or buy_bad:
+        s_toks = [_norm_alnum(x) for x in (seller.get("name"), seller.get("gstin"), seller.get("phone")) if len(_norm_alnum(x)) >= 4]
+        b_toks = [_norm_alnum(x) for x in (buyer.get("name"), buyer.get("gstin"), buyer.get("phone")) if len(_norm_alnum(x)) >= 4]
+        s_anc = [b for b in r0 if b["v1"] <= v_ceil0 and not _box_is_rejected(b, ("billto", "shipto", "buyersstate", "originalfor")) and any(t in b["norm"] for t in s_toks)]
+        b_anc = [b for b in r0 if b["v1"] <= v_ceil0 and not _box_is_rejected(b, ("sellersstate", "soldby", "originalfor")) and (any(t in b["norm"] for t in b_toks) or any(k in b["norm"] for k in ("billto", "shipto", "billedto")))]
+        if (sup_bad or overlap_parties) and s_anc:
+            fixed_sup = _column_locked_party_box(
+                s_anc, r0, v_ceil=v_ceil0, other_anchors=b_anc, is_seller=True,
+                extra_reject=("buyersstate", "billto", "shipto", "consignee"),
+                keep_norms=("gstin", "state", "tel", "mob", "ph", "pan", "pin"),
+            )
+            if fixed_sup is not None:
+                out["supplier_identity"] = (0, fixed_sup)
+        if (buy_bad or overlap_parties) and b_anc:
+            fixed_buy = _column_locked_party_box(
+                b_anc, r0, v_ceil=v_ceil0, other_anchors=s_anc, is_seller=False,
+                extra_reject=("sellersstate", "soldby", "sellerdetails"),
+                keep_norms=("gstin", "state", "tel", "mob", "ph", "billto", "shipto", "pan", "pin", "urp"),
+            )
+            if fixed_buy is not None:
+                out["buyer_direction"] = (0, fixed_buy)
+
+    # 4. tax_summary_slab: scan all pages, fix blank-space/secondary-table misses & missing leftmost Rate%/GST(INR)
+    best_tax = None
+    for pg in pages_idx:
+        cand = _locate_footer_tax_box(pg, canonical)
+        if cand is not None and (best_tax is None or cand[1] > best_tax[2]):
+            best_tax = (pg["pageIndex"], cand[0], cand[1])
+    if best_tax is not None:
+        cur_tax = out["tax_summary_slab"][1]
+        cur_cnt = len(_boxes_inside(cur_tax, r0))
+        cur_area_bleed = cur_tax is not None and ((cur_tax[2] - cur_tax[0]) * (cur_tax[3] - cur_tax[1]) > 0.14 or _contains_any_norm(cur_tax, r0, ("scheme", "roundoff", "netamountpayable")))
+        if best_tax[0] > 0 or pg0.get("secondaryTableBox") is not None or cur_tax is None or cur_cnt < 2 or cur_area_bleed or best_tax[2] >= 2.2:
+            out["tax_summary_slab"] = (best_tax[0], best_tax[1])
+
+    # 5. discount_charges: scan all pages & keep strictly off Net Amount / Total Tax / Dr.Note / AdjVal / CGST
+    best_disc = None
+    for pg in pages_idx:
+        cand = _locate_footer_discount_box(pg, canonical)
+        if cand is not None and (best_disc is None or cand[1] > best_disc[2]):
+            best_disc = (pg["pageIndex"], cand[0], cand[1])
+    if best_disc is not None:
+        cur_disc = out["discount_charges"][1]
+        disc_bad = _contains_any_norm(
+            cur_disc,
+            r0,
+            ("netamount", "totaltax", "drnote", "crnote", "adjval", "creditadj", "tcs", "cgst", "sgst", "igst"),
+        )
+        if best_disc[0] > 0 or cur_disc is None or disc_bad:
+            out["discount_charges"] = (best_disc[0], best_disc[1])
+
+    # 6. totals_words: scan ALL pages (e.g. Page 2 of multi-page bills) & include Net Amount / Total above words
+    best_tot = None
+    for pg in pages_idx:
+        cand = _locate_footer_totals_box(pg, canonical, audit)
+        if cand is not None and (best_tot is None or cand[1] > best_tot[2]):
+            best_tot = (pg["pageIndex"], cand[0], cand[1])
+    if best_tot is not None:
+        cur_tot = out["totals_words"][1]
+        if best_tot[0] > 0 or cur_tot is None or best_tot[1][1] < cur_tot[1] - 0.015:
+            out["totals_words"] = (best_tot[0], best_tot[1])
+
+    return out
+
+
 def locate_agent_regions(
     image_paths: List[str],
     canonical: Dict[str, Any],
@@ -938,8 +1927,10 @@ def locate_agent_regions(
     engine_used: str = "",
     pipeline_trace: Optional[Dict[str, Any]] = None,
     supplier_memory: Optional[Dict[str, Any]] = None,
+    document_index: Optional[Dict[str, Any]] = None,
+    prefer_agent_zones: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Build tight, orientation-aware [x1,y1,x2,y2] regions & truthful provenance for each invoice agent."""
+    """Build tight, orientation-aware, multi-page [x1,y1,x2,y2] regions using Agent-Emitted Zones + polished Method B fallback."""
     audit = audit or {}
     trace = pipeline_trace if isinstance(pipeline_trace, dict) else {}
     agent_notes = agent_notes or (trace.get("agentNotes") if isinstance(trace.get("agentNotes"), dict) else {}) or {}
@@ -964,20 +1955,29 @@ def locate_agent_regions(
     buyer = canonical.get("buyer") if isinstance(canonical.get("buyer"), dict) else {}
     rows = canonical.get("rows") or []
 
-    first_img = next((Path(p) for p in image_paths if p and Path(p).is_file()), None)
-    boxes: List[Dict[str, Any]] = []
+    if document_index and isinstance(document_index.get("pages"), list) and document_index["pages"]:
+        pages_idx = _reorient_document_index(document_index, canonical)
+    else:
+        doc_built = build_document_line_index(image_paths, canonical, cache_dir=cache_dir)
+        pages_idx = doc_built["pages"]
+
+    pg0 = pages_idx[0] if pages_idx else {"pageIndex": 0, "imagePath": "", "orient": "0", "detectedOrientationDeg": 0, "rawBoxes": [], "readingBoxes": [], "lines": [], "primaryTableBox": None, "secondaryTableBox": None}
+    first_img = Path(pg0["imagePath"]) if pg0.get("imagePath") else None
+    boxes: List[Dict[str, Any]] = pg0["rawBoxes"]
     qr_box_img: Optional[Tuple[float, float, float, float]] = None
-    if first_img is not None:
-        _, _, boxes = _detect_word_boxes(first_img, cache_dir=cache_dir)
-        if qr_info.get("einvoice"):
-            qr_box_img = _detect_qr_box(first_img)
+    if qr_info.get("einvoice") and first_img is not None and first_img.is_file():
+        qr_box_img = _detect_qr_box(first_img)
 
-    orient = _detect_reading_orientation(boxes, canonical)
-    orient_deg = _orient_deg(orient)
-    r_boxes = _to_reading_boxes(boxes, orient)
+    orient = pg0["orient"]
+    orient_deg = pg0["detectedOrientationDeg"]
+    r_boxes = pg0["readingBoxes"]
 
-    # 1. Item table first so header & summary regions never cross into/out of the table band
-    table_uv, v_table_top, v_table_bottom = _locate_table_band_and_box(r_boxes, canonical)
+    # 1. Item table first (clamped above any secondary HSN tax summary table)
+    table_uv = pg0.get("primaryTableBox")
+    if table_uv is None:
+        table_uv, v_table_top, v_table_bottom = _locate_table_band_and_box(r_boxes, canonical)
+    else:
+        v_table_top, v_table_bottom = table_uv[1], table_uv[3]
     hdr_v_ceil = max(0.14, v_table_top - 0.004) if table_uv is not None else 0.44
 
     # 2. Match exact anchors inside header band (exclude shared city names so Seller & Buyer never cross-match)
@@ -1434,24 +2434,105 @@ def locate_agent_regions(
     two_stage = (trace.get("twoStageVerification") or audit.get("two_stage_verification") or {})
     if not isinstance(two_stage, dict):
         two_stage = {}
-    th_assisted = bool(trace.get("tableHelperAssisted")) or ("GLM-TableHelper" in str(engine_used or ""))
+    th_assisted = bool(trace.get("tableHelperAssisted")) or bool(trace.get("tableAnalyzerRan")) or ("GLM" in str(engine_used or ""))
     th_model = str(trace.get("tableHelperModel") or ("GLM-OCR-Q8_0" if th_assisted else ""))
-    qwen_esc = bool(trace.get("qwenEscalated")) or ("Qwen3-VL" in str(engine_used or ""))
+    qwen_esc = bool(trace.get("qwenEscalated")) or ("Qwen" in str(engine_used or "")) or bool(two_stage.get("stage2AiCrossChecked"))
+
+    qr_page_idx = 0
+    if qr_box_img is None and qr_info.get("einvoice"):
+        for pg in pages_idx[1:]:
+            p_path = Path(pg["imagePath"]) if pg.get("imagePath") else None
+            if p_path is not None and p_path.is_file():
+                cand_qr = _detect_qr_box(p_path)
+                if cand_qr is not None:
+                    qr_box_img = cand_qr
+                    qr_page_idx = pg["pageIndex"]
+                    break
+
+    method_b_map = _polish_method_b_multipage(pages_idx, uv_by_agent, canonical, audit, qr_info)
+    method_a_map = (
+        locate_agent_regions_from_agents(pages_idx, canonical, audit, agent_notes, qr_info)
+        if prefer_agent_zones
+        else {}
+    )
+    if method_a_map:
+        def _uv_iou(u_a: Optional[Tuple[float, float, float, float]], u_b: Optional[Tuple[float, float, float, float]]) -> float:
+            if u_a is None or u_b is None:
+                return 0.0
+            ix1 = max(u_a[0], u_b[0])
+            iy1 = max(u_a[1], u_b[1])
+            ix2 = min(u_a[2], u_b[2])
+            iy2 = min(u_a[3], u_b[3])
+            if ix2 <= ix1 or iy2 <= iy1:
+                return 0.0
+            inter = (ix2 - ix1) * (iy2 - iy1)
+            area_a = max(1e-6, (u_a[2] - u_a[0]) * (u_a[3] - u_a[1]))
+            area_b = max(1e-6, (u_b[2] - u_b[0]) * (u_b[3] - u_b[1]))
+            return inter / max(1e-6, area_a + area_b - inter)
+
+        for ag1, ag2 in (
+            ("supplier_identity", "buyer_direction"),
+            ("supplier_identity", "invoice_header"),
+            ("buyer_direction", "invoice_header"),
+            ("tax_summary_slab", "discount_charges"),
+            ("tax_summary_slab", "totals_words"),
+            ("discount_charges", "totals_words"),
+        ):
+            ma1 = method_a_map.get(ag1)
+            ma2 = method_a_map.get(ag2)
+            if not (ma1 and ma2 and ma1[1] is not None and ma2[1] is not None and ma1[0] == ma2[0]):
+                continue
+            iou_a = _uv_iou(ma1[1], ma2[1])
+            if iou_a <= 0.06:
+                continue
+            mb1 = method_b_map.get(ag1)
+            mb2 = method_b_map.get(ag2)
+            iou_b = _uv_iou(mb1[1], mb2[1]) if (mb1 and mb2 and mb1[0] == mb2[0]) else iou_a
+            if iou_b < iou_a:
+                # Fall back the colliding Method A pair cleanly to disjoint Polished Method B
+                method_a_map.pop(ag1, None)
+                method_a_map.pop(ag2, None)
 
     regions: List[Dict[str, Any]] = []
     for ag in AGENT_ORDER:
-        if ag == "qr_authority":
-            coords = qr_box_img
-        else:
-            uv = uv_by_agent.get(ag)
-            coords = _reading_box_to_image(uv[0], uv[1], uv[2], uv[3], orient) if uv is not None else None
+        chosen_p = 0
+        zone_method = "heuristic_fallback"
+        coords: Optional[Tuple[float, float, float, float]] = None
 
+        ma = method_a_map.get(ag)
+        mb_p, mb_uv = method_b_map.get(ag, (0, uv_by_agent.get(ag)))
+
+        if ma is not None and ma[1] is not None and ma[2] >= 0.45:
+            ma_p, ma_uv, _conf = ma
+            if (ma_uv[2] - ma_uv[0]) > 0.008 and (ma_uv[3] - ma_uv[1]) > 0.008:
+                chosen_p = ma_p
+                target_pg = pages_idx[chosen_p] if 0 <= chosen_p < len(pages_idx) else pg0
+                coords = _reading_box_to_image(ma_uv[0], ma_uv[1], ma_uv[2], ma_uv[3], target_pg["orient"])
+                zone_method = "agent_emitted"
+
+        if coords is None:
+            if ag == "qr_authority":
+                chosen_p = qr_page_idx
+                target_pg = pages_idx[chosen_p] if 0 <= chosen_p < len(pages_idx) else pg0
+                if qr_box_img is not None:
+                    coords = qr_box_img
+                else:
+                    uv = mb_uv
+                    coords = _reading_box_to_image(uv[0], uv[1], uv[2], uv[3], target_pg["orient"]) if uv is not None else None
+            else:
+                chosen_p = mb_p
+                target_pg = pages_idx[chosen_p] if 0 <= chosen_p < len(pages_idx) else pg0
+                coords = _reading_box_to_image(mb_uv[0], mb_uv[1], mb_uv[2], mb_uv[3], target_pg["orient"]) if mb_uv is not None else None
+            zone_method = "heuristic_fallback"
+
+        pg_orient_deg = int((pages_idx[chosen_p] if 0 <= chosen_p < len(pages_idx) else pg0).get("detectedOrientationDeg") or 0)
         has_region = coords is not None and (coords[2] - coords[0]) > 0.005 and (coords[3] - coords[1]) > 0.005
         x1, y1, x2, y2 = coords if has_region and coords is not None else (0.0, 0.0, 0.0, 0.0)
 
         note = agent_notes.get(ag) if isinstance(agent_notes.get(ag), dict) else {}
         formula = str(note.get("formulaText") or "")
         props = {str(k): str(v) for k, v in (note.get("properties") or {}).items()}
+        props["zoneMethod"] = zone_method
         passed, issues = audit_status_by_cat.get(ag, (True, []))
 
         if ag == "supplier_identity" and not audit.get("seller_gstin_valid", True):
@@ -1486,14 +2567,15 @@ def locate_agent_regions(
         regions.append({
             "agentName": ag,
             "displayName": AGENT_DISPLAY_NAMES.get(ag, ag),
-            "pageIndex": 0,
+            "pageIndex": int(chosen_p),
             "x1": float(x1),
             "y1": float(y1),
             "x2": float(x2),
             "y2": float(y2),
             "hasRegion": bool(has_region),
             "isUserDrawn": False,
-            "detectedOrientationDeg": orient_deg,
+            "detectedOrientationDeg": pg_orient_deg,
+            "zoneMethod": zone_method,
             "passed": bool(passed),
             "summary": summary,
             "issueText": "; ".join(dict.fromkeys(str(x) for x in issues if x)),

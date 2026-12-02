@@ -574,6 +574,7 @@ public partial class MainWindow
             .ToList();
 
         var rotAngle = ImageRotateTransform?.Angle ?? 0.0;
+        var placedPills = new List<Rect>();
         foreach (var box in visibleBoxes)
         {
             var isSel = box.AgentName.Equals(_selectedAgentName, StringComparison.OrdinalIgnoreCase);
@@ -623,26 +624,49 @@ public partial class MainWindow
                 }
             };
             var rotNorm = (((int)Math.Round(rotAngle)) % 360 + 360) % 360;
+            var textLenW = Math.Max(46.0, box.AgentName.Length * 6.2 + 12.0);
+            var pillW = (rotNorm == 90 || rotNorm == 270) ? 16.0 : textLenW;
+            var pillH = (rotNorm == 90 || rotNorm == 270) ? textLenW : 16.0;
+            double pl, pt;
             if (rotNorm == 270)
             {
-                Canvas.SetLeft(pill, Math.Min(Math.Max(0, w - 18), Math.Max(0, rx2)));
-                Canvas.SetTop(pill, Math.Clamp(ry1 + 2, 0, Math.Max(0, h - 65)));
+                pl = Math.Min(Math.Max(0, w - pillW), Math.Max(0, rx2));
+                pt = Math.Clamp(ry1 + 2, 0, Math.Max(0, h - pillH));
             }
             else if (rotNorm == 90)
             {
-                Canvas.SetLeft(pill, Math.Max(0, rx1 - 16));
-                Canvas.SetTop(pill, Math.Clamp(ry2 - 65, 0, Math.Max(0, h - 20)));
+                pl = Math.Max(0, rx1 - pillW);
+                pt = Math.Clamp(ry2 - pillH, 0, Math.Max(0, h - pillH));
             }
             else if (rotNorm == 180)
             {
-                Canvas.SetLeft(pill, Math.Clamp(rx2 - 75, 0, Math.Max(0, w - 40)));
-                Canvas.SetTop(pill, Math.Clamp(ry2 + 1, 0, Math.Max(0, h - 18)));
+                pl = Math.Clamp(rx2 - pillW, 0, Math.Max(0, w - pillW));
+                pt = Math.Clamp(ry2 + 1, 0, Math.Max(0, h - pillH));
             }
             else
             {
-                Canvas.SetLeft(pill, Math.Clamp(rx1 + 2, 0, Math.Max(0, w - 40)));
-                Canvas.SetTop(pill, Math.Max(0, ry1 - 16));
+                pl = Math.Clamp(rx1 + 2, 0, Math.Max(0, w - pillW));
+                pt = Math.Max(0, ry1 - pillH);
             }
+            for (var attempt = 0; attempt < 12; attempt++)
+            {
+                var cand = new Rect(pl, pt, pillW, pillH);
+                var hits = false;
+                foreach (var ex in placedPills)
+                {
+                    if (ex.IntersectsWith(cand)) { hits = true; break; }
+                }
+                if (!hits) break;
+                if (rotNorm == 90 || rotNorm == 270)
+                    pt = Math.Clamp(pt + (attempt % 2 == 0 ? 18 : -18), 0, Math.Max(0, h - pillH));
+                else
+                    pt = Math.Clamp(pt + 17, 0, Math.Max(0, h - pillH));
+                if (attempt % 4 == 3)
+                    pl = Math.Clamp(pl + (rotNorm == 180 ? -pillW * 0.55 : pillW * 0.55), 0, Math.Max(0, w - pillW));
+            }
+            placedPills.Add(new Rect(pl, pt, pillW, pillH));
+            Canvas.SetLeft(pill, pl);
+            Canvas.SetTop(pill, pt);
             AgentOverlayCanvas.Children.Add(pill);
 
             if (isSel)

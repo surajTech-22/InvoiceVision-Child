@@ -45,6 +45,7 @@ class InvoiceWorkContext:
     agent_notes: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     learned_rules: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     pass_no: int = 1
+    document_index: Optional[Dict[str, Any]] = None
 
 
 CategoryHandler = Callable[[InvoiceWorkContext, PeerBus, Optional[Dict[str, Any]]], Dict[str, Any]]
@@ -57,7 +58,20 @@ class CategoryRegistry:
         self._handlers: Dict[str, CategoryHandler] = {}
 
     def register(self, category_name: str, handler: CategoryHandler) -> None:
-        self._handlers[category_name] = handler
+        def _wrapped(
+            ctx: InvoiceWorkContext,
+            bus: PeerBus,
+            directive: Optional[Dict[str, Any]] = None,
+        ) -> Dict[str, Any]:
+            res = handler(ctx, bus, directive)
+            if isinstance(res, dict) and "evidenceSpans" not in res:
+                try:
+                    res["evidenceSpans"] = _build_agent_evidence_spans(category_name, ctx)
+                except Exception:
+                    pass
+            return res
+
+        self._handlers[category_name] = _wrapped
 
     def handler_for(self, category_name: str) -> Optional[CategoryHandler]:
         return self._handlers.get(category_name)
@@ -67,6 +81,166 @@ class CategoryRegistry:
 
 
 REGISTRY = CategoryRegistry()
+
+
+def _build_agent_evidence_spans(agent_name: str, ctx: InvoiceWorkContext) -> Dict[str, Any]:
+    """Build concrete text/amount/HSN evidence spans extracted for this category agent."""
+    canon = ctx.canonical or {}
+    seller = canon.get("seller") if isinstance(canon.get("seller"), dict) else {}
+    buyer = canon.get("buyer") if isinstance(canon.get("buyer"), dict) else {}
+    rows = canon.get("rows") or []
+    raw_txt = str(ctx.raw_ocr_text or "")
+
+    def _addr_segs(addr: str) -> List[str]:
+        return [s.strip() for s in re.split(r"[,;\n]+", str(addr or "")) if len(s.strip()) >= 5][:5]
+
+    def _hsn_list() -> List[str]:
+        seen: List[str] = []
+        for r in rows:
+            h = str(r.get("hsnSac") or "").strip()
+            if h and h not in seen:
+                seen.append(h)
+        return seen
+
+    if agent_name == "supplier_identity":
+        exact = [str(x).strip() for x in (seller.get("name"), seller.get("gstin"), seller.get("phone"), seller.get("pincode")) if str(x or "").strip()]
+        return {
+            "bandHint": "header",
+            "exactStrings": exact,
+            "addressSegments": _addr_segs(seller.get("address") or ""),
+            "anchorLabels": ["seller name", "seller's state", "sellers state", "sold by", "supplier", "tax invoice"],
+            "amounts": [],
+            "hsnCodes": [],
+        }
+    if agent_name == "buyer_direction":
+        exact = [str(x).strip() for x in (buyer.get("name"), buyer.get("gstin"), buyer.get("phone"), buyer.get("pincode")) if str(x or "").strip()]
+        return {
+            "bandHint": "header",
+            "exactStrings": exact,
+            "addressSegments": _addr_segs(buyer.get("address") or ""),
+            "anchorLabels": ["bill to", "billed to", "ship to", "shipped to", "buyer", "buyers state", "buyer's state", "consignee"],
+            "amounts": [],
+            "hsnCodes": [],
+        }
+    if agent_name == "invoice_header":
+        exact = [
+            str(x).strip()
+            for x in (
+                canon.get("invoiceNumber"),
+                canon.get("invoiceDate"),
+                canon.get("orderNo"),
+                canon.get("poNo"),
+                canon.get("irn"),
+                canon.get("ackNo"),
+                canon.get("placeOfSupply"),
+            )
+            if str(x or "").strip()
+        ]
+        return {
+            "bandHint": "header",
+            "exactStrings": exact,
+            "addressSegments": [],
+            "anchorLabels": ["invoice no", "inv no", "bill no", "invoice date", "inv date", "dated", "order no", "mode of payment", "place of supply", "irn", "ack no", "ack date"],
+            "amounts": [],
+            "hsnCodes": [],
+        }
+    if agent_name == "discount_charges":
+        scheme_lines = [
+            ln.strip() for ln in raw_txt.splitlines()
+            if re.search(r"(?:scheme\s*discount|bng\s*ws|total\s*scheme|disc(?:ount)?\s*allowed|round\s*off|rounding)", ln, re.IGNORECASE)
+        ][:10]
+        amts = [
+            abs(float(v))
+            for v in (canon.get("invoiceDiscount"), canon.get("roundOff"), canon.get("otherCharges"), canon.get("creditNoteTotal"))
+            if abs(float(v or 0.0)) > 0.001
+        ]
+        return {
+            "bandHint": "footer",
+            "exactStrings": scheme_lines,
+            "addressSegments": [],
+            "anchorLabels": ["scheme discount", "total scheme discount", "discount", "round off", "rounding", "credit note"],
+            "amounts": amts,
+            "hsnCodes": [],
+        }
+    if agent_name == "line_items":
+        descs = [str(r.get("description") or "").strip() for r in rows[:24] if str(r.get("description") or "").strip()]
+        amts: List[float] = []
+        for r in rows[:20]:
+            for k in ("taxable", "lineTotal", "mrp", "rate"):
+                v = float(r.get(k) or 0.0)
+                if v > 0.0:
+                    amts.append(v)
+        return {
+            "bandHint": "table",
+            "exactStrings": descs,
+            "addressSegments": [],
+            "anchorLabels": ["sl no", "sr no", "s.no", "item description", "description of goods", "particulars", "qty", "rate", "taxable"],
+            "amounts": amts,
+            "hsnCodes": _hsn_list()[:16],
+        }
+    if agent_name == "hsn_classification":
+        hsns = _hsn_list()
+        exact = [f"hsn: {c}" for c in hsns[:12]] + hsns[:12]
+        return {
+            "bandHint": "table_hsn",
+            "exactStrings": exact,
+            "addressSegments": [],
+            "anchorLabels": ["hsn", "hsn code", "hsn/sac", "gst %", "cgst %", "sgst %"],
+            "amounts": [],
+            "hsnCodes": hsns[:16],
+        }
+    if agent_name == "tax_summary_slab":
+        slabs = canon.get("gstSlabs") or build_gst_slabs(rows)
+        hsns = _hsn_list()
+        amts = [
+            float(v)
+            for v in (
+                canon.get("taxableTotal"),
+                canon.get("cgstTotal"),
+                canon.get("sgstTotal"),
+                canon.get("igstTotal"),
+                canon.get("cessTotal"),
+                (float(canon.get("cgstTotal") or 0) + float(canon.get("sgstTotal") or 0) + float(canon.get("igstTotal") or 0)),
+            )
+            if float(v or 0.0) > 0.0
+        ]
+        for sl in slabs[:8]:
+            for k in ("taxable", "cgst", "sgst", "igst", "rate"):
+                if float(sl.get(k) or 0.0) > 0.0:
+                    amts.append(float(sl[k]))
+        return {
+            "bandHint": "footer",
+            "exactStrings": [str(sl.get("hsn") or "").strip() for sl in slabs if sl.get("hsn")],
+            "addressSegments": [],
+            "anchorLabels": ["tax summary", "hsn summary", "hsn code", "rate%", "cgst", "sgst", "igst", "total tax", "tax amount", "gst (inr)", "output cgst", "output sgst"],
+            "amounts": amts,
+            "hsnCodes": hsns[:12],
+        }
+    if agent_name == "totals_words":
+        words_str = extract_amount_in_words(raw_txt) or ""
+        inv_tot = float(canon.get("invoiceTotal") or 0.0)
+        ro = float(canon.get("roundOff") or 0.0)
+        amts = [v for v in (inv_tot, abs(ro)) if v > 0.0]
+        return {
+            "bandHint": "footer_bottom",
+            "exactStrings": [words_str] if words_str else [],
+            "addressSegments": [],
+            "anchorLabels": ["net amount payable", "net invoice amount", "grand total", "invoice total", "net payable", "net amount", "amount in words", "amount chargeable", "inr"],
+            "amounts": amts,
+            "hsnCodes": [],
+        }
+    if agent_name == "qr_authority":
+        qr_e = (ctx.qr_info or {}).get("einvoice") or {}
+        exact = [str(x).strip() for x in (qr_e.get("irn") or canon.get("irn"), qr_e.get("ackNo") or canon.get("ackNo")) if str(x or "").strip()]
+        return {
+            "bandHint": "qr",
+            "exactStrings": exact,
+            "addressSegments": [],
+            "anchorLabels": ["irn", "ack no", "ack date", "e-invoice"],
+            "amounts": [],
+            "hsnCodes": [],
+        }
+    return {"bandHint": "auto", "exactStrings": [], "addressSegments": [], "anchorLabels": [], "amounts": [], "hsnCodes": []}
 
 
 def discover_bill_categories(ctx: InvoiceWorkContext) -> List[str]:

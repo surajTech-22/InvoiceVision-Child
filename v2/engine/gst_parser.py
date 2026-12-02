@@ -1329,9 +1329,26 @@ def _parse_item_rows_from_matrix(
         if not non_num_cells and len(rows) > 0:
             nums = [clean_num(c) for c in r if re.search(r"\d", c)]
             running_tot = round2(sum(x["lineTotal"] for x in rows))
-            if nums and abs(nums[-1] - running_tot) <= 1.50:
+            running_tx = round2(sum(x["taxable"] for x in rows))
+            looks_like_totals_row = bool(nums) and (
+                abs(nums[-1] - running_tot) <= 1.50
+                or abs(nums[-1] - running_tx) <= 1.50
+                or (len(nums) >= 3 and nums[-1] > max(running_tot * 0.45, 50.0) and abs(nums[-1] - sum(r_x["rate"] for r_x in rows)) > 1.0)
+            )
+            if looks_like_totals_row:
                 footer_hints["subtotal"] = nums[-1]
                 continue
+        if (
+            len(rows) > 0
+            and col_map.get("desc")
+            and all(not str(r[di] or "").strip() for di in col_map["desc"] if di < len(r))
+            and not has_hsn_col_val
+            and len([c for c in r if re.search(r"\d", c)]) >= 3
+        ):
+            nums_bd = [clean_num(c) for c in r if re.search(r"\d", c)]
+            if nums_bd:
+                footer_hints["subtotal"] = nums_bd[-1]
+            continue
 
         hsn = ""
         for idx in col_map.get("hsn", []):
@@ -1730,20 +1747,24 @@ def _parse_item_rows_from_matrix(
                             cgst = nums[-1]
                         break
 
-        # Guard Anvi/free promo row where half GST% (2.5/6/9) leaked into taxable/disc on an unbilled Free Qty row
+        # Guard Anvi/free promo row where half GST% (2.5/6/9) leaked into taxable/cgst/sgst on an unbilled Free Qty row
         if (
             free_qty > 0.0
             and qty == 0.0
             and rate_price == 0.0
-            and gross == 0.0
-            and cgst == 0.0
-            and sgst == 0.0
-            and igst == 0.0
-            and taxable in (0.0, 1.5, 2.5, 6.0, 9.0, 14.0)
-            and line_total in (0.0, taxable)
+            and (gross == 0.0 or gross == free_qty)
+            and (
+                (cgst == 0.0 and sgst == 0.0 and igst == 0.0 and taxable in (0.0, 1.5, 2.5, 6.0, 9.0, 14.0) and line_total in (0.0, taxable))
+                or (taxable in (1.5, 2.5, 6.0, 9.0, 14.0) and cgst in (0.0, taxable) and sgst in (0.0, taxable) and igst == 0.0 and line_total <= 10.0)
+            )
         ):
+            if gst_rate == 0.0 and taxable in (1.5, 2.5, 6.0, 9.0, 14.0):
+                gst_rate = taxable * 2.0
             taxable = 0.0
             disc = 0.0
+            cgst = 0.0
+            sgst = 0.0
+            igst = 0.0
             line_total = 0.0
 
         has_explicit_sl_no = any(
@@ -3680,17 +3701,21 @@ def parse_document_text_to_canonical(
     _raw_tx_s = round2(sum(r["taxable"] for r in rows)) if rows else 0.0
     _sum_tax_s = round2(_eff_cg_pre + _eff_sg_pre + _eff_ig_pre + summary_cess)
     # Infer missing Less: DISCOUNT ALLOWED (e.g. Nilgiri CF/26-27/1681 where OCR dropped merged footer row digits)
+    _has_blank_desc_row = any(not str(r.get("description") or "").strip() for r in rows)
+    _inferred_pre_disc = round2(_raw_tx_s - summary_taxable) if _raw_tx_s > summary_taxable else 0.0
     if (
         pre_tax_disc == 0.0
         and rows
+        and not _has_blank_desc_row
         and summary_taxable > 0.0
         and _raw_tx_s > summary_taxable + 1.0
+        and _inferred_pre_disc <= _raw_tx_s * 0.30
         and inv_total > 0.0
         and _sum_tax_s > 0.0
-        and re.search(r"(?:less\s*:\s*disc|discount\s+allowed|scheme\s+disc|db\s*disc)", plain, re.IGNORECASE)
+        and re.search(r"(?:less\s*:\s*disc|discount\s+allowed)", plain, re.IGNORECASE)
         and abs(round2(summary_taxable + _sum_tax_s + round_off) - inv_total) <= 1.50
     ):
-        pre_tax_disc = round2(_raw_tx_s - summary_taxable)
+        pre_tax_disc = _inferred_pre_disc
 
     # First try exact 1:1 HSN summary taxable mapping if each active HSN appears once in summary_slabs_detail (e.g. Nilgiri 2-item bill)
     if pre_tax_disc > 0.0 and rows and summary_slabs_detail and len(rows) == len(summary_slabs_detail):

@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.5")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.6")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -2594,6 +2594,284 @@ class EngineRegressionTests(unittest.TestCase):
             self.assertGreaterEqual(by_ag["totals_words"]["x1"], 0.65)
         finally:
             region_locator._detect_word_boxes = orig_detect
+
+    def test_table_verifier_anvi_hsn_shift_free_row_and_totals_strip(self) -> None:
+        import table_verifier
+        from gst_parser import parse_document_text_to_canonical
+
+        broken_glm = """<table>
+<thead><tr><th>Sr. No.</th><th>SKU Description</th><th>MRP</th><th>Rate/Doz</th><th>Qty CS</th><th>Qty Doz</th><th>Free Qty</th><th>Gross Value</th><th>Sch. Disc.</th><th>Taxable Value</th><th>CGST %</th><th>CGST Amount</th><th>SGST %</th><th>SGST Amount</th><th>Net Amount</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>HSN: 3306.10.20</td><td>0.00</td><td></td><td></td><td></td><td></td><td></td><td></td><td>2207.06</td><td>2.5</td><td>55.18</td><td>2.5</td><td>55.18</td><td>2317.42</td></tr>
+<tr><td>1</td><td>CDC 100 NF</td><td>73.00</td><td>796.36</td><td>0</td><td>3</td><td>0</td><td>2275.32</td><td>-68.3</td><td>1097.14</td><td>2.5</td><td>27.43</td><td>2.5</td><td>27.43</td><td>1152.00</td></tr>
+<tr><td>2</td><td>CDC 18g 12+1 Sleeve</td><td>120.00</td><td>1309.09</td><td>0</td><td>1</td><td>0</td><td>1246.75</td><td>-149.6</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+<tr><td>3</td><td>CMF B 42g 6Dz Prem</td><td>0.00</td><td></td><td>0</td><td>0</td><td>6</td><td></td><td></td><td>2.5</td><td></td><td>2.5</td><td></td><td></td><td>0.00</td></tr>
+<tr><td>4</td><td>CDC 40g NF 12+1 C</td><td>20.00</td><td>218.18</td><td>0</td><td>6</td><td>0</td><td>1246.75</td><td>-74.8</td><td>1171.94</td><td>2.5</td><td>29.30</td><td>2.5</td><td>29.30</td><td>1230.54</td></tr>
+<tr><td>0</td><td>HSN: 9603.21.00</td><td>0.00</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+<tr><td>5</td><td>SF 11+2 ZZ Char M</td><td>220.00</td><td>1820.69</td><td>1</td><td>0</td><td>0</td><td>3467.98</td><td>-787.2</td><td>2680.75</td><td>2.5</td><td>67.02</td><td>2.5</td><td>67.02</td><td>2814.79</td></tr>
+<tr><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td>8236.80</td><td>-1079.9</td><td>7156.89</td><td></td><td>178.93</td><td></td><td>178.93</td><td>7514.75</td></tr>
+</tbody></table>"""
+        # Align row 1 & 2 into classic upward-shifted Anvi layout (row 0 swallowed row 1, row 1 swallowed row 2, etc.)
+        repaired_html, rep = table_verifier.verify_and_repair_table_html(
+            broken_glm,
+            summary_taxable=7156.89,
+            invoice_total=7515.0,
+        )
+        self.assertEqual(len(rep["hsnRows"]), 2)
+        self.assertGreaterEqual(len(rep["freeRows"]), 1)
+        self.assertGreaterEqual(len(rep["droppedRows"]), 1)
+
+        doc = f"""TAX INVOICE
+Seller Name & Address: ANVI MARKETING, TUMKUR GSTIN No.: 29COJPP4766B1ZL
+Bill To: BALAJI TRADING CO GSTIN No.: {CLIENT_GSTIN}
+Invoice No.: SR4A510538 Invoice Date: 25.09.2026
+{repaired_html}
+Scheme Discount Details:
+Total Scheme Discount -1,079.91
+Net Invoice Amount 7514.75
+Round Off 0.25
+Net Amount Payable 7515.00"""
+        canon = parse_document_text_to_canonical(doc, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertTrue(canon["_audit"]["fully_balanced"], canon["_audit"].get("blocking_issues"))
+        self.assertAlmostEqual(float(canon.get("taxableTotal") or 0.0), 7156.89, places=2)
+        self.assertAlmostEqual(float(canon.get("invoiceTotal") or 0.0), 7515.00, places=2)
+        free_rows = [r for r in (canon.get("rows") or []) if "cmf b" in str(r.get("description") or "").lower()]
+        self.assertEqual(len(free_rows), 1)
+        self.assertAlmostEqual(float(free_rows[0]["taxable"] or 0.0), 0.0, places=2)
+
+    def test_gpu_worker_dual_small_slot_coresidency_and_fallback(self) -> None:
+        gpu_dir = Path(__file__).resolve().parents[1] / "gpu_worker"
+        if str(gpu_dir) not in sys.path:
+            sys.path.insert(0, str(gpu_dir))
+        import argparse
+        import gpu_worker_server
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            for fname in ("ocr.gguf", "ocr_mm.gguf", "th.gguf", "th_mm.gguf", "qwen.gguf", "qwen_mm.gguf"):
+                (td_p / fname).write_bytes(b"0" * 128)
+            ns = argparse.Namespace(
+                llama_server=str(td_p / "llama-server.exe"),
+                lighton_model=str(td_p / "ocr.gguf"),
+                lighton_mmproj=str(td_p / "ocr_mm.gguf"),
+                qwen_model=str(td_p / "qwen.gguf"),
+                qwen_mmproj=str(td_p / "qwen_mm.gguf"),
+                table_helper_model=str(td_p / "th.gguf"),
+                table_helper_mmproj=str(td_p / "th_mm.gguf"),
+                ocr_ctx=12288,
+                qwen_ctx=8192,
+                table_helper_ctx=12288,
+                ocr_ngl=99,
+                qwen_ngl=99,
+                table_helper_ngl=99,
+                auto_download_table_helper=False,
+                threads=8,
+                idle_unload_sec=180.0,
+                log_dir=str(td_p / "logs"),
+            )
+            sup = gpu_worker_server.SingleSlotGpuSupervisor(ns)
+            cmd, _ = sup._role_cmd("table_helper", 18082, coresident=True)
+            ctx_val = int(cmd[cmd.index("-c") + 1])
+            self.assertLessEqual(ctx_val, 8192)
+
+            class _FakeProc:
+                def __init__(self, pid: int) -> None:
+                    self.pid = pid
+                    self._alive = True
+
+                def poll(self):
+                    return None if self._alive else 0
+
+                def terminate(self):
+                    self._alive = False
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def fake_start(norm_role: str, *, coresident: bool = False) -> int:
+                port = {"ocr": 18081, "table_helper": 18082, "qwen": 18083}[norm_role]
+                fp = _FakeProc(port)
+                sup.loaded_slots[norm_role] = {
+                    "role": norm_role,
+                    "port": port,
+                    "proc": fp,
+                    "job": None,
+                    "log_file": None,
+                    "last_used": 9999999.0,
+                    "coresident": coresident,
+                }
+                sup._sync_legacy_active_locked(preferred_role=norm_role)
+                return port
+
+            with mock.patch.object(sup, "_start_slot_locked", side_effect=fake_start):
+                p1 = sup.ensure_role("ocr")
+                p2 = sup.ensure_role("table_helper")
+                self.assertEqual(p1, 18081)
+                self.assertEqual(p2, 18082)
+                snap = sup.status_snapshot()
+                self.assertTrue(snap["coResident"])
+                self.assertEqual(snap["loadedRoles"], ["ocr", "table_helper"])
+
+                p3 = sup.ensure_role("qwen")
+                self.assertEqual(p3, 18083)
+                snap_q = sup.status_snapshot()
+                self.assertFalse(snap_q["coResident"])
+                self.assertEqual(snap_q["loadedRoles"], ["qwen"])
+
+            # Verify automatic single-slot fallback when co-resident launch raises
+            calls = []
+
+            def flaky_start(norm_role: str, *, coresident: bool = False) -> int:
+                calls.append((norm_role, coresident))
+                if norm_role == "table_helper" and coresident:
+                    raise RuntimeError("CUDA OOM")
+                return fake_start(norm_role, coresident=coresident)
+
+            with mock.patch.object(sup, "_start_slot_locked", side_effect=flaky_start):
+                sup.ensure_role("ocr")
+                sup.ensure_role("table_helper")
+            self.assertFalse(sup.co_residency_enabled)
+            self.assertIn(("table_helper", False), calls)
+
+    def test_batch_manager_continuous_pipeline_and_primary_table_stage(self) -> None:
+        from unittest import mock
+        import batch_manager
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            mgr = batch_manager.ManagerAgent(
+                llama_server=td_p / "llama-server.exe",
+                lighton_model=td_p / "LightOnOCR-2-1B-Q8_0.gguf",
+                lighton_mmproj=td_p / "mmproj.gguf",
+                paddlex_cache=td_p / "pdx",
+                cache_dir=td_p / "cache",
+                threads=8,
+            )
+            try:
+                self.assertFalse(hasattr(mgr, "_bill_pipeline_sem"))
+                self.assertTrue(hasattr(mgr, "_q_table"))
+                self.assertTrue(hasattr(mgr, "_table_pool"))
+                self.assertTrue(hasattr(mgr, "_handoff_pool"))
+                self.assertTrue(hasattr(mgr, "_qwen_waiters"))
+
+                img_p = td_p / "page1.png"
+                img_p.write_bytes(b"png")
+                job = batch_manager.BatchJob(
+                    invoice_id="TEST-PIPE-1",
+                    input_paths=[img_p],
+                    output_path=td_p / "out.json",
+                    work_dir=td_p / "work",
+                    mode="auto",
+                )
+                pkt = {
+                    "job": job,
+                    "p2_paths": [img_p],
+                    "page_shas": ["deadbeef"],
+                    "page_texts": ["<table><tr><td>OLD</td></tr></table>"],
+                    "combined_ocr": "<table><tr><td>OLD</td></tr></table>",
+                    "has_cached_override": False,
+                    "qr_info": {},
+                    "document_index": {"tableCropBoxes": {0: (0.1, 0.2, 0.9, 0.7)}, "wordBoxesByPage": {0: []}, "orientationByPage": {0: 0}},
+                }
+                while not mgr._q_dispatch.empty():
+                    mgr._q_dispatch.get_nowait()
+
+                fake_primary = {
+                    "ran": True,
+                    "adopted": True,
+                    "changed_pages": 1,
+                    "page_texts": ["<table><tr><td>GLM_VERIFIED</td></tr></table>"],
+                    "verifier_reports": [{"pageIndex": 0, "status": "verified"}],
+                    "reason": "adopted_primary",
+                }
+                with mock.patch.object(batch_manager, "get_remote_gpu_config", return_value={"url": "http://127.0.0.1:8081", "apiKey": "", "health": {"tableHelperReady": True, "coResidencyEnabled": True}}):
+                    with mock.patch.object(batch_manager, "RemoteLlamaSession", return_value=mock.MagicMock()):
+                        with mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages", return_value=fake_primary) as mock_pt:
+                            mgr._table_one_job(pkt)
+                self.assertTrue(mock_pt.called)
+                out_pkt = mgr._q_dispatch.get(timeout=1.0)
+                self.assertTrue(out_pkt["table_analyzer_ran"])
+                self.assertIn("GLM_VERIFIED", out_pkt["combined_ocr"])
+            finally:
+                mgr.shutdown()
+
+    def test_multipage_document_line_index_and_agent_emitted_zones(self) -> None:
+        from agent_bus import PeerBus
+        from category_agents import REGISTRY, InvoiceWorkContext, discover_bill_categories
+        import region_locator
+
+        def box(t, x1, y1, x2, y2):
+            return {"text": t, "x1": x1, "y1": y1, "x2": x2, "y2": y2}
+
+        p1_boxes = [
+            box("SELLER ENTERPRISE", 0.05, 0.05, 0.35, 0.08),
+            box("GSTIN: 29ABCDE1234F1Z5", 0.05, 0.09, 0.38, 0.11),
+            box("Bill To: BALAJI TRADING CO", 0.42, 0.05, 0.75, 0.08),
+            box("GSTIN: 29ABZPB5530G1ZE", 0.42, 0.09, 0.75, 0.11),
+            box("Invoice No: MP-101", 0.78, 0.05, 0.95, 0.08),
+            box("Item Description", 0.05, 0.25, 0.30, 0.28),
+            box("HSN Code", 0.35, 0.25, 0.48, 0.28),
+            box("Taxable", 0.65, 0.25, 0.80, 0.28),
+            box("SUGAR BAG", 0.05, 0.31, 0.30, 0.34),
+            box("17011490", 0.35, 0.31, 0.47, 0.34),
+            box("1000.00", 0.65, 0.31, 0.80, 0.34),
+            box("Output CGST", 0.10, 0.55, 0.28, 0.58),
+            box("25.00", 0.75, 0.55, 0.88, 0.58),
+        ]
+        p2_boxes = [
+            box("Round Off", 0.10, 0.25, 0.25, 0.28),
+            box("0.08", 0.78, 0.25, 0.86, 0.28),
+            box("Grand Total", 0.10, 0.60, 0.28, 0.63),
+            box("1050.00", 0.74, 0.60, 0.90, 0.63),
+            box("INR One Thousand Fifty Rupees Only", 0.10, 0.66, 0.68, 0.69),
+        ]
+        canon = {
+            "direction": "Purchase",
+            "invoiceNumber": "MP-101",
+            "invoiceDate": "08-10-2026",
+            "seller": {"name": "SELLER ENTERPRISE", "gstin": "29ABCDE1234F1Z5"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": "29ABZPB5530G1ZE"},
+            "taxableTotal": 1000.0,
+            "cgstTotal": 25.0,
+            "sgstTotal": 25.0,
+            "roundOff": 0.08,
+            "invoiceTotal": 1050.0,
+            "rows": [{"description": "SUGAR BAG", "hsnSac": "17011490", "taxable": 1000.0, "gstRate": 5.0, "lineTotal": 1050.0}],
+        }
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            p1 = td_p / "p1.png"
+            p2 = td_p / "p2.png"
+            p1.write_bytes(b"p1")
+            p2.write_bytes(b"p2")
+
+            def fake_detect(path_obj, cache_dir=None):
+                return (1200, 1600, p2_boxes if Path(path_obj).name == "p2.png" else p1_boxes)
+
+            orig_detect = region_locator._detect_word_boxes
+            try:
+                region_locator._detect_word_boxes = fake_detect
+                doc_idx = region_locator.build_document_line_index([p1, p2], canon)
+                self.assertEqual(len(doc_idx["pages"]), 2)
+                raw = "SELLER ENTERPRISE 29ABCDE1234F1Z5 BALAJI TRADING CO 29ABZPB5530G1ZE Invoice No: MP-101 SUGAR BAG 17011490 1000.00 INR One Thousand Fifty Rupees Only"
+                ctx = InvoiceWorkContext(invoice_id="MP-101", raw_ocr_text=raw, page_texts=[raw, ""], qr_info={}, canonical=canon, audit={"fully_balanced": True}, document_index=doc_idx)
+                bus = PeerBus()
+                for cat in discover_bill_categories(ctx):
+                    h = REGISTRY.handler_for(cat)
+                    if h:
+                        ctx.agent_notes[cat] = h(ctx, bus, None)
+                self.assertIn("evidenceSpans", ctx.agent_notes["totals_words"])
+                regs_a = region_locator.locate_agent_regions([str(p1), str(p2)], canon, audit={"fully_balanced": True}, agent_notes=ctx.agent_notes, document_index=doc_idx, prefer_agent_zones=True)
+                by_a = {r["agentName"]: r for r in regs_a}
+                self.assertEqual(by_a["totals_words"]["pageIndex"], 1)
+                self.assertEqual(by_a["totals_words"]["zoneMethod"], "agent_emitted")
+                regs_b = region_locator.locate_agent_regions([str(p1), str(p2)], canon, audit={"fully_balanced": True}, agent_notes={}, document_index=doc_idx, prefer_agent_zones=False)
+                by_b = {r["agentName"]: r for r in regs_b}
+                self.assertEqual(by_b["totals_words"]["pageIndex"], 1)
+                self.assertEqual(by_b["totals_words"]["zoneMethod"], "heuristic_fallback")
+            finally:
+                region_locator._detect_word_boxes = orig_detect
 
 
 if __name__ == "__main__":
