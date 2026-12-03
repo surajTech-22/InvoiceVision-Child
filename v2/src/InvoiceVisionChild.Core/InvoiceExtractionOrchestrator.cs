@@ -139,8 +139,12 @@ public static class InvoiceExtractionOrchestrator
             psi.ArgumentList.Add("--memory-db");
             psi.ArgumentList.Add(Path.GetFullPath(request.MemoryDbPath));
         }
-        if (request.CachedPageOcrTexts.Count == resolvedFiles.Length &&
-            request.CachedPageOcrTexts.All(t => !string.IsNullOrWhiteSpace(t)))
+        if (request.ForceFreshOcr)
+        {
+            psi.ArgumentList.Add("--no-ocr-cache");
+        }
+        else if (request.CachedPageOcrTexts.Count == resolvedFiles.Length &&
+                 request.CachedPageOcrTexts.All(t => !string.IsNullOrWhiteSpace(t)))
         {
             var cachedOcrPath = Path.Combine(workDir, "cached_ocr.json");
             WriteJsonAtomically(cachedOcrPath, request.CachedPageOcrTexts);
@@ -266,8 +270,11 @@ public static class InvoiceExtractionOrchestrator
             SourceFiles = sourceDigests.ToList()
         };
 
-        if (result.DocumentType.Equals("Bill of Supply", StringComparison.OrdinalIgnoreCase) &&
-            (result.CgstTotal + result.SgstTotal + result.IgstTotal) > 0m)
+        if ((result.CgstTotal + result.SgstTotal + result.IgstTotal) > 0m &&
+            (string.IsNullOrWhiteSpace(result.DocumentType) ||
+             result.DocumentType.Equals("Bill of Supply", StringComparison.OrdinalIgnoreCase) ||
+             result.DocumentType.Equals("Invoice", StringComparison.OrdinalIgnoreCase) ||
+             result.DocumentType.Equals("Tax Invoice / Bill of Supply", StringComparison.OrdinalIgnoreCase)))
         {
             result.DocumentType = "Tax Invoice";
         }
@@ -536,6 +543,8 @@ public static class InvoiceExtractionOrchestrator
                     result.SkippedConflictLabels.Add(sk);
             }
         }
+
+        result.ReocrWarnings = ReadStrArray(root, "reocrWarnings");
 
         return result;
     }

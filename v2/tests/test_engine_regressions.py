@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.11")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.12")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -3753,6 +3753,211 @@ Net Amount Payable 7515.00"""
             self.assertTrue(crop_saved.is_file())
             with Image.open(crop_saved) as cim:
                 self.assertTrue(any(g > 150 and r < 50 and b < 50 for r, g, b in cim.getdata()))
+
+    def test_v21012_reocr_schema_locked_rate_labels_doctype_and_cache_guards(self) -> None:
+        import json
+        from unittest import mock
+        from PIL import Image
+        import ai_self_learning
+        import batch_manager
+        import gst_parser
+
+        # 1. All region schemas define required keys including detectedLabels; item_table requires rows & row fields
+        for ag_key, (_pr, sc) in hybrid_merger._USER_REGION_PROMPTS.items():
+            req = sc.get("required") or []
+            self.assertIn("detectedLabels", req, f"{ag_key} must require detectedLabels")
+        item_sc = hybrid_merger._USER_REGION_PROMPTS["item_table"][1]
+        self.assertIn("rows", item_sc["required"])
+        row_req = item_sc["properties"]["rows"]["items"]["required"]
+        for fld in ("description", "hsnSac", "quantity", "unit", "rate", "taxable", "gstRate", "lineTotal"):
+            self.assertIn(fld, row_req)
+
+        # 2. _infer_learned_field_role rejects noise/OCR gibberish on line_items and keeps real amount/total columns
+        self.assertEqual(hybrid_merger._infer_learned_field_role("line_items", "SI. No."), "")
+        self.assertEqual(hybrid_merger._infer_learned_field_role("line_items", "laky"), "")
+        self.assertEqual(hybrid_merger._infer_learned_field_role("line_items", "sekg"), "")
+        self.assertEqual(hybrid_merger._infer_learned_field_role("line_items", "uoqo"), "")
+        self.assertEqual(hybrid_merger._infer_learned_field_role("line_items", "Amount"), "total")
+        self.assertEqual(hybrid_merger._infer_learned_field_role("line_items", "Total Amt"), "total")
+        self.assertEqual(hybrid_merger._infer_learned_field_role("line_items", "Qty."), "qty")
+        self.assertTrue(ai_self_learning.is_noise_region_label("SI. No."))
+        self.assertTrue(ai_self_learning.is_noise_region_label("Ps."))
+
+        # 3. run_user_region_reocr preserves locked 5% rate when item_table crop has no GST column + honest failure when rows missing
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            src_im = td_p / "roopa.png"
+            Image.new("RGB", (600, 800), (255, 255, 255)).save(src_im)
+            existing_regions = [
+                {
+                    "agentName": "line_items",
+                    "regionId": "line_items#1",
+                    "pageIndex": 0,
+                    "x1": 0.1, "y1": 0.25, "x2": 0.9, "y2": 0.65,
+                    "hasRegion": True,
+                    "passed": True,
+                    "extractedBy": "LightOnOCR-2-1B-P2",
+                    "sourceEngine": "LightOnOCR-2-1B-P2",
+                }
+            ]
+            old_rows = [
+                {"description": "Bad", "hsnSac": "3210", "quantity": 10.0, "unit": "kg", "rate": 0.0, "taxable": 8200.0, "gstRate": 5.0, "cgst": 205.0, "sgst": 205.0, "lineTotal": 8610.0, "gstRateSource": "user_override", "lockGstRate": True},
+                {"description": "R2", "hsnSac": "2090", "quantity": 10.0, "unit": "kg", "rate": 0.0, "taxable": 2100.0, "gstRate": 5.0, "cgst": 52.5, "sgst": 52.5, "lineTotal": 2205.0, "gstRateSource": "user_override", "lockGstRate": True},
+                {"description": "R3", "hsnSac": "1200", "quantity": 10.0, "unit": "kg", "rate": 0.0, "taxable": 9800.0, "gstRate": 5.0, "cgst": 245.0, "sgst": 245.0, "lineTotal": 10290.0, "gstRateSource": "user_override", "lockGstRate": True},
+                {"description": "R4", "hsnSac": "1020", "quantity": 10.0, "unit": "kg", "rate": 0.0, "taxable": 2000.0, "gstRate": 5.0, "cgst": 50.0, "sgst": 50.0, "lineTotal": 2100.0, "gstRateSource": "user_override", "lockGstRate": True},
+                {"description": "R5", "hsnSac": "0931", "quantity": 20.0, "unit": "kg", "rate": 0.0, "taxable": 4200.0, "gstRate": 5.0, "cgst": 105.0, "sgst": 105.0, "lineTotal": 4410.0, "gstRateSource": "user_override", "lockGstRate": True},
+                {"description": "R6", "hsnSac": "4090", "quantity": 20.0, "unit": "kg", "rate": 0.0, "taxable": 3600.0, "gstRate": 5.0, "cgst": 90.0, "sgst": 90.0, "lineTotal": 3780.0, "gstRateSource": "user_override", "lockGstRate": True},
+                {"description": "R7", "hsnSac": "9100", "quantity": 10.0, "unit": "kg", "rate": 50.0, "taxable": 8795.0, "gstRate": 5.0, "cgst": 219.88, "sgst": 219.88, "lineTotal": 9234.76, "gstRateSource": "user_override", "lockGstRate": True},
+            ]
+            wo_base = {
+                "schema": "AAH-INVOICEVISION-WORKER-V1",
+                "engineUsed": "Hybrid(LightOnOCR-2-1B+Qwen3-VL-4B)",
+                "preprocessedImages": [str(src_im)],
+                "renderedPageImages": [str(src_im)],
+                "qrInfo": {},
+                "canonical": {
+                    "documentType": "Invoice",
+                    "invoiceNumber": "4054",
+                    "invoiceDate": "2026-10-05",
+                    "seller": {"name": "ROOPA BALAJI DATES", "gstin": "29AFTPC0969E1Z6"},
+                    "buyer": {"name": "Balaji Trading Co", "gstin": CLIENT_GSTIN},
+                    "rows": old_rows,
+                    "taxableTotal": 38695.0,
+                    "cgstTotal": 967.38,
+                    "sgstTotal": 967.38,
+                    "igstTotal": 0.0,
+                    "roundOff": -0.26,
+                    "invoiceTotal": 39999.50,
+                },
+                "rawOcrText": "",
+                "agentRegions": existing_regions,
+                "agentPipelineTrace": {},
+            }
+
+            # Case 3a: Qwen returns 7 corrected rows with gstRate=0 -> preserved 5% user override + balanced at 39999.50
+            qwen_rows = [
+                {"description": "Item 1", "hsnSac": "3210", "quantity": 10, "unit": "kg", "rate": 820, "discount": 0, "taxable": 8200, "gstRate": 0, "cgst": 0, "sgst": 0, "igst": 0, "cess": 0, "lineTotal": 8200},
+                {"description": "Item 2", "hsnSac": "2090", "quantity": 10, "unit": "kg", "rate": 210, "discount": 0, "taxable": 2100, "gstRate": 0, "cgst": 0, "sgst": 0, "igst": 0, "cess": 0, "lineTotal": 2100},
+                {"description": "Item 3", "hsnSac": "1200", "quantity": 10, "unit": "kg", "rate": 920, "discount": 0, "taxable": 9200, "gstRate": 0, "cgst": 0, "sgst": 0, "igst": 0, "cess": 0, "lineTotal": 9200},
+                {"description": "Item 4", "hsnSac": "1020", "quantity": 10, "unit": "kg", "rate": 200, "discount": 0, "taxable": 2000, "gstRate": 0, "cgst": 0, "sgst": 0, "igst": 0, "cess": 0, "lineTotal": 2000},
+                {"description": "Item 5", "hsnSac": "0931", "quantity": 20, "unit": "kg", "rate": 210, "discount": 0, "taxable": 4200, "gstRate": 0, "cgst": 0, "sgst": 0, "igst": 0, "cess": 0, "lineTotal": 4200},
+                {"description": "Item 6", "hsnSac": "4090", "quantity": 20, "unit": "kg", "rate": 180, "discount": 0, "taxable": 3600, "gstRate": 0, "cgst": 0, "sgst": 0, "igst": 0, "cess": 0, "lineTotal": 3600},
+                {"description": "Item 7", "hsnSac": "9100", "quantity": 10, "unit": "kg", "rate": 879.5, "discount": 0, "taxable": 8795, "gstRate": 0, "cgst": 0, "sgst": 0, "igst": 0, "cess": 0, "lineTotal": 8795},
+            ]
+            fake_ok = mock.MagicMock()
+            fake_ok.chat_image_stream.return_value = {
+                "text": json.dumps({
+                    "taxBasis": "Exclusive",
+                    "rows": qwen_rows,
+                    "detectedLabels": ["SI. No.", "Description", "HSN CODE", "Qty.", "Rate Rs.", "AMOUNT Rs.", "Ps."],
+                })
+            }
+            with mock.patch.object(hybrid_merger, "_rapidocr_boxes_fallback", return_value=("SI. No.\nDescription\nHSN CODE\nQty.\nRate\nAMOUNT\nlaky\nsekg\nuoqo", [])):
+                res_ok = hybrid_merger.run_user_region_reocr(
+                    json.loads(json.dumps(wo_base)),
+                    [{"agentName": "line_items", "regionId": "line_items#1", "pageIndex": 0, "x1": 0.1, "y1": 0.25, "x2": 0.9, "y2": 0.65}],
+                    llama_server=td_p / "llama-server.exe",
+                    qwen_model=td_p / "qwen.gguf",
+                    qwen_mmproj=None,
+                    work_dir=td_p / "reocr_ok",
+                    client_gstin=CLIENT_GSTIN,
+                    server_session=fake_ok,
+                    existing_regions=existing_regions,
+                )
+            self.assertAlmostEqual(res_ok["canonical"]["taxableTotal"], 38095.0, places=2)
+            self.assertAlmostEqual(res_ok["canonical"]["cgstTotal"], 952.38, places=2)
+            self.assertAlmostEqual(res_ok["canonical"]["sgstTotal"], 952.38, places=2)
+            self.assertTrue(all(r["gstRate"] == 5.0 for r in res_ok["canonical"]["rows"]))
+            self.assertTrue(res_ok["audit"]["fully_balanced"], res_ok["audit"]["blocking_issues"])
+            self.assertEqual(res_ok["reocrWarnings"], [])
+            pend_norms = {p["labelNorm"] for p in res_ok["pendingLearnedLabels"]}
+            self.assertFalse(any(x in pend_norms for x in ("sino", "ps", "laky", "sekg", "uoqo")))
+
+            # Case 3b: Qwen returns empty/no rows -> keeps old rows, does NOT stamp User Region Re-OCR, emits warning & 0 pending labels
+            fake_bad = mock.MagicMock()
+            fake_bad.chat_image_stream.return_value = {
+                "text": json.dumps({"taxBasis": "Inclusive", "detectedLabels": ["SI. No.", "Description", "Qty.", "Rate"]})
+            }
+            wo_bad = json.loads(json.dumps(wo_base))
+            with mock.patch.object(hybrid_merger, "_rapidocr_boxes_fallback", return_value=("SI. No.\nDescription\nQty.\nRate\nlaky\nsekg\nuoqo", [])):
+                res_bad = hybrid_merger.run_user_region_reocr(
+                    wo_bad,
+                    [{"agentName": "line_items", "regionId": "line_items#1", "pageIndex": 0, "x1": 0.1, "y1": 0.25, "x2": 0.9, "y2": 0.65}],
+                    llama_server=td_p / "llama-server.exe",
+                    qwen_model=td_p / "qwen.gguf",
+                    qwen_mmproj=None,
+                    work_dir=td_p / "reocr_bad",
+                    client_gstin=CLIENT_GSTIN,
+                    server_session=fake_bad,
+                    existing_regions=existing_regions,
+                )
+            self.assertEqual(res_bad["regionsUpdated"], [])
+            self.assertTrue(len(res_bad["reocrWarnings"]) == 1)
+            self.assertEqual(res_bad["pendingLearnedLabels"], [])
+            self.assertNotIn("UserRegionReOCR", wo_bad["engineUsed"])
+            li_box = next(r for r in res_bad["agentRegions"] if r["agentName"] == "line_items")
+            self.assertEqual(li_box["extractedBy"], "LightOnOCR-2-1B-P2")
+            self.assertTrue(li_box["isModified"])
+
+        # 4. Generic "Invoice" + GST > 0 -> "Tax Invoice", while "Credit Note" stays "Credit Note"
+        canon_inv = gst_parser.normalize_canonical_dict(
+            {
+                "documentType": "Invoice",
+                "seller": {"name": "ROOPA BALAJI DATES", "gstin": "29AFTPC0969E1Z6"},
+                "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+                "rows": [{"description": "DATES", "taxable": 100.0, "gstRate": 5.0, "cgst": 2.5, "sgst": 2.5, "lineTotal": 105.0}],
+                "taxableTotal": 100.0,
+                "cgstTotal": 2.5,
+                "sgstTotal": 2.5,
+                "invoiceTotal": 105.0,
+            },
+            f"INVOICE\nROOPA BALAJI DATES\n29AFTPC0969E1Z6\n{CLIENT_GSTIN}",
+            known_client_gstin=CLIENT_GSTIN,
+        )
+        self.assertEqual(canon_inv["documentType"], "Tax Invoice")
+        canon_cn = gst_parser.normalize_canonical_dict(
+            {
+                "documentType": "Credit Note",
+                "seller": {"name": "ROOPA BALAJI DATES", "gstin": "29AFTPC0969E1Z6"},
+                "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+                "rows": [{"description": "DATES", "taxable": 100.0, "gstRate": 5.0, "cgst": 2.5, "sgst": 2.5, "lineTotal": 105.0}],
+                "taxableTotal": 100.0,
+                "cgstTotal": 2.5,
+                "sgstTotal": 2.5,
+                "invoiceTotal": 105.0,
+            },
+            f"CREDIT NOTE\nROOPA BALAJI DATES\n29AFTPC0969E1Z6\n{CLIENT_GSTIN}",
+            known_client_gstin=CLIENT_GSTIN,
+        )
+        self.assertEqual(canon_cn["documentType"], "Credit Note")
+
+        # 5. OCR cache guards: legacy unverified band_recovered rejected, verified accepted, bypass_ocr_cache skips cache
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            mgr = batch_manager.ManagerAgent(
+                llama_server=td_p / "llama-server.exe",
+                lighton_model=td_p / "LightOnOCR-2-1B-Q8_0.gguf",
+                lighton_mmproj=td_p / "mmproj.gguf",
+                paddlex_cache=td_p / "pdx",
+                cache_dir=td_p / "cache",
+                threads=4,
+            )
+            try:
+                mgr._write_ocr_cache("sha_old_bad", "<p>old</p>", "band_recovered", False)
+                self.assertIsNone(mgr._read_ocr_cache("sha_old_bad"))
+
+                mgr._write_ocr_cache("sha_ok", "<p>good</p>", "band_recovered", False, verified_balanced=True)
+                self.assertIsNotNone(mgr._read_ocr_cache("sha_ok"))
+
+                dummy_img = td_p / "p.png"
+                dummy_img.write_bytes(b"png")
+                with mock.patch.object(mgr, "_ensure_ocr_session") as mock_srv:
+                    mock_srv.return_value.chat_image_stream.return_value = {"text": "<p>fresh</p>", "finish_reason": "stop", "truncated": False}
+                    res_fresh = mgr._ocr_single_page_child(1, dummy_img, "sha_ok", td_p / "logs", "INV-BYP", None, bypass_cache=True)
+                self.assertFalse(res_fresh["cached"])
+                self.assertEqual(res_fresh["text"], "<p>fresh</p>")
+            finally:
+                mgr.shutdown()
 
 
 if __name__ == "__main__":

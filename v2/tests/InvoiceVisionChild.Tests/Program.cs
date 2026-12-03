@@ -23,7 +23,8 @@ internal static class Program
             ("InvoiceMathVerifier accepts balanced QR total when unpriced free lines account for extra QR item count", TestQrFreeItemCountTolerance),
             ("InvoiceLineItem raises INotifyPropertyChanged for UI edits and MathStatus updates", TestInvoiceLineItemNotifyPropertyChanged),
             ("AgentCalculationEngine supports Exclusive/Inclusive toggle, 0% lock, row merge, free/ignored classification & address/PAN mapping", TestAgentCalculationEngineAndAddressPanMapping),
-            ("URP supplier-memory direction, dual-title Bill of Supply upgrade, and GSTIN-PAN sync", TestV21011AuditFixes)
+            ("URP supplier-memory direction, dual-title Bill of Supply upgrade, and GSTIN-PAN sync", TestV21011AuditFixes),
+            ("v2.10.12 Invoice+GST upgrade, URP verified status/score=100, ReocrWarnings & ForceFreshOcr", TestV21012AuditFixes)
         };
 
         var passed = 0;
@@ -1072,5 +1073,115 @@ internal static class Program
         Check(conv.Direction == "Purchase", $"URP buyer with confirmed supplierMemory must infer Purchase (got {conv.Direction})");
         Check(conv.Seller.Pan == seller[2..12], $"Seller PAN must sync to valid seller GSTIN PAN (got {conv.Seller.Pan})");
         Check(string.IsNullOrEmpty(conv.Buyer.Pan), $"URP buyer must not inherit seller PAN (got {conv.Buyer.Pan})");
+    }
+
+    private static void TestV21012AuditFixes()
+    {
+        var seller = "29AEIPK0028E1Z" + GstChecksumValidator.ComputeCheckDigit("29AEIPK0028E1Z");
+        var client = "29ABZPB5530G1Z" + GstChecksumValidator.ComputeCheckDigit("29ABZPB5530G1Z");
+
+        // 1. Generic "Invoice" + GST > 0 upgrades to "Tax Invoice", while "Credit Note" stays "Credit Note"
+        var invWithGst = new InvoiceExtractionResult
+        {
+            DocumentType = "Invoice",
+            InvoiceNumber = "4054",
+            InvoiceDate = "2026-10-05",
+            Direction = "Purchase",
+            Seller = new InvoicePartyInfo { Name = "ROOPA BALAJI DATES", Gstin = seller },
+            Buyer = new InvoicePartyInfo { Name = "BALAJI TRADING CO", Gstin = client },
+            TaxableTotal = 1000m,
+            CgstTotal = 25m,
+            SgstTotal = 25m,
+            InvoiceTotal = 1050m,
+            Rows = [new InvoiceLineItem { Description = "DATES", Quantity = 10m, Rate = 100m, Taxable = 1000m, GstRate = 5m, Cgst = 25m, Sgst = 25m, LineTotal = 1050m }]
+        };
+        var workerInvJson = JsonSerializer.Serialize(new
+        {
+            engineUsed = "Hybrid",
+            elapsedSec = 2.0,
+            qrInfo = new { },
+            reocrWarnings = new[] { "line_items: sample warning" },
+            canonical = new
+            {
+                documentType = "Invoice",
+                invoiceNumber = "4054",
+                invoiceDate = "2026-10-05",
+                seller = new { name = "ROOPA BALAJI DATES", gstin = seller },
+                buyer = new { name = "BALAJI TRADING CO", gstin = client },
+                taxableTotal = 1000m,
+                cgstTotal = 25m,
+                sgstTotal = 25m,
+                invoiceTotal = 1050m,
+                rows = new[] { new { description = "DATES", quantity = 10m, rate = 100m, taxable = 1000m, gstRate = 5m, cgst = 25m, sgst = 25m, lineTotal = 1050m } }
+            }
+        });
+        var convInv = InvoiceExtractionOrchestrator.ConvertWorkerPayloadToResult(workerInvJson, new InvoiceExtractionRequest { ClientGstin = client, ForceFreshOcr = true }, []);
+        Check(convInv.DocumentType == "Tax Invoice", $"Expected generic 'Invoice' with GST > 0 to upgrade to 'Tax Invoice', got '{convInv.DocumentType}'");
+        Check(convInv.ReocrWarnings.Count == 1 && convInv.ReocrWarnings[0] == "line_items: sample warning", "ReocrWarnings must deserialize cleanly");
+
+        var workerCnJson = JsonSerializer.Serialize(new
+        {
+            engineUsed = "LightOnOCR-2-1B-P2",
+            elapsedSec = 1.0,
+            qrInfo = new { },
+            canonical = new
+            {
+                documentType = "Credit Note",
+                invoiceNumber = "CN-10",
+                seller = new { name = "ROOPA BALAJI DATES", gstin = seller },
+                buyer = new { name = "BALAJI TRADING CO", gstin = client },
+                taxableTotal = 100m,
+                cgstTotal = 2.5m,
+                sgstTotal = 2.5m,
+                invoiceTotal = 105m
+            }
+        });
+        var convCn = InvoiceExtractionOrchestrator.ConvertWorkerPayloadToResult(workerCnJson, new InvoiceExtractionRequest { ClientGstin = client }, []);
+        Check(convCn.DocumentType == "Credit Note", $"Credit Note with GST must remain Credit Note, got '{convCn.DocumentType}'");
+
+        // 2. URP buyer (empty GSTIN) with valid Seller GSTIN, resolved Purchase direction & balanced math verifies cleanly (Score 100, Verified)
+        var urpRes = new InvoiceExtractionResult
+        {
+            DocumentType = "Tax Invoice",
+            InvoiceNumber = "IN14461427005156",
+            InvoiceDate = "2026-09-08",
+            Direction = "Purchase",
+            Seller = new InvoicePartyInfo { Name = "Sree General Agencies", Gstin = seller },
+            Buyer = new InvoicePartyInfo { Name = "BALAJI TRADERS BH", Gstin = string.Empty },
+            SupplierMemory = new SupplierMemorySummary { ProfileFound = true, Gstin = seller, ConfirmedCount = 11, PreferredDirection = "Purchase" },
+            TaxableTotal = 884.52m,
+            CgstTotal = 22.11m,
+            SgstTotal = 22.11m,
+            RoundOff = 0.26m,
+            InvoiceTotal = 929.00m,
+            Rows = [new InvoiceLineItem { Description = "KD Green", HsnSac = "09023020", Quantity = 12m, Rate = 73.71m, Taxable = 884.52m, GstRate = 5m, Cgst = 22.11m, Sgst = 22.11m, LineTotal = 928.74m }]
+        };
+        InvoiceMathVerifier.Verify(urpRes, client, "Purchase");
+        Check(urpRes.Status == "Verified" && urpRes.Verification.IsBalanced && urpRes.Verification.Score == 100,
+            $"Balanced URP invoice with resolved Purchase direction must verify cleanly: Status={urpRes.Status}, Score={urpRes.Verification.Score}, Warnings={string.Join("; ", urpRes.Verification.Warnings)}");
+
+        // 3. Blank buyer + Unknown direction still flags ReviewRequired with Buyer GSTIN warning
+        var unkUrp = new InvoiceExtractionResult
+        {
+            DocumentType = "Tax Invoice",
+            InvoiceNumber = "INV-UNK",
+            InvoiceDate = "2026-09-08",
+            Direction = "Unknown",
+            Seller = new InvoicePartyInfo { Name = "Unknown Supplier", Gstin = seller },
+            Buyer = new InvoicePartyInfo { Name = string.Empty, Gstin = string.Empty },
+            TaxableTotal = 100m,
+            CgstTotal = 2.5m,
+            SgstTotal = 2.5m,
+            InvoiceTotal = 105m
+        };
+        InvoiceMathVerifier.Verify(unkUrp, client, "Auto");
+        Check(unkUrp.Status == "ReviewRequired" && !unkUrp.Verification.IsBalanced && unkUrp.Verification.Warnings.Any(w => w.Contains("Buyer GSTIN not detected")),
+            "Unknown direction with blank Buyer must still remain ReviewRequired with Buyer GSTIN warning");
+
+        // 4. ForceFreshOcr round-trip on InvoiceExtractionRequest
+        var reqRound = JsonSerializer.Deserialize<InvoiceExtractionRequest>(
+            JsonSerializer.Serialize(new InvoiceExtractionRequest { ClientGstin = client, ForceFreshOcr = true }));
+        Check(reqRound is { ForceFreshOcr: true }, "ForceFreshOcr must round-trip cleanly");
+        _ = invWithGst;
     }
 }

@@ -4298,7 +4298,12 @@ def parse_document_text_to_canonical(
 
     einv_details = extract_einvoice_details(raw_text, qr_einvoice)
     detected_doc_type = detect_document_type(first_page_lines if len(page_texts) > 1 else plain_lines, qr_einvoice)
-    if detected_doc_type == "Bill of Supply" and (cgst_total + sgst_total + igst_total) > 0.01:
+    if (cgst_total + sgst_total + igst_total) > 0.01 and detected_doc_type.strip().lower() in (
+        "",
+        "bill of supply",
+        "invoice",
+        "tax invoice / bill of supply",
+    ):
         detected_doc_type = "Tax Invoice"
     raw_dict = {
         "seller": {"name": seller_name, "gstin": seller_gstin, "address": seller_address, "pan": seller_pan, "pincode": seller_pincode},
@@ -4665,7 +4670,12 @@ def normalize_canonical_dict(
     ack_dt_val = normalize_date(ack_dt_raw) if ack_dt_raw else einv_norm["ackDate"]
 
     doc_type_val = str(obj.get("documentType") or "Tax Invoice").strip() or "Tax Invoice"
-    if doc_type_val == "Bill of Supply" and (cgst_total + sgst_total + igst_total) > 0.01:
+    if (cgst_total + sgst_total + igst_total) > 0.01 and doc_type_val.strip().lower() in (
+        "",
+        "bill of supply",
+        "invoice",
+        "tax invoice / bill of supply",
+    ):
         doc_type_val = "Tax Invoice"
 
     canon = {

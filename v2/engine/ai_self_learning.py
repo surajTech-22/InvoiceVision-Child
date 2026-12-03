@@ -352,8 +352,9 @@ _LABEL_ABBREV_EXPANSIONS: Dict[str, str] = {
 }
 
 _NOISE_REGION_NORMS = {
-    "total", "amt", "amount", "value", "val", "inr", "rs", "rupees",
+    "total", "amt", "amount", "value", "val", "inr", "rs", "rupees", "ps", "paise",
     "na", "nil", "none", "page", "date", "code", "sl", "sr", "sno", "slno",
+    "sino", "srno", "serialno", "serialnumber", "itemno", "lineno",
 }
 
 

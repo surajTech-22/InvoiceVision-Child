@@ -51,8 +51,11 @@ public static partial class InvoiceStructuredParser
 
         ParseTablesAndTotals(result.RawTablesHtml, lines, result);
 
-        if (result.DocumentType.Equals("Bill of Supply", StringComparison.OrdinalIgnoreCase) &&
-            (result.CgstTotal + result.SgstTotal + result.IgstTotal) > 0m)
+        if ((result.CgstTotal + result.SgstTotal + result.IgstTotal) > 0m &&
+            (string.IsNullOrWhiteSpace(result.DocumentType) ||
+             result.DocumentType.Equals("Bill of Supply", StringComparison.OrdinalIgnoreCase) ||
+             result.DocumentType.Equals("Invoice", StringComparison.OrdinalIgnoreCase) ||
+             result.DocumentType.Equals("Tax Invoice / Bill of Supply", StringComparison.OrdinalIgnoreCase)))
         {
             result.DocumentType = "Tax Invoice";
         }

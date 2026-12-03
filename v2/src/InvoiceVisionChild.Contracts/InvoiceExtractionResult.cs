@@ -162,6 +162,9 @@ public sealed class InvoiceExtractionResult
 
     [JsonPropertyName("skippedConflictLabels")]
     public List<SkippedConflictLabel> SkippedConflictLabels { get; set; } = [];
+
+    [JsonPropertyName("reocrWarnings")]
+    public List<string> ReocrWarnings { get; set; } = [];
 }
 
 public sealed class SupplierMemorySummary

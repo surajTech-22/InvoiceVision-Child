@@ -612,6 +612,7 @@ def main() -> int:
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--memory-db", default="", help="Optional path to SQLite supplier_memory.db")
     parser.add_argument("--cached-ocr-json", help="Optional JSON array of per-page cached LightOnOCR strings for instant multi-page stitching")
+    parser.add_argument("--no-ocr-cache", action="store_true", help="Bypass SHA-256 LightOnOCR page cache and run fresh visual OCR")
     parser.add_argument("--no-daemon", action="store_true", help="Run in-process and exit immediately after batch/job completes")
     parser.add_argument("--daemon", action="store_true", help="Serve warm ManagerAgent HTTP endpoint until idle timeout")
     parser.add_argument("--idle-timeout", type=float, default=45.0, help="Daemon idle auto-exit timeout in seconds")
@@ -660,6 +661,7 @@ def main() -> int:
                     direction=str(item.get("direction") or args.direction or "Auto"),
                     memory_db=Path(item["memoryDb"]) if item.get("memoryDb") else (Path(args.memory_db) if args.memory_db else None),
                     cached_ocr_json=Path(item["cachedOcrJson"]) if item.get("cachedOcrJson") else None,
+                    bypass_ocr_cache=bool(item.get("bypassOcrCache") or item.get("forceFreshOcr") or args.no_ocr_cache),
                 )
             )
         summary = run_batch_jobs(
@@ -1050,6 +1052,7 @@ def main() -> int:
                     "direction": args.direction,
                     "memoryDb": args.memory_db,
                     "cachedOcrJson": args.cached_ocr_json,
+                    "bypassOcrCache": bool(args.no_ocr_cache),
                     "textModel": str(q_txt_req) if q_txt_req.is_file() else "",
                     "mmprojPath": str(q_mm_req) if q_mm_req.is_file() else "",
                 }
@@ -1306,6 +1309,7 @@ def main() -> int:
             direction=args.direction,
             memory_db=Path(args.memory_db) if args.memory_db else None,
             cached_ocr_json=Path(args.cached_ocr_json) if args.cached_ocr_json else None,
+            bypass_ocr_cache=bool(args.no_ocr_cache),
             text_model=q_txt_default if q_txt_default.is_file() else None,
             qwen_mmproj=q_mm_default if q_mm_default.is_file() else None,
         )

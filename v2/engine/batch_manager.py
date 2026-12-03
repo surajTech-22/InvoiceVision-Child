@@ -83,6 +83,7 @@ class BatchJob:
     direction: str = "Auto"
     memory_db: Optional[Path] = None
     cached_ocr_json: Optional[Path] = None
+    bypass_ocr_cache: bool = False
     text_model: Optional[Path] = None
     qwen_mmproj: Optional[Path] = None
     source_sha256: List[Dict[str, Any]] = field(default_factory=list)
@@ -390,13 +391,22 @@ class ManagerAgent:
         if cp.is_file():
             try:
                 data = json.loads(cp.read_text(encoding="utf-8"))
+                if data.get("finish_reason") == "band_recovered" and not data.get("verifiedBalanced"):
+                    return None
                 if data.get("model") == self.lighton_model.name and isinstance(data.get("text"), str) and not data.get("truncated"):
                     return data
             except Exception:
                 pass
         return None
 
-    def _write_ocr_cache(self, img_sha: str, text: str, finish_reason: str, truncated: bool) -> None:
+    def _write_ocr_cache(
+        self,
+        img_sha: str,
+        text: str,
+        finish_reason: str,
+        truncated: bool,
+        verified_balanced: bool = False,
+    ) -> None:
         cp = self._ocr_cache_path(img_sha)
         tmp = cp.with_suffix(".tmp")
         tmp.write_text(
@@ -407,6 +417,7 @@ class ManagerAgent:
                     "text": text,
                     "finish_reason": finish_reason,
                     "truncated": truncated,
+                    "verifiedBalanced": bool(verified_balanced),
                     "ts": round(time.time(), 3),
                 },
                 ensure_ascii=False,
@@ -492,7 +503,7 @@ class ManagerAgent:
                     for p in job.input_paths
                 ]
                 page_shas = [sha256_file(p) for p in raw_pages]
-                all_cached = all(self._read_ocr_cache(ps) is not None for ps in page_shas)
+                all_cached = False if job.bypass_ocr_cache else all(self._read_ocr_cache(ps) is not None for ps in page_shas)
                 self.tracker.record_child_agent(job.invoice_id, "PREP_QR", "cache_probe_child", (time.perf_counter() - t0) * 1000.0, detail={"cacheReady": all_cached})
                 return src_meta, page_shas, all_cached
 
@@ -563,13 +574,22 @@ class ManagerAgent:
             self._prep_job_pool.submit(self._prep_one_job, pkt)
 
     # ---------------- Stage 2: Parallel Child Visual OCR (Single Warm Server + Strip Repair) ----------------
-    def _ocr_single_page_child(self, idx: int, p2_img: Path, p_sha: str, log_dir: Path, invoice_id: str, cached_text: Optional[str]) -> Dict[str, Any]:
+    def _ocr_single_page_child(
+        self,
+        idx: int,
+        p2_img: Path,
+        p_sha: str,
+        log_dir: Path,
+        invoice_id: str,
+        cached_text: Optional[str],
+        bypass_cache: bool = False,
+    ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         if cached_text is not None:
             self.tracker.record_child_agent(invoice_id, "VISUAL_OCR", f"visual_ocr_cache_p{idx}", (time.perf_counter() - t0) * 1000.0)
             return {"idx": idx, "text": cached_text, "finish_reason": "cache_override", "truncated": False, "cached": True}
 
-        cached = self._read_ocr_cache(p_sha)
+        cached = None if bypass_cache else self._read_ocr_cache(p_sha)
         if cached is not None:
             self.tracker.record_child_agent(invoice_id, "VISUAL_OCR", f"visual_ocr_cache_p{idx}", (time.perf_counter() - t0) * 1000.0)
             return {"idx": idx, "text": cached["text"], "finish_reason": f"cache:{cached.get('finish_reason', 'stop')}", "truncated": False, "cached": True}
@@ -742,6 +762,7 @@ class ManagerAgent:
                         log_dir,
                         job.invoice_id,
                         cached_override[0] if cached_override is not None else None,
+                        bypass_cache=job.bypass_ocr_cache,
                     )
                 ]
             else:
@@ -754,6 +775,7 @@ class ManagerAgent:
                         log_dir,
                         job.invoice_id,
                         cached_override[idx - 1] if cached_override is not None else None,
+                        job.bypass_ocr_cache,
                     )
                     for idx, (p2_img, p_sha) in enumerate(zip(p2_paths, page_shas), 1)
                 ]
@@ -1226,10 +1248,10 @@ class ManagerAgent:
                             and str(ctx.page_texts[0] or "").strip()
                             and len(ctx.canonical.get("rows") or []) >= 1
                             and float(ctx.canonical.get("invoiceTotal") or 0.0) > 0.0
-                            and (audit.get("fully_balanced") or not audit.get("truncated"))
+                            and bool(audit.get("fully_balanced"))
                         ):
                             try:
-                                self._write_ocr_cache(page_shas[0], ctx.page_texts[0], "band_recovered", False)
+                                self._write_ocr_cache(page_shas[0], ctx.page_texts[0], "band_recovered", False, verified_balanced=True)
                             except Exception:
                                 pass
 
@@ -1939,6 +1961,7 @@ def serve_warm_daemon(
                     direction=str(req.get("direction") or "Auto"),
                     memory_db=Path(req["memoryDb"]) if req.get("memoryDb") else None,
                     cached_ocr_json=Path(req["cachedOcrJson"]) if req.get("cachedOcrJson") else None,
+                    bypass_ocr_cache=bool(req.get("bypassOcrCache") or req.get("forceFreshOcr")),
                     text_model=Path(req["textModel"]) if req.get("textModel") else manager.default_text_model,
                     qwen_mmproj=Path(req["mmprojPath"]) if req.get("mmprojPath") else manager.qwen_mmproj,
                 )

@@ -25,7 +25,13 @@ public static class InvoiceMathVerifier
         result.CreditNoteTotal = Math.Abs(result.CreditNoteTotal);
 
         UpdatePartyStateAndValidity(result.Seller, "Seller", passed, warnings, errors);
-        UpdatePartyStateAndValidity(result.Buyer, "Buyer", passed, warnings, errors);
+        var allowUnregisteredBuyer = string.IsNullOrWhiteSpace(result.Buyer.Gstin) &&
+            result.Seller.GstinValid &&
+            (result.Direction.Equals("Purchase", StringComparison.OrdinalIgnoreCase) ||
+             result.Direction.Equals("Sales", StringComparison.OrdinalIgnoreCase)) &&
+            (!string.IsNullOrWhiteSpace(result.Buyer.Name) ||
+             (result.SupplierMemory is { ProfileFound: true, ConfirmedCount: > 0 }));
+        UpdatePartyStateAndValidity(result.Buyer, "Buyer", passed, warnings, errors, allowUnregisteredBuyer, result.Direction);
 
         if (result.Seller.Gstin.Length == 15 && result.Buyer.Gstin.Length == 15 &&
             result.Seller.Gstin.Equals(result.Buyer.Gstin, StringComparison.OrdinalIgnoreCase))
@@ -323,13 +329,18 @@ public static class InvoiceMathVerifier
         string role,
         List<string> passed,
         List<string> warnings,
-        List<string> errors)
+        List<string> errors,
+        bool allowMissingGstin = false,
+        string resolvedDirection = "")
     {
         party.Gstin = GstChecksumValidator.NormalizeGstin(party.Gstin);
         if (party.Gstin.Length == 0)
         {
             party.GstinValid = false;
-            warnings.Add($"{role} GSTIN not detected.");
+            if (allowMissingGstin)
+                passed.Add($"{role} unregistered / URP (no {role} GSTIN printed; direction resolved as {resolvedDirection}).");
+            else
+                warnings.Add($"{role} GSTIN not detected.");
             return;
         }
 

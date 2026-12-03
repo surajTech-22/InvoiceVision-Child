@@ -760,6 +760,10 @@ public partial class MainWindow
                 _runCts.Token);
             BindResult(updated);
             var msgParts = new List<string>();
+            if (updated.ReocrWarnings.Count > 0)
+            {
+                msgParts.Add("\u26A0 " + string.Join("; ", updated.ReocrWarnings));
+            }
             if (updated.SkippedConflictLabels.Count > 0)
             {
                 var firstSkip = updated.SkippedConflictLabels[0];

@@ -54,6 +54,9 @@ public sealed class InvoiceExtractionRequest
     [JsonPropertyName("cachedPageOcrTexts")]
     public List<string> CachedPageOcrTexts { get; set; } = [];
 
+    [JsonPropertyName("forceFreshOcr")]
+    public bool ForceFreshOcr { get; set; }
+
     [JsonPropertyName("memoryDbPath")]
     public string MemoryDbPath { get; set; } = string.Empty;
 }
