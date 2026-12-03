@@ -364,6 +364,15 @@ def _infer_client_names_from_raw(raw_text: str, client_gstin: str, known_client_
     return out
 
 
+def _get_post_tax_discount(inv: Dict[str, Any]) -> float:
+    explicit = round2(abs(float(inv.get("postTaxDiscountTotal") or 0.0)))
+    if explicit > 0.0:
+        return explicit
+    if str(inv.get("discountMode") or "").strip().lower() == "posttax":
+        return round2(abs(float(inv.get("invoiceDiscount") or 0.0)))
+    return 0.0
+
+
 def enforce_post_extraction_ground_rules(
     inv: Dict[str, Any],
     raw_text: str = "",
@@ -669,8 +678,9 @@ def enforce_post_extraction_ground_rules(
                     rem_sg = round2(sum(float(r.get("sgst") or 0.0) for r in rem_rows))
                     rem_ig = round2(sum(float(r.get("igst") or 0.0) for r in rem_rows))
                     rem_tax = round2(rem_cg + rem_sg + rem_ig)
+                    hdr_post_disc = _get_post_tax_discount(inv)
                     split_ok = rem_ig > 0.0 or abs(rem_cg - rem_sg) <= 0.15
-                    if split_ok and abs((rem_tx + rem_tax + hdr_cess - hdr_cn) - hdr_tot) <= 1.05:
+                    if split_ok and abs((rem_tx + rem_tax + hdr_cess - hdr_cn - hdr_post_disc) - hdr_tot) <= 1.05:
                         repairs.append(f"Rule4: dropped {len(promo_suspects)} spurious promo row(s) so remaining rows reconcile to {hdr_tot}")
                         inv["rows"] = rem_rows
                         inv["taxableTotal"] = rem_tx
@@ -682,8 +692,9 @@ def enforce_post_extraction_ground_rules(
                         hdr_tx = rem_tx
                         hdr_tax = rem_tax
 
+    hdr_post_disc = _get_post_tax_discount(inv)
     row_tx_sum = round2(sum(float(r.get("taxable") or 0.0) for r in rows_list))
-    if hdr_tot > 0 and hdr_tax > 0.05 and hdr_cn <= 0.05 and abs(hdr_tx - hdr_tot) <= 0.50:
+    if hdr_tot > 0 and hdr_tax > 0.05 and hdr_cn <= 0.05 and hdr_post_disc <= 0.05 and abs(hdr_tx - hdr_tot) <= 0.50:
         if row_tx_sum > 0 and abs((row_tx_sum + hdr_tax + hdr_cess) - hdr_tot) <= 1.05:
             inv["taxableTotal"] = row_tx_sum
             repairs.append(f"Rule4: replaced header taxableTotal ({hdr_tx} -> {row_tx_sum}) so Taxable != Grand Total")
@@ -700,7 +711,7 @@ def enforce_post_extraction_ground_rules(
         slabs_list = inv.get("gstSlabs") or []
         slab_cess_sum = round2(sum(float(s.get("cess") or 0.0) for s in slabs_list))
         if row_cess_sum <= 0.01 and slab_cess_sum <= 0.01:
-            without_cess = round2(hdr_tx + hdr_tax - hdr_cn + hdr_ro)
+            without_cess = round2(hdr_tx + hdr_tax - hdr_cn - hdr_post_disc + hdr_ro)
             with_cess = round2(without_cess + hdr_cess)
             if abs(without_cess - hdr_tot) <= 2.00 and abs(with_cess - hdr_tot) > 2.00:
                 inv["cessTotal"] = 0.0
@@ -708,7 +719,7 @@ def enforce_post_extraction_ground_rules(
                 hdr_cess = 0.0
 
     if hdr_ro == 0.0 and hdr_tot > 0 and hdr_tx > 0:
-        exp_no_ro = round2(hdr_tx + hdr_tax + hdr_cess - hdr_cn)
+        exp_no_ro = round2(hdr_tx + hdr_tax + hdr_cess - hdr_cn - hdr_post_disc)
         diff_ro = round2(hdr_tot - exp_no_ro)
         if 0.01 <= abs(diff_ro) <= 0.99:
             inv["roundOff"] = diff_ro
@@ -1098,11 +1109,7 @@ def audit_invoice_math(
     header_cgst_sgst_ok = (igst_total > 0) or (abs(cgst_total - sgst_total) <= 0.005)
     header_tax_cap_ok = eff_tx <= 0 or eff_tax <= eff_tx * 0.42
 
-    post_tax_disc = (
-        abs(float(inv.get("invoiceDiscount") or 0.0))
-        if str(inv.get("discountMode") or "").strip().lower() == "posttax"
-        else 0.0
-    )
+    post_tax_disc = _get_post_tax_discount(inv)
     expected_grand = eff_tx + eff_tax + eff_cess - credit_note - post_tax_disc + round_off
     grand_diff = abs(expected_grand - invoice_total) if invoice_total > 0 else 9999.0
     grand_balanced = invoice_total > 0 and (
@@ -1151,11 +1158,24 @@ def audit_invoice_math(
     if not seller_ok:
         blocking_issues.append("Seller GSTIN checksum invalid or missing.")
 
+    sg_norm = re.sub(r"[^A-Z0-9]", "", str(seller_gstin or "").upper())
+    bg_norm = re.sub(r"[^A-Z0-9]", "", str(buyer_gstin or "").upper())
+    if (
+        seller_ok
+        and buyer_ok
+        and len(sg_norm) >= 2
+        and len(bg_norm) >= 2
+        and sg_norm[:2] != bg_norm[:2]
+        and (cgst_total > 0.01 or sgst_total > 0.01)
+        and igst_total <= 0.01
+    ):
+        blocking_issues.append(
+            f"Inter-state invoice (Seller state {sg_norm[:2]} != Buyer state {bg_norm[:2]}) cannot book CGST+SGST instead of IGST."
+        )
+
     cg_norm = re.sub(r"[^A-Z0-9]", "", (known_client_gstin or "").upper())
     is_sales_dir = (direction_hint or "Auto").strip().lower() == "sales"
     if cg_norm and is_valid_gstin(cg_norm):
-        sg_norm = re.sub(r"[^A-Z0-9]", "", str(seller_gstin or "").upper())
-        bg_norm = re.sub(r"[^A-Z0-9]", "", str(buyer_gstin or "").upper())
         if not is_sales_dir and sg_norm == cg_norm:
             blocking_issues.append("Client GSTIN cannot be assigned to Seller on a Purchase invoice.")
         elif is_sales_dir and bg_norm == cg_norm:
@@ -1428,7 +1448,8 @@ def _audit_child_totals_words(inv: Dict[str, Any], meta_ctx: Dict[str, Any]) -> 
     cess = float(inv.get("cessTotal") or 0.0)
     ro = float(inv.get("roundOff") or 0.0)
     cn = float(inv.get("creditNoteTotal") or 0.0)
-    expected_grand = tx + eff_tax + cess - cn + ro
+    ptd = _get_post_tax_discount(inv)
+    expected_grand = tx + eff_tax + cess - cn - ptd + ro
     blocking: List[str] = []
     if not base.get("grand_balanced"):
         blocking.append(f"Taxable + Tax - CreditNote + RoundOff ({expected_grand:.2f}) != Invoice Total ({inv_tot:.2f}).")

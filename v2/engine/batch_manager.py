@@ -901,6 +901,26 @@ class ManagerAgent:
                             direction_hint=job.direction,
                         )
                         if (
+                            isinstance(pre_canon, dict)
+                            and (not pre_audit.get("fully_balanced") or pre_audit.get("missing_invoice_date"))
+                            and job.memory_db
+                            and Path(str(job.memory_db)).is_file()
+                        ):
+                            try:
+                                from supplier_memory import apply_supplier_memory
+
+                                mem_meta_pre = apply_supplier_memory(pre_canon, str(job.memory_db), client_gstin=job.client_gstin)
+                                if mem_meta_pre.get("appliedRules"):
+                                    pre_audit = audit_invoice_math(
+                                        pre_canon,
+                                        raw_text=combined_str,
+                                        qr_einvoice=qr_info_pre.get("einvoice"),
+                                        known_client_gstin=job.client_gstin,
+                                        direction_hint=job.direction,
+                                    )
+                            except Exception:
+                                pass
+                        if (
                             pre_audit.get("fully_balanced")
                             and int(pre_audit.get("row_count") or 0) > 0
                             and pre_audit.get("taxable_match")
@@ -1170,12 +1190,29 @@ class ManagerAgent:
                             max_tokens=1800,
                         )
                         ft_low = ft_txt.lower()
+                        _ft_s = ft_txt.strip()
+                        _ft_trunc_tag = bool(_ft_s.endswith("<") or ft_low.count("<table") > ft_low.count("</table>"))
                         _need_bottom_retry = (
                             "repetition_loop" in ft_fr.lower()
-                            or not ft_txt.strip()
+                            or len(_ft_s) < 40
+                            or _ft_trunc_tag
                             or not any(
                                 k in ft_low
-                                for k in ("net amount payable", "net payable", "grand total", "round off", "rounding", "gross / gst")
+                                for k in (
+                                    "net amount payable",
+                                    "net payable",
+                                    "grand total",
+                                    "round off",
+                                    "rounding",
+                                    "gross / gst",
+                                    "amount in words",
+                                    "invoice value",
+                                    "bill amount",
+                                    "taxable",
+                                    "cgst",
+                                    "sgst",
+                                    "igst",
+                                )
                             )
                         )
                         if _need_bottom_retry:

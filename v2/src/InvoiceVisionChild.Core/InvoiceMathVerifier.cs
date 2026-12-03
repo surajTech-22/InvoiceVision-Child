@@ -213,13 +213,18 @@ public static class InvoiceMathVerifier
             RebuildGstSlabs(result);
         }
 
+        var postTaxDiscount = result.PostTaxDiscountTotal > 0m
+            ? Math.Abs(result.PostTaxDiscountTotal)
+            : (result.DiscountMode.Equals("PostTax", StringComparison.OrdinalIgnoreCase)
+                ? Math.Abs(result.InvoiceDiscount)
+                : 0m);
         var hdrTaxTotalAll = result.CgstTotal + result.SgstTotal + result.IgstTotal;
         if (result.TaxableTotal > 0m && hdrTaxTotalAll > (result.TaxableTotal * 0.42m + 2.00m))
         {
             errors.Add($"Header GST tax ({hdrTaxTotalAll:N2}) exceeds 42% cap of taxable value ({result.TaxableTotal:N2}).");
         }
         if (hdrTaxTotalAll > 0.05m && result.TaxableTotal > 0m && result.InvoiceTotal > 0m &&
-            Math.Abs(result.TaxableTotal - result.InvoiceTotal) <= 1.00m && result.CreditNoteTotal == 0m)
+            Math.Abs(result.TaxableTotal - result.InvoiceTotal) <= 1.00m && result.CreditNoteTotal == 0m && postTaxDiscount == 0m)
         {
             errors.Add($"Taxable total ({result.TaxableTotal:N2}) equals invoice total ({result.InvoiceTotal:N2}) despite non-zero GST ({hdrTaxTotalAll:N2}).");
         }
@@ -243,9 +248,17 @@ public static class InvoiceMathVerifier
         if (result.IgstTotal == 0m && (result.CgstTotal > 0m || result.SgstTotal > 0m) && Math.Abs(result.CgstTotal - result.SgstTotal) > 0.005m)
             errors.Add($"CGST total ({result.CgstTotal:N2}) does not equal SGST total ({result.SgstTotal:N2}).");
 
-        var postTaxDiscount = result.DiscountMode.Equals("PostTax", StringComparison.OrdinalIgnoreCase)
-            ? Math.Abs(result.InvoiceDiscount)
-            : 0m;
+        var normSellerGstin = GstChecksumValidator.NormalizeGstin(result.Seller.Gstin);
+        var normBuyerGstin = GstChecksumValidator.NormalizeGstin(result.Buyer.Gstin);
+        if (result.Seller.GstinValid && result.Buyer.GstinValid &&
+            normSellerGstin.Length == 15 && normBuyerGstin.Length == 15 &&
+            !normSellerGstin[..2].Equals(normBuyerGstin[..2], StringComparison.OrdinalIgnoreCase) &&
+            (result.CgstTotal > 0.01m || result.SgstTotal > 0.01m) &&
+            result.IgstTotal <= 0.01m)
+        {
+            errors.Add($"Inter-state invoice (Seller state {normSellerGstin[..2]} != Buyer state {normBuyerGstin[..2]}) cannot book CGST+SGST instead of IGST.");
+        }
+
         var computedGrandTotal = result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal - postTaxDiscount + result.RoundOff;
         if (result.InvoiceTotal <= 0m)
         {

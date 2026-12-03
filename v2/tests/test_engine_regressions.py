@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.12")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.13")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -3958,6 +3958,407 @@ Net Amount Payable 7515.00"""
                 self.assertEqual(res_fresh["text"], "<p>fresh</p>")
             finally:
                 mgr.shutdown()
+
+    def test_v21013_multibox_discount_einvoice_fingerprinting_and_live_fixes(self) -> None:
+        import json
+        import sqlite3
+        from unittest import mock
+        from PIL import Image
+        import ai_self_learning
+        import category_agents
+        import gst_math
+        import gst_parser
+        import hybrid_merger
+        import region_locator
+        import supplier_memory
+
+        # 1a. PreTax already-netted anti-double-counting + noisy scheme label exclusion
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            src_im = td_p / "bill.png"
+            Image.new("RGB", (600, 800), (255, 255, 255)).save(src_im)
+
+            wo_netted = {
+                "schema": "AAH-INVOICEVISION-WORKER-V1",
+                "engineUsed": "Hybrid(LightOnOCR-2-1B)",
+                "preprocessedImages": [str(src_im)],
+                "renderedPageImages": [str(src_im)],
+                "qrInfo": {},
+                "canonical": {
+                    "documentType": "Tax Invoice",
+                    "invoiceNumber": "INV-NET-1",
+                    "invoiceDate": "2026-12-01",
+                    "seller": {"name": "SREE AGENCIES", "gstin": "29AFTPC0969E1Z6"},
+                    "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+                    "rows": [
+                        {
+                            "description": "Item A",
+                            "hsnSac": "19053100",
+                            "quantity": 10.0,
+                            "unit": "PCS",
+                            "rate": 662.125,
+                            "discount": 0.0,
+                            "taxable": 6621.25,
+                            "ocrBaseAmount": 6621.25,
+                            "gstRate": 5.0,
+                            "cgst": 165.53,
+                            "sgst": 165.53,
+                            "igst": 0.0,
+                            "cess": 0.0,
+                            "lineTotal": 6952.31,
+                        }
+                    ],
+                    "taxableTotal": 6621.25,
+                    "discountTotal": 635.21,
+                    "cgstTotal": 165.53,
+                    "sgstTotal": 165.53,
+                    "igstTotal": 0.0,
+                    "roundOff": -0.31,
+                    "invoiceTotal": 6952.00,
+                },
+                "rawOcrText": "",
+                "agentRegions": [
+                    {"agentName": "discount_charges", "regionId": "discount_charges#1", "pageIndex": 0, "x1": 0.1, "y1": 0.7, "x2": 0.5, "y2": 0.85, "hasRegion": True, "passed": True}
+                ],
+                "agentPipelineTrace": {},
+            }
+            fake_disc = mock.MagicMock()
+            fake_disc.chat_image_stream.return_value = {
+                "text": json.dumps({
+                    "discountTotal": 635.21,
+                    "invoiceDiscount": 635.21,
+                    "discountMode": "PreTax",
+                    "creditNoteTotal": 0.0,
+                    "detectedLabels": ["Total Sch(INR)", "LSS2609WS1016", "Free Product", "InitiativeName", "WSLaundry"],
+                })
+            }
+            with mock.patch.object(hybrid_merger, "_rapidocr_boxes_fallback", return_value=("Total Sch(INR) -Total 635.21 LSS2609WS1016 Free Product InitiativeName WSLaundry", [])):
+                res_net = hybrid_merger.run_user_region_reocr(
+                    wo_netted,
+                    [{"agentName": "discount_charges", "regionId": "discount_charges#1", "pageIndex": 0, "x1": 0.1, "y1": 0.7, "x2": 0.5, "y2": 0.85}],
+                    llama_server=td_p / "llama.exe",
+                    qwen_model=td_p / "qwen.gguf",
+                    qwen_mmproj=None,
+                    work_dir=td_p / "net_out",
+                    client_gstin=CLIENT_GSTIN,
+                    server_session=fake_disc,
+                )
+            self.assertAlmostEqual(float(res_net["canonical"]["taxableTotal"]), 6621.25, places=2)
+            dbox_n = next(r for r in res_net["agentRegions"] if r["regionId"] == "discount_charges#1")
+            self.assertEqual(dbox_n["properties"].get("boxAlreadyNetted"), "true")
+            self.assertEqual(dbox_n["properties"].get("boxDiscountAmount"), "635.21")
+            lbls_staged = {x["labelText"] for x in res_net["pendingLearnedLabels"]}
+            self.assertNotIn("LSS2609WS1016", lbls_staged)
+            self.assertNotIn("Free Product", lbls_staged)
+            self.assertNotIn("InitiativeName", lbls_staged)
+            self.assertNotIn("WSLaundry", lbls_staged)
+
+            # 1b. Mixed PreTax untouched sibling + PostTax cropped box
+            wo_mixed = {
+                "schema": "AAH-INVOICEVISION-WORKER-V1",
+                "engineUsed": "Hybrid(LightOnOCR-2-1B)",
+                "preprocessedImages": [str(src_im)],
+                "renderedPageImages": [str(src_im)],
+                "qrInfo": {},
+                "canonical": {
+                    "documentType": "Tax Invoice",
+                    "invoiceNumber": "INV-MIX-1",
+                    "invoiceDate": "2026-12-01",
+                    "seller": {"name": "SREE AGENCIES", "gstin": "29AFTPC0969E1Z6"},
+                    "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+                    "rows": [
+                        {
+                            "description": "Item B",
+                            "hsnSac": "19053100",
+                            "quantity": 10.0,
+                            "unit": "PCS",
+                            "rate": 110.0,
+                            "discount": 100.0,
+                            "taxable": 1000.0,
+                            "ocrBaseAmount": 1100.0,
+                            "gstRate": 5.0,
+                            "cgst": 25.0,
+                            "sgst": 25.0,
+                            "igst": 0.0,
+                            "cess": 0.0,
+                            "lineTotal": 1050.0,
+                        }
+                    ],
+                    "taxableTotal": 1000.0,
+                    "cgstTotal": 25.0,
+                    "sgstTotal": 25.0,
+                    "igstTotal": 0.0,
+                    "roundOff": 0.0,
+                    "invoiceTotal": 1000.0,
+                },
+                "rawOcrText": "Net Payable 1000.00",
+                "agentRegions": [
+                    {
+                        "agentName": "discount_charges",
+                        "regionId": "discount_charges#1",
+                        "pageIndex": 0,
+                        "x1": 0.1, "y1": 0.7, "x2": 0.4, "y2": 0.8,
+                        "hasRegion": True,
+                        "passed": True,
+                        "properties": {"boxDiscountAmount": "100.00", "boxDiscountMode": "PreTax", "boxAlreadyNetted": "false", "boxLabels": "Scheme Disc"},
+                    }
+                ],
+                "agentPipelineTrace": {},
+            }
+            fake_post = mock.MagicMock()
+            fake_post.chat_image_stream.return_value = {
+                "text": json.dumps({
+                    "discountTotal": 50.0,
+                    "invoiceDiscount": 50.0,
+                    "discountMode": "PostTax",
+                    "creditNoteTotal": 0.0,
+                    "detectedLabels": ["Cash Disc"],
+                })
+            }
+            with mock.patch.object(hybrid_merger, "_rapidocr_boxes_fallback", return_value=("Cash Disc 50.00", [])):
+                res_mix = hybrid_merger.run_user_region_reocr(
+                    wo_mixed,
+                    [{"agentName": "discount_charges", "regionId": "discount_charges#2", "discountMode": "PostTax", "pageIndex": 0, "x1": 0.5, "y1": 0.7, "x2": 0.85, "y2": 0.8}],
+                    llama_server=td_p / "llama.exe",
+                    qwen_model=td_p / "qwen.gguf",
+                    qwen_mmproj=None,
+                    work_dir=td_p / "mix_out",
+                    client_gstin=CLIENT_GSTIN,
+                    server_session=fake_post,
+                )
+            self.assertAlmostEqual(float(res_mix["canonical"]["postTaxDiscountTotal"]), 50.0, places=2)
+            self.assertAlmostEqual(float(res_mix["canonical"]["invoiceDiscount"]), 100.0, places=2)
+            box1_m = next(r for r in res_mix["agentRegions"] if r["regionId"] == "discount_charges#1")
+            box2_m = next(r for r in res_mix["agentRegions"] if r["regionId"] == "discount_charges#2")
+            self.assertEqual(box1_m["properties"]["boxDiscountMode"], "PreTax")
+            self.assertEqual(box2_m["properties"]["boxDiscountMode"], "PostTax")
+            self.assertIn("PreTax", box1_m["summary"])
+            self.assertIn("PostTax", box2_m["summary"])
+            self.assertTrue(res_mix["audit"]["fully_balanced"])
+
+            # 1c. Equal-amount disjoint-label PreTax boxes must NOT falsely dedup
+            wo_eq = json.loads(json.dumps(wo_mixed))
+            wo_eq["canonical"]["invoiceTotal"] = 945.0
+            wo_eq["rawOcrText"] = "Net Payable 945.00"
+            fake_eq = mock.MagicMock()
+            fake_eq.chat_image_stream.return_value = {
+                "text": json.dumps({
+                    "discountTotal": 100.0,
+                    "invoiceDiscount": 100.0,
+                    "discountMode": "PreTax",
+                    "creditNoteTotal": 0.0,
+                    "detectedLabels": ["Trade Discount"],
+                })
+            }
+            with mock.patch.object(hybrid_merger, "_rapidocr_boxes_fallback", return_value=("Trade Discount 100.00", [])):
+                res_eq = hybrid_merger.run_user_region_reocr(
+                    wo_eq,
+                    [{"agentName": "discount_charges", "regionId": "discount_charges#2", "discountMode": "PreTax", "pageIndex": 0, "x1": 0.5, "y1": 0.7, "x2": 0.85, "y2": 0.8}],
+                    llama_server=td_p / "llama.exe",
+                    qwen_model=td_p / "qwen.gguf",
+                    qwen_mmproj=None,
+                    work_dir=td_p / "eq_out",
+                    client_gstin=CLIENT_GSTIN,
+                    server_session=fake_eq,
+                )
+            self.assertAlmostEqual(float(res_eq["canonical"]["invoiceDiscount"]), 200.0, places=2)
+
+            # 2. Dedicated e-Invoice (IRN / Ack No / Ack Date / QR) category
+            self.assertEqual(ai_self_learning.canonical_agent_name("einvoice_irn"), "qr_authority")
+            self.assertEqual(ai_self_learning.canonical_agent_name("einvoice_details"), "qr_authority")
+            self.assertEqual(ai_self_learning.find_canonical_label_owner("Ack. No."), "qr_authority")
+            self.assertEqual(region_locator.AGENT_DISPLAY_NAMES["qr_authority"], "e-Invoice (IRN / Ack / QR)")
+
+            noisy_irn_raw = "1234abcd" * 7 + "1234aOIl"  # O->0, I->1, l->1 -> 64 hex
+            einv_det = gst_parser.extract_einvoice_details(f"<p>IRN No: {noisy_irn_raw[:32]}<br/>{noisy_irn_raw[32:]}<br/>Ack No: 112233445566778<br/>E-Inv Dt: 03-12-2026</p>")
+            self.assertEqual(len(einv_det["irn"]), 64)
+            self.assertTrue(einv_det["irn"].endswith("1234a011"))
+            self.assertEqual(einv_det["ackNo"], "112233445566778")
+            self.assertEqual(einv_det["ackDate"], "2026-12-03")
+
+            ctx_einv = category_agents.InvoiceWorkContext(
+                invoice_id="e1",
+                raw_ocr_text="Tax Invoice\nAck No: 112233445566778\nAck Date: 03-12-2026",
+                page_texts=["Tax Invoice\nAck No: 112233445566778"],
+                client_gstin=CLIENT_GSTIN,
+                direction="Purchase",
+                qr_info={},
+                memory_db=None,
+                canonical={"irn": "", "ackNo": "112233445566778"},
+            )
+            self.assertIn("qr_authority", category_agents.discover_bill_categories(ctx_einv))
+
+            wo_qr_txt = json.loads(json.dumps(wo_mixed))
+            wo_qr_txt["agentRegions"] = [{"agentName": "qr_authority", "regionId": "qr_authority#1", "pageIndex": 0, "hasRegion": False, "passed": True}]
+            fake_qr = mock.MagicMock()
+            fake_qr.chat_image_stream.return_value = {
+                "text": json.dumps({
+                    "irn": einv_det["irn"],
+                    "ackNo": "998877665544332",
+                    "ackDate": "03-12-2026",
+                    "detectedLabels": ["IRN", "Ack No", "Ack Date"],
+                })
+            }
+            with mock.patch("qr_decode.decode_qr_from_image", return_value={"detected": False}), \
+                 mock.patch.object(hybrid_merger, "_rapidocr_boxes_fallback", return_value=("IRN Ack No 998877665544332", [])):
+                res_qr = hybrid_merger.run_user_region_reocr(
+                    wo_qr_txt,
+                    [{"agentName": "qr_authority", "regionId": "qr_authority#1", "pageIndex": 0, "x1": 0.05, "y1": 0.05, "x2": 0.6, "y2": 0.18}],
+                    llama_server=td_p / "llama.exe",
+                    qwen_model=td_p / "qwen.gguf",
+                    qwen_mmproj=None,
+                    work_dir=td_p / "qr_out",
+                    client_gstin=CLIENT_GSTIN,
+                    server_session=fake_qr,
+                )
+            self.assertIn("qr_cross_check", res_qr["regionsUpdated"])
+            self.assertEqual(res_qr["canonical"]["irn"], einv_det["irn"])
+            self.assertEqual(res_qr["canonical"]["ackNo"], "998877665544332")
+            self.assertEqual(res_qr["canonical"]["ackDate"], "2026-12-03")
+
+        # 3. Clean fingerprinting + poison prevention + supplier cross-verification
+        raw_fp1 = """
+        <table><tr><th>Invoice No</th><th>BAK/26-27/54</th><th>Bill Date</th><th>01-12-2026</th></tr></table>
+        <table><tr><th>Sr.n</th><th>Bsn No</th><th>Qty</th><th>Taxable</th><th>Total</th></tr><tr><td>1</td><td>1905</td><td>1</td><td>100</td><td>105</td></tr></table>
+        """
+        raw_fp2 = """
+        <table><tr><th>Invoice No</th><th>BAK/26-27/999</th><th>Bill Date</th><th>02-12-2026</th></tr></table>
+        <table><tr><th>Sr No</th><th>HSN</th><th>Qty</th><th>Taxable</th><th>Total</th></tr><tr><td>1</td><td>1905</td><td>2</td><td>200</td><td>210</td></tr></table>
+        """
+        fp1 = ai_self_learning.compute_header_fingerprint(raw_fp1)
+        fp2 = ai_self_learning.compute_header_fingerprint(raw_fp2)
+        self.assertEqual(fp1["layoutHash"], fp2["layoutHash"])
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            dbp = str(Path(td) / "learn.db")
+            excl_canon = {
+                "documentType": "Tax Invoice",
+                "invoiceNumber": "29M3100002905087",
+                "taxBasis": "Exclusive",
+                "seller": {"name": "Metro Cash & Carry", "gstin": "29AACCM4684P1ZN"},
+                "buyer": {"name": "Balaji Trading Co", "gstin": CLIENT_GSTIN},
+                "rows": [{"description": "Oil", "hsnSac": "1512", "taxable": 100.0, "gstRate": 5.0, "cgst": 2.5, "sgst": 2.5, "igst": 0.0, "lineTotal": 105.0}],
+                "taxableTotal": 100.0,
+                "cgstTotal": 2.5,
+                "sgstTotal": 2.5,
+                "igstTotal": 0.0,
+                "invoiceTotal": 105.0,
+                "_audit": {"fully_balanced": True},
+            }
+            # Seed poisoned legacy unconfirmed taxInclusive=True row
+            ai_self_learning.save_layout_rule(
+                dbp,
+                raw_fp1,
+                supplier_gstin="29AACCM4684P1ZN",
+                supplier_name="Metro Cash & Carry",
+                rule_dict={"taxInclusive": True},
+                source="ai_self_learned",
+                invoice_number="29M3100002905001",
+                client_gstin=CLIENT_GSTIN,
+            )
+            lk_sanitized = ai_self_learning.lookup_layout_rules(dbp, raw_fp1, supplier_gstin="29AACCM4684P1ZN", client_gstin=CLIENT_GSTIN)
+            self.assertNotIn("taxInclusive", lk_sanitized["rules"])
+
+            sv_res = ai_self_learning.synthesize_and_save_layout_rule(
+                dbp, raw_fp1, excl_canon, excl_canon, source="user_confirmed", client_gstin=CLIENT_GSTIN
+            )
+            self.assertTrue(sv_res["saved"])
+            lk_conf = ai_self_learning.lookup_layout_rules(dbp, raw_fp2, supplier_gstin="29AACCM4684P1ZN", client_gstin=CLIENT_GSTIN)
+            self.assertFalse(lk_conf["rules"].get("taxInclusive", False))
+
+            # Repeat-supplier cross-verification fixes stray dot in Metro invoice number
+            dot_canon = json.loads(json.dumps(excl_canon))
+            dot_canon["invoiceNumber"] = "29M310000.2905087"
+            meta_rep = supplier_memory.apply_supplier_memory(dot_canon, dbp, client_gstin=CLIENT_GSTIN)
+            self.assertEqual(dot_canon["invoiceNumber"], "29M3100002905087")
+            self.assertTrue(any("29M3100002905087" in m for m in meta_rep["appliedRules"]))
+
+        # 3b. Shifted item-table columns (omitted Pcs + trailing blank td) & Credit Note != Net Payable guard
+        shifted_html = f"""
+        <p>Seller GSTIN: 29AFTPC0969E1Z6</p>
+        <p>Buyer GSTIN: {CLIENT_GSTIN}</p>
+        <p>Invoice No: BAK/26-27 /54</p>
+        <table>
+          <tr><th>Credit Note Date</th><th>01-01-2026</th><th>Invoice Date</th><th>02-12-2026</th></tr>
+        </table>
+        <table>
+          <thead><tr><th>Sl</th><th>HSN</th><th>Item</th><th>Qty</th><th>Pcs</th><th>Rate</th><th>GST%</th><th>Taxable</th><th>CGST</th><th>SGST</th><th>Total</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>19053100</td><td>Biscuit</td><td>10</td><td>100.00</td><td>5%</td><td>1000.00</td><td>25.00</td><td>25.00</td><td>1050.00</td><td></td></tr>
+          </tbody>
+        </table>
+        <table>
+          <thead><tr><th>Taxable</th><th>Credit Note Adj</th><th>Net Payable</th></tr></thead>
+          <tbody><tr><td>Total</td><td>1000.00</td><td>1050.00</td></tr></tbody>
+        </table>
+        """
+        c_shift = gst_parser.parse_document_text_to_canonical(shifted_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(c_shift["invoiceNumber"], "BAK/26-27/54")
+        self.assertEqual(c_shift["invoiceDate"], "2026-12-02")
+        self.assertAlmostEqual(float(c_shift["taxableTotal"]), 1000.0, places=2)
+        self.assertAlmostEqual(float(c_shift["cgstTotal"]), 25.0, places=2)
+        self.assertAlmostEqual(float(c_shift["creditNoteTotal"]), 0.0, places=2)
+        self.assertAlmostEqual(float(c_shift["invoiceTotal"]), 1050.0, places=2)
+
+        # 4a. Inter-state IGST enforcement (37 -> 29) & *IGST* ledger row drop
+        interstate_html = f"""
+        <p>Seller GSTIN: 37ABCDE1234F1ZZ</p>
+        <p>Buyer GSTIN: {CLIENT_GSTIN}</p>
+        <p>Invoice No: 29M310000.2905087 Date: 03-12-2026</p>
+        <table>
+          <thead><tr><th>Item</th><th>HSN</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST%</th><th>IGST</th><th>Total</th></tr></thead>
+          <tbody>
+            <tr><td>Oil Case</td><td>15121910</td><td>10</td><td>100.00</td><td>1000.00</td><td>5%</td><td>50.00</td><td>1050.00</td></tr>
+            <tr><td>*IGST*</td><td></td><td></td><td></td><td></td><td></td><td>50.00</td><td>50.00</td></tr>
+          </tbody>
+        </table>
+        <p>Grand Total 1050.00</p>
+        """
+        c_igst = gst_parser.parse_document_text_to_canonical(interstate_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(c_igst["invoiceNumber"], "29M3100002905087")
+        self.assertEqual(len(c_igst["rows"]), 1)
+        self.assertAlmostEqual(float(c_igst["igstTotal"]), 50.0, places=2)
+        self.assertAlmostEqual(float(c_igst["cgstTotal"]), 0.0, places=2)
+        self.assertAlmostEqual(float(c_igst["sgstTotal"]), 0.0, places=2)
+
+        bad_interstate_canon = {
+            "invoiceNumber": "IS-ERR-1",
+            "invoiceDate": "2026-12-03",
+            "seller": {"name": "Andhra Seller", "gstin": "37ABCDE1234F1ZZ"},
+            "buyer": {"name": "Karnataka Buyer", "gstin": CLIENT_GSTIN},
+            "rows": [{"description": "Goods", "hsnSac": "1512", "taxable": 1000.0, "gstRate": 5.0, "cgst": 25.0, "sgst": 25.0, "igst": 0.0, "lineTotal": 1050.0}],
+            "taxableTotal": 1000.0,
+            "cgstTotal": 25.0,
+            "sgstTotal": 25.0,
+            "igstTotal": 0.0,
+            "invoiceTotal": 1050.0,
+        }
+        aud_bad_is = gst_math.audit_invoice_math(bad_interstate_canon, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertFalse(aud_bad_is["fully_balanced"])
+        self.assertTrue(any("Inter-state invoice" in msg and "IGST" in msg for msg in aud_bad_is["blocking_issues"]))
+
+        # 4b. Shifted component tax summary table (71fd4b30) must NOT split Taxable 19482.48 into 9741.24 + 9741.24
+        comp_shift_html = f"""
+        <p>Seller GSTIN: 29AFTPC0969E1Z6</p>
+        <p>Buyer GSTIN: {CLIENT_GSTIN}</p>
+        <p>Invoice No: COMP-1 Date: 03-12-2026</p>
+        <table>
+          <thead><tr><th>Item</th><th>HSN</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST%</th><th>CGST</th><th>SGST</th><th>Total</th></tr></thead>
+          <tbody>
+            <tr><td>Item</td><td>1905</td><td>100</td><td>194.8248</td><td>19482.48</td><td>5%</td><td>487.06</td><td>487.06</td><td>20456.60</td></tr>
+          </tbody>
+        </table>
+        <table>
+          <thead><tr><th>Tax Desc</th><th>Tax %</th><th>Taxable Amt</th><th>Tax Amt</th></tr></thead>
+          <tbody>
+            <tr><td>CGST 2.5% + SGST 2.5%</td><td></td><td>19482.48</td><td>974.12</td></tr>
+          </tbody>
+        </table>
+        <p>Net Payable: 20457.00</p>
+        """
+        c_comp = gst_parser.parse_document_text_to_canonical(comp_shift_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertAlmostEqual(float(c_comp["cgstTotal"]), 487.06, places=2)
+        self.assertAlmostEqual(float(c_comp["sgstTotal"]), 487.06, places=2)
 
 
 if __name__ == "__main__":

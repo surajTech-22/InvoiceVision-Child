@@ -676,6 +676,178 @@ def _apply_invoice_number_rule(raw_inv: str, rule: Dict[str, Any]) -> str:
     return s
 
 
+def _cross_verify_invoice_number_from_memory(
+    db_path: str,
+    seller_gstin: str,
+    cur_inv_no: str,
+    client_rules: Dict[str, Any],
+) -> str:
+    """Recover minor OCR noise (stray dots / spaces around slashes) using confirmed supplier invoice numbers."""
+    raw_inv = str(cur_inv_no or "").strip()
+    if not raw_inv or (". " not in raw_inv and "." not in raw_inv and not re.search(r"\s*/\s*", raw_inv)):
+        return raw_inv
+
+    candidates: List[str] = []
+    c_slash = re.sub(r"\s*/\s*", "/", raw_inv)
+    c_slash = re.sub(r"\s+", "", c_slash) if "/" in c_slash and " " in raw_inv else c_slash
+    if c_slash and c_slash != raw_inv:
+        candidates.append(c_slash)
+    c_nodot = re.sub(r"(?<=\d)\.(?=\d)", "", c_slash)
+    if c_nodot and c_nodot != raw_inv and c_nodot not in candidates:
+        candidates.append(c_nodot)
+    c_nodot_all = c_slash.replace(".", "")
+    if c_nodot_all and c_nodot_all != raw_inv and c_nodot_all not in candidates:
+        candidates.append(c_nodot_all)
+    if not candidates:
+        return raw_inv
+
+    patterns: List[Dict[str, Any]] = []
+    if isinstance(client_rules.get("invoiceNumberPattern"), dict):
+        patterns.append(client_rules["invoiceNumberPattern"])
+
+    conn = None
+    try:
+        conn = _connect(db_path)
+        for tbl_q, sql_q in (
+            ("supplier_layout_rules", "SELECT rule_json FROM supplier_layout_rules WHERE supplier_gstin = ? ORDER BY success_count DESC, updated_at DESC LIMIT 10"),
+        ):
+            try:
+                for row in conn.execute(sql_q, (seller_gstin,)).fetchall():
+                    rj = json.loads(str(row["rule_json"] or "{}"))
+                    if isinstance(rj, dict) and isinstance(rj.get("invoiceNumberPattern"), dict):
+                        patterns.append(rj["invoiceNumberPattern"])
+            except Exception:
+                pass
+        hist_nos: List[str] = []
+        for sql_h in (
+            "SELECT invoice_number FROM layout_memory_examples WHERE supplier_gstin = ? AND invoice_number <> '' ORDER BY id DESC LIMIT 15",
+            "SELECT invoice_number FROM supplier_corrections WHERE gstin = ? AND invoice_number <> '' ORDER BY id DESC LIMIT 15",
+        ):
+            try:
+                for row in conn.execute(sql_h, (seller_gstin,)).fetchall():
+                    inv_h = str(row["invoice_number"] or "").strip()
+                    if inv_h:
+                        hist_nos.append(inv_h)
+            except Exception:
+                pass
+        for h_inv in hist_nos:
+            m_pref = re.match(r"^([A-Za-z0-9]+?[A-Za-z]|[A-Za-z]+)", h_inv)
+            patterns.append({
+                "prefix": m_pref.group(1) if m_pref else "",
+                "minLen": max(2, len(h_inv) - 2),
+                "maxLen": len(h_inv) + 2,
+                "hasDot": "." in h_inv,
+                "hasSlash": "/" in h_inv,
+            })
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    if not patterns:
+        return raw_inv
+
+    for cand in candidates:
+        for pat in patterns:
+            pref = str(pat.get("prefix") or "").strip()
+            min_len = int(pat.get("minLen") or 2)
+            max_len = int(pat.get("maxLen") or 40)
+            has_dot = bool(pat.get("hasDot", False))
+            has_slash = bool(pat.get("hasSlash", False))
+            if pref and not cand.upper().startswith(pref.upper()):
+                continue
+            if not (min_len <= len(cand) <= max_len):
+                continue
+            if not has_dot and "." in cand:
+                continue
+            if has_slash and "/" not in cand:
+                continue
+            return cand
+    return raw_inv
+
+
+def _apply_client_supplier_rules(
+    canon: Dict[str, Any],
+    db_path: str,
+    seller_gstin: str,
+    client_norm: str,
+    meta: Dict[str, Any],
+) -> bool:
+    """Apply client-specific rules and supplier layout/invoice-number cross-verification."""
+    if not is_valid_gstin(seller_gstin):
+        return False
+    changed = False
+    client_rules = _load_client_supplier_rule(db_path, seller_gstin, client_norm)
+    inv_rule = client_rules.get("invoiceNumberRule") or {}
+    cur_inv_no = str(canon.get("invoiceNumber") or "").strip()
+    if inv_rule and cur_inv_no:
+        rewritten = _apply_invoice_number_rule(cur_inv_no, inv_rule)
+        if rewritten and rewritten != cur_inv_no:
+            canon["invoiceNumber"] = rewritten
+            meta["appliedRules"].append(f"Applied learned invoice number format '{cur_inv_no}' -> '{rewritten}'")
+            cur_inv_no = rewritten
+            changed = True
+    if cur_inv_no:
+        cross_inv = _cross_verify_invoice_number_from_memory(db_path, seller_gstin, cur_inv_no, client_rules)
+        if cross_inv and cross_inv != cur_inv_no:
+            canon["invoiceNumber"] = cross_inv
+            meta["appliedRules"].append(f"Cross-verified invoice number '{cur_inv_no}' -> '{cross_inv}' against supplier history")
+            changed = True
+    if client_rules:
+        line_rules = client_rules.get("savedLineRules") or []
+        if isinstance(line_rules, list) and line_rules:
+            by_key = {str(lr.get("lineKey") or ""): lr for lr in line_rules if isinstance(lr, dict) and lr.get("lineKey")}
+            drop_zero = bool(client_rules.get("dropZeroValueRows"))
+            kept_rows: List[Dict[str, Any]] = []
+            for rw in canon.get("rows") or []:
+                tx_v = float(rw.get("taxable") or 0.0)
+                lt_v = float(rw.get("lineTotal") or 0.0)
+                desc_s = str(rw.get("description") or "").strip()
+                if drop_zero and tx_v == 0.0 and lt_v == 0.0 and desc_s:
+                    changed = True
+                    continue
+                h_d = _norm_hsn(str(rw.get("hsnSac") or ""))
+                d_norm = re.sub(r"[^A-Z0-9]", "", desc_s.upper())[:28]
+                lk = f"{h_d}:{d_norm}" if h_d else d_norm
+                lr = by_key.get(lk) or by_key.get(d_norm)
+                if lr:
+                    if not str(rw.get("unit") or "").strip() and lr.get("unit"):
+                        rw["unit"] = str(lr["unit"])
+                        changed = True
+                    if (
+                        not bool(rw.get("_explicit_zero_rate"))
+                        and not bool(rw.get("lockGstRate"))
+                        and str(rw.get("gstRateSource") or "").strip() != "explicit_zero"
+                        and float(rw.get("gstRate") or 0.0) == 0.0
+                        and float(lr.get("gstRate") or 0.0) > 0.0
+                        and tx_v > 0.0
+                    ):
+                        rw["gstRate"] = float(lr["gstRate"])
+                        changed = True
+                kept_rows.append(rw)
+            canon["rows"] = kept_rows
+        if client_rules.get("preferredDirection") and not meta.get("preferredDirection"):
+            meta["preferredDirection"] = str(client_rules["preferredDirection"])
+        if client_rules.get("preferredRecognitionMode") and not meta.get("preferredRecognitionMode"):
+            meta["preferredRecognitionMode"] = str(client_rules["preferredRecognitionMode"])
+    return changed
+
+
+def _refresh_canonical_after_memory(canon: Dict[str, Any], client_norm: str) -> None:
+    from gst_parser import normalize_canonical_dict  # local import avoids circular startup
+
+    raw_text = str(canon.pop("_rawText", "") or "")
+    canon.pop("_audit", None)
+    refreshed = normalize_canonical_dict(canon, raw_text=raw_text, known_client_gstin=client_norm)
+    canon.clear()
+    canon.update(refreshed)
+    canon["_audit"] = audit_invoice_math(canon, known_client_gstin=client_norm)
+
+
 def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str = "") -> Dict[str, Any]:
     seller = canon.get("seller") or {}
     buyer = canon.get("buyer") or {}
@@ -735,15 +907,10 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
             meta["canonicalName"] = mem_name
             meta["appliedRules"].append(f"Applied agent_memory {cp_role} name '{mem_name}'")
             changed = True
+        if _apply_client_supplier_rules(canon, db_path, seller_gstin, client_norm, meta):
+            changed = True
         if changed:
-            from gst_parser import normalize_canonical_dict
-
-            raw_text = str(canon.pop("_rawText", "") or "")
-            canon.pop("_audit", None)
-            refreshed = normalize_canonical_dict(canon, raw_text=raw_text)
-            canon.clear()
-            canon.update(refreshed)
-            canon["_audit"] = audit_invoice_math(canon, known_client_gstin=client_norm)
+            _refresh_canonical_after_memory(canon, client_norm)
         return meta
     if is_valid_gstin(cp_gstin) and normalize_gstin(profile.get("gstin")) != cp_gstin:
         return meta
@@ -858,64 +1025,11 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
     if hsn_hits > 0:
         meta["appliedRules"].append(f"Applied learned HSN->GST rate on {hsn_hits} row(s)")
 
-    # Apply per-client + supplier learned formatting/line rules from supplier_layout_rules
-    if is_valid_gstin(seller_gstin):
-        client_rules = _load_client_supplier_rule(db_path, seller_gstin, client_norm)
-        if client_rules:
-            inv_rule = client_rules.get("invoiceNumberRule") or {}
-            cur_inv_no = str(canon.get("invoiceNumber") or "").strip()
-            if inv_rule and cur_inv_no:
-                rewritten = _apply_invoice_number_rule(cur_inv_no, inv_rule)
-                if rewritten and rewritten != cur_inv_no:
-                    canon["invoiceNumber"] = rewritten
-                    meta["appliedRules"].append(f"Applied learned invoice number format '{cur_inv_no}' -> '{rewritten}'")
-                    changed = True
-            line_rules = client_rules.get("savedLineRules") or []
-            if isinstance(line_rules, list) and line_rules:
-                by_key = {str(lr.get("lineKey") or ""): lr for lr in line_rules if isinstance(lr, dict) and lr.get("lineKey")}
-                drop_zero = bool(client_rules.get("dropZeroValueRows"))
-                kept_rows: List[Dict[str, Any]] = []
-                for rw in canon.get("rows") or []:
-                    tx_v = float(rw.get("taxable") or 0.0)
-                    lt_v = float(rw.get("lineTotal") or 0.0)
-                    desc_s = str(rw.get("description") or "").strip()
-                    if drop_zero and tx_v == 0.0 and lt_v == 0.0 and desc_s:
-                        changed = True
-                        continue
-                    h_d = _norm_hsn(str(rw.get("hsnSac") or ""))
-                    d_norm = re.sub(r"[^A-Z0-9]", "", desc_s.upper())[:28]
-                    lk = f"{h_d}:{d_norm}" if h_d else d_norm
-                    lr = by_key.get(lk) or by_key.get(d_norm)
-                    if lr:
-                        if not str(rw.get("unit") or "").strip() and lr.get("unit"):
-                            rw["unit"] = str(lr["unit"])
-                            changed = True
-                        if (
-                            not bool(rw.get("_explicit_zero_rate"))
-                            and not bool(rw.get("lockGstRate"))
-                            and str(rw.get("gstRateSource") or "").strip() != "explicit_zero"
-                            and float(rw.get("gstRate") or 0.0) == 0.0
-                            and float(lr.get("gstRate") or 0.0) > 0.0
-                            and tx_v > 0.0
-                        ):
-                            rw["gstRate"] = float(lr["gstRate"])
-                            changed = True
-                    kept_rows.append(rw)
-                canon["rows"] = kept_rows
-            if client_rules.get("preferredDirection") and not meta.get("preferredDirection"):
-                meta["preferredDirection"] = str(client_rules["preferredDirection"])
-            if client_rules.get("preferredRecognitionMode") and not meta.get("preferredRecognitionMode"):
-                meta["preferredRecognitionMode"] = str(client_rules["preferredRecognitionMode"])
+    if _apply_client_supplier_rules(canon, db_path, seller_gstin, client_norm, meta):
+        changed = True
 
     if changed:
-        from gst_parser import normalize_canonical_dict  # local import avoids circular startup
-
-        raw_text = str(canon.pop("_rawText", "") or "")
-        canon.pop("_audit", None)
-        refreshed = normalize_canonical_dict(canon, raw_text=raw_text)
-        canon.clear()
-        canon.update(refreshed)
-        canon["_audit"] = audit_invoice_math(canon)
+        _refresh_canonical_after_memory(canon, client_norm)
     return meta
 
 

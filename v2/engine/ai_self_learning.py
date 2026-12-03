@@ -56,6 +56,28 @@ def _strip_tags(cell_html: str) -> str:
     return re.sub(r"\s+", " ", txt).strip()
 
 
+_ITEM_OR_TAX_HDR_KWS = (
+    "sl", "sr", "item", "desc", "particulars", "product", "hsn", "sac",
+    "qty", "rate", "mrp", "taxable", "cgst", "sgst", "igst", "gst",
+    "amount", "total", "disc", "slab",
+)
+_META_HDR_MARKERS = (
+    "invoice no", "bill no", "dated", "delivery note", "e-way",
+    "buyer", "seller", "consignee", "ack no", "irn",
+)
+
+
+def _normalize_header_token(tok: str) -> str:
+    n = re.sub(r"[^a-z0-9%/.\-]+", "_", tok.lower()).strip("_")
+    n = re.sub(r"^(?:sr\.?n|s\.?n|sl\.?n|sl_no|sr_no|s_no|slno|srno)$", "sl_no", n)
+    n = re.sub(r"^(?:bsn|bsn_no|hsn_sac|hsnsac|hsn_code|hsn/sac)$", "hsn", n)
+    n = n.replace("inclof", "incl_of")
+    n = re.sub(r"\bqnty\b", "qty", n)
+    n = re.sub(r"\bamnt\b", "amt", n)
+    n = re.sub(r"\btaxab\b", "taxable", n)
+    return n
+
+
 def compute_header_fingerprint(raw_text: str) -> Dict[str, Any]:
     """Extract normalized table header signature, markers, and SHA-1 layout_hash."""
     text = str(raw_text or "")
@@ -73,8 +95,23 @@ def compute_header_fingerprint(raw_text: str) -> Dict[str, Any]:
             first_ths = re.findall(r"<td\b[^>]*>(.*?)</td>", row_matches[0], flags=re.IGNORECASE | re.DOTALL)
         hdrs = [re.sub(r"\s+", " ", _strip_tags(h).lower()).strip() for h in first_ths if _strip_tags(h)]
         if hdrs:
+            hdrs_joined = " | ".join(hdrs)
+            item_tax_hits = sum(
+                1 for kw in _ITEM_OR_TAX_HDR_KWS if re.search(rf"\b{re.escape(kw)}", hdrs_joined)
+            )
+            has_meta_marker = any(mk in hdrs_joined for mk in _META_HDR_MARKERS)
+            has_var_value = any(
+                len(h) > 50
+                or re.search(
+                    r"\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b|\b\d{2}[a-z]{5}\d{4}[a-z0-9]{4}\b|\b\d{6,}\b",
+                    h,
+                )
+                for h in hdrs
+            )
+            if (has_meta_marker or has_var_value) and item_tax_hits < 2:
+                continue
             raw_headers.extend(hdrs)
-            norm_h = "|".join(re.sub(r"[^a-z0-9%/.\-]+", "_", h).strip("_") for h in hdrs[:18])
+            norm_h = "|".join(_normalize_header_token(h) for h in hdrs[:18])
             table_sigs.append(norm_h)
             if len(row_matches) >= 2:
                 max_tds = max(
@@ -300,9 +337,16 @@ def _merge_rules(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
                 if vals:
                     cur[pk] = vals[:8]
             out["partyRoleHints"] = cur
+        elif k == "taxInclusive" and isinstance(v, bool):
+            if v or bool(patch.get("taxBasisConfirmed")) or not bool(out.get("taxBasisConfirmed")) or k not in out:
+                out[k] = v
         elif isinstance(v, bool):
             if v or k not in out:
                 out[k] = v
+        elif isinstance(v, dict):
+            cur_d = dict(out.get(k) or {}) if isinstance(out.get(k), dict) else {}
+            cur_d.update(v)
+            out[k] = cur_d
         elif str(v).strip():
             out[k] = v
     return out
@@ -326,6 +370,9 @@ _CANONICAL_AGENT_MAP: Dict[str, str] = {
     "footer_grand_total": "totals_words",
     "qr_authority": "qr_authority",
     "qr_cross_check": "qr_authority",
+    "einvoice_irn": "qr_authority",
+    "einvoice_details": "qr_authority",
+    "einvoice": "qr_authority",
 }
 
 _LABEL_ABBREV_EXPANSIONS: Dict[str, str] = {
@@ -426,8 +473,8 @@ def find_canonical_label_owner(label_text: str) -> Optional[str]:
     sig = canonical_label_signature(raw)
     norm = normalize_region_label(raw)
 
-    # 1. e-Invoice QR metadata
-    if re.search(r"\b(?:irn|ack\s*no|ack\s*date|acknowledgement)\b", low):
+    # 1. e-Invoice QR / IRN / Ack metadata
+    if re.search(r"\b(?:irn|ack\.?\s*(?:no|date|dt)|acknowledgement(?:\s+(?:no|date))?|e-?invoice)\b", low):
         return "qr_authority"
 
     # 2. Grand Total / Net Payable / Words (always check before generic totals)
@@ -911,6 +958,36 @@ def lookup_layout_rules(
             if matched_row is not None:
                 match_type = "supplier_and_layout"
 
+        # 1.5. Fuzzy Jaccard layout match for same supplier (handles minor OCR column-header noise)
+        if matched_row is None and sg and fp.get("headerSignature"):
+            def _sig_tokens(sig_s: str) -> set[str]:
+                head_part = str(sig_s or "").split(" :: ")[0]
+                return {t for t in re.split(r"[|_/\s]+", head_part.lower()) if t}
+
+            cur_toks = _sig_tokens(fp["headerSignature"])
+            if cur_toks:
+                sup_rows = conn.execute(
+                    "SELECT * FROM supplier_layout_rules WHERE supplier_gstin = ? ORDER BY success_count DESC, updated_at DESC LIMIT 20",
+                    (sg,),
+                ).fetchall()
+                best_key = (0.0, -1, -1, "")
+                for srow in sup_rows:
+                    row_toks = _sig_tokens(str(srow["header_signature"] or ""))
+                    if not row_toks:
+                        continue
+                    jacc = len(cur_toks & row_toks) / max(1, len(cur_toks | row_toks))
+                    if jacc >= 0.65:
+                        cand_k = (
+                            round(jacc, 4),
+                            1 if str(srow["source"] or "") == "user_confirmed" else 0,
+                            int(srow["success_count"] or 0),
+                            str(srow["updated_at"] or ""),
+                        )
+                        if cand_k > best_key:
+                            best_key = cand_k
+                            matched_row = srow
+                            match_type = "supplier_fuzzy_layout"
+
         # 2. Exact layout_hash template across suppliers (e.g. TallyPrime / Marg ERP shared template)
         if matched_row is None and lhash:
             rows = conn.execute(
@@ -924,10 +1001,10 @@ def lookup_layout_rules(
                 match_type = "template_layout_hash"
                 break
 
-        # 3. Same supplier latest rule
+        # 3. Same supplier latest rule (prefer user_confirmed rules)
         if matched_row is None and sg:
             matched_row = conn.execute(
-                "SELECT * FROM supplier_layout_rules WHERE supplier_gstin = ? ORDER BY success_count DESC, updated_at DESC LIMIT 1",
+                "SELECT * FROM supplier_layout_rules WHERE supplier_gstin = ? ORDER BY CASE WHEN source = 'user_confirmed' THEN 0 ELSE 1 END, success_count DESC, updated_at DESC LIMIT 1",
                 (sg,),
             ).fetchone()
             if matched_row is not None:
@@ -936,7 +1013,7 @@ def lookup_layout_rules(
         # 4. Same supplier by normalized name (when GSTIN OCR missed)
         if matched_row is None and sname:
             matched_row = conn.execute(
-                "SELECT * FROM supplier_layout_rules WHERE supplier_name_norm = ? ORDER BY success_count DESC, updated_at DESC LIMIT 1",
+                "SELECT * FROM supplier_layout_rules WHERE supplier_name_norm = ? ORDER BY CASE WHEN source = 'user_confirmed' THEN 0 ELSE 1 END, success_count DESC, updated_at DESC LIMIT 1",
                 (sname,),
             ).fetchone()
             if matched_row is not None and (not cg or _norm_gstin(matched_row["supplier_gstin"]) != cg):
@@ -950,6 +1027,13 @@ def lookup_layout_rules(
                 rules = json.loads(matched_row["rule_json"] or "{}")
             except Exception:
                 rules = {}
+            if (
+                rules.get("taxInclusive") is True
+                and str(matched_row["source"] or "") != "user_confirmed"
+                and not bool(rules.get("taxBasisConfirmed"))
+                and "incl_of_tax" not in fp["markers"]
+            ):
+                rules.pop("taxInclusive", None)
             try:
                 conn.execute(
                     "UPDATE supplier_layout_rules SET hit_count = hit_count + 1 WHERE id = ?",
@@ -1304,10 +1388,34 @@ def synthesize_and_save_layout_rule(
 
     rows = resolved_canon.get("rows") or []
     inv_total = float(resolved_canon.get("invoiceTotal") or 0.0)
-    tax_total = float(resolved_canon.get("cgstTotal") or 0.0) + float(resolved_canon.get("sgstTotal") or 0.0) + float(resolved_canon.get("igstTotal") or 0.0)
-    row_lt_sum = sum(float(r.get("lineTotal") or 0.0) for r in rows)
-    if rows and inv_total > 0 and tax_total > 0 and abs(row_lt_sum - inv_total) <= max(2.0, inv_total * 0.015):
-        rule["taxInclusive"] = True
+    meta_resolved = resolved_canon.get("_meta") if isinstance(resolved_canon.get("_meta"), dict) else {}
+    is_confirmed_incl = (
+        str(resolved_canon.get("taxBasis") or "").strip().lower() == "inclusive"
+        or bool(meta_resolved.get("explicit_table_is_incl"))
+    )
+    rule["taxInclusive"] = bool(is_confirmed_incl)
+    rule["taxBasisConfirmed"] = (source == "user_confirmed")
+
+    cg_tot_s = float(resolved_canon.get("cgstTotal") or 0.0)
+    sg_tot_s = float(resolved_canon.get("sgstTotal") or 0.0)
+    ig_tot_s = float(resolved_canon.get("igstTotal") or 0.0)
+    if ig_tot_s > 0.0 and cg_tot_s == 0.0 and sg_tot_s == 0.0:
+        rule["expectedTaxType"] = "IGST"
+    elif cg_tot_s > 0.0 or sg_tot_s > 0.0:
+        rule["expectedTaxType"] = "CGST_SGST"
+
+    inv_no_s = str(resolved_canon.get("invoiceNumber") or "").strip()
+    if inv_no_s:
+        m_pref = re.match(r"^([A-Za-z0-9]+?[A-Za-z]|[A-Za-z]+)", inv_no_s)
+        pref_s = m_pref.group(1) if m_pref else ""
+        rule["invoiceNumberPattern"] = {
+            "prefix": pref_s,
+            "minLen": max(2, len(inv_no_s) - 2),
+            "maxLen": len(inv_no_s) + 2,
+            "hasDot": "." in inv_no_s,
+            "hasSlash": "/" in inv_no_s,
+            "sample": inv_no_s,
+        }
 
     if float(resolved_canon.get("creditNoteTotal") or 0.0) > 0:
         rule["discountMode"] = "pre_tax_footer"

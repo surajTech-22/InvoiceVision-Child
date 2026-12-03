@@ -262,6 +262,7 @@ public static class InvoiceExtractionOrchestrator
             InvoiceTotal = ReadDec(canon, "invoiceTotal"),
             TaxBasis = ReadStr(canon, "taxBasis", "Exclusive"),
             InvoiceDiscount = ReadDec(canon, "invoiceDiscount"),
+            PostTaxDiscountTotal = ReadDec(canon, "postTaxDiscountTotal"),
             DiscountMode = ReadStr(canon, "discountMode", "PreTax"),
             RawOcrText = ReadStr(root, "rawOcrText"),
             RawTablesHtml = ReadStrArray(root, "rawTablesHtml"),
@@ -710,6 +711,7 @@ public static class InvoiceExtractionOrchestrator
             ["reverseCharge"] = current.ReverseCharge,
             ["taxBasis"] = current.TaxBasis,
             ["invoiceDiscount"] = current.InvoiceDiscount,
+            ["postTaxDiscountTotal"] = current.PostTaxDiscountTotal,
             ["discountMode"] = current.DiscountMode,
             ["seller"] = new Dictionary<string, object?>
             {
@@ -760,6 +762,7 @@ public static class InvoiceExtractionOrchestrator
             ["taxableTotal"] = current.TaxableTotal,
             ["discountTotal"] = current.DiscountTotal,
             ["invoiceDiscount"] = current.InvoiceDiscount,
+            ["postTaxDiscountTotal"] = current.PostTaxDiscountTotal,
             ["discountMode"] = current.DiscountMode,
             ["cgstTotal"] = current.CgstTotal,
             ["sgstTotal"] = current.SgstTotal,
@@ -890,6 +893,12 @@ public static class InvoiceExtractionOrchestrator
             updated.RenderedPageImages = current.RenderedPageImages.ToList();
         if (updated.QrEvidence is null && current.QrEvidence is not null)
             updated.QrEvidence = current.QrEvidence;
+        if (string.IsNullOrWhiteSpace(updated.Irn) && !string.IsNullOrWhiteSpace(current.Irn))
+            updated.Irn = current.Irn;
+        if (string.IsNullOrWhiteSpace(updated.AckNo) && !string.IsNullOrWhiteSpace(current.AckNo))
+            updated.AckNo = current.AckNo;
+        if (string.IsNullOrWhiteSpace(updated.AckDate) && !string.IsNullOrWhiteSpace(current.AckDate))
+            updated.AckDate = current.AckDate;
 
         // Preserve any modified coordinates/hints on regions that were NOT part of this re-OCR call (matching RegionId first for multi-box)
         static string CanonAg(string s) => (s ?? string.Empty).Trim().ToLowerInvariant() switch
@@ -899,7 +908,7 @@ public static class InvoiceExtractionOrchestrator
             "discount_roundoff" => "discount_charges",
             "roundoff" or "rounding" => "round_off",
             "footer_grand_total" => "totals_words",
-            "qr_cross_check" => "qr_authority",
+            "qr_cross_check" or "einvoice_irn" or "einvoice_details" or "einvoice" => "qr_authority",
             var other => other
         };
         var updatedRegionIds = regions
@@ -940,6 +949,15 @@ public static class InvoiceExtractionOrchestrator
                     targetBox.ProvenanceChain = prevBox.ProvenanceChain;
                 targetBox.UserHint = prevBox.UserHint;
                 targetBox.IsModified = true;
+                if (prevBox.Properties is not null)
+                {
+                    targetBox.Properties ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var pk in new[] { "boxDiscountAmount", "boxDiscountMode", "boxDiscountModeUserSet", "boxCreditNoteAmount", "boxAlreadyNetted", "boxLabels" })
+                    {
+                        if (!targetBox.Properties.ContainsKey(pk) && prevBox.Properties.TryGetValue(pk, out var pv))
+                            targetBox.Properties[pk] = pv;
+                    }
+                }
             }
             else if (prevBox.HasRegion)
             {

@@ -25,7 +25,7 @@ AGENT_DISPLAY_NAMES = {
     "discount_charges": "Discounts & Scheme",
     "round_off": "Round Off",
     "totals_words": "Totals & Words",
-    "qr_authority": "NIC e-Invoice QR",
+    "qr_authority": "e-Invoice (IRN / Ack / QR)",
 }
 
 AGENT_ORDER = [
@@ -278,7 +278,7 @@ def _locate_qr_authority_text_box(
     r_boxes = pg.get("readingBoxes") or []
     hits: List[Dict[str, Any]] = []
     for rb in r_boxes:
-        if rb["v1"] > 0.55:
+        if rb["v1"] > 0.85:
             continue
         tn = rb["norm"]
         low = rb["low"]
@@ -286,6 +286,9 @@ def _locate_qr_authority_text_box(
             "irn" in tn
             or "ackno" in tn
             or "ackdate" in tn
+            or "ackdt" in tn
+            or "einvdt" in tn
+            or "irndate" in tn
             or "einvoice" in tn
             or (len(irn) >= 24 and (irn[:14] in tn or irn[-14:] in tn))
             or (len(ack_no) >= 10 and ack_no in tn)
@@ -2297,7 +2300,18 @@ def locate_agent_regions(
     first_img = Path(pg0["imagePath"]) if pg0.get("imagePath") else None
     boxes: List[Dict[str, Any]] = pg0["rawBoxes"]
     qr_box_img: Optional[Tuple[float, float, float, float]] = None
-    has_irn_or_qr = bool(qr_info.get("einvoice") or canonical.get("irn"))
+    has_irn_or_qr = bool(
+        qr_info.get("einvoice")
+        or canonical.get("irn")
+        or canonical.get("ackNo")
+        or canonical.get("ackDate")
+        or any(
+            any(tok in rb["norm"] for tok in ("irn", "ackno", "ackdate", "ackdt", "einvdt"))
+            and not any(k in rb["low"] for k in ("irn no: na", "irn: na"))
+            for pg_c in pages_idx
+            for rb in (pg_c.get("readingBoxes") or [])
+        )
+    )
     if has_irn_or_qr and first_img is not None and first_img.is_file():
         qr_box_img = _detect_qr_box(first_img)
 
@@ -3007,6 +3021,24 @@ def _summarize_agent(ag: str, canonical: Dict[str, Any], audit: Dict[str, Any], 
         rates = sorted({f"{float(r.get('gstRate') or 0):g}%" for r in rows})
         return f"Slabs: {', '.join(rates) or '0%'}"
     if ag == "discount_charges":
+        box_disc = props.get("boxDiscountAmount")
+        box_cn = props.get("boxCreditNoteAmount")
+        if box_disc is not None or box_cn is not None:
+            try:
+                b_d = float(box_disc or 0.0)
+            except Exception:
+                b_d = 0.0
+            try:
+                b_c = float(box_cn or 0.0)
+            except Exception:
+                b_c = 0.0
+            b_mode = str(props.get("boxDiscountMode") or canonical.get("discountMode") or "PreTax").strip()
+            net_tag = " · in Taxable" if str(props.get("boxAlreadyNetted") or "").lower() == "true" else ""
+            if b_d > 0 and b_c > 0:
+                return f"Disc: {b_d:.2f} ({b_mode}{net_tag}) · CN: {b_c:.2f}"
+            if b_c > 0 and b_d <= 0:
+                return f"CN: {b_c:.2f}"
+            return f"Disc: {b_d:.2f} ({b_mode}{net_tag})"
         eff_disc = max(float(canonical.get("discountTotal") or 0.0), float(canonical.get("invoiceDiscount") or 0.0))
         d_mode = str(canonical.get("discountMode") or "PreTax")
         cn = float(canonical.get("creditNoteTotal") or 0.0)
@@ -3018,7 +3050,17 @@ def _summarize_agent(ag: str, canonical: Dict[str, Any], audit: Dict[str, Any], 
     if ag == "totals_words":
         return f"Total {float(canonical.get('invoiceTotal') or 0):.2f} (Words {float(audit.get('amount_in_words') or 0):.2f})"
     irn_s = str(canonical.get("irn") or "").strip()
-    if props.get("detected") == "true" or irn_s:
-        ack_s = str(canonical.get("ackNo") or "").strip()
-        return f"IRN {irn_s[:12]}..." + (f" · Ack# {ack_s}" if ack_s else "") if irn_s else "NIC QR Detected"
-    return "No e-Invoice QR on invoice"
+    ack_s = str(canonical.get("ackNo") or "").strip()
+    ack_dt = str(canonical.get("ackDate") or "").strip()
+    if props.get("detected") == "true" or irn_s or ack_s or ack_dt:
+        parts_qr = []
+        if irn_s:
+            parts_qr.append(f"IRN {irn_s[:12]}...")
+        elif props.get("detected") == "true":
+            parts_qr.append("NIC QR Detected")
+        if ack_s:
+            parts_qr.append(f"Ack# {ack_s}")
+        if ack_dt:
+            parts_qr.append(ack_dt if ack_s or irn_s else f"Ack Date {ack_dt}")
+        return " · ".join(parts_qr) if parts_qr else "NIC QR Detected"
+    return "No e-Invoice IRN/QR on invoice"

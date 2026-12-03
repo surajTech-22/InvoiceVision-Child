@@ -72,7 +72,7 @@ public partial class MainWindow
             "discount_charges" or "discount_roundoff" => "Discount",
             "round_off" or "roundoff" or "rounding" => "Round Off",
             "totals_words" or "footer_grand_total" => "Grand Total",
-            "qr_authority" or "qr_cross_check" => "e-Invoice QR",
+            "qr_authority" or "qr_cross_check" or "einvoice_irn" or "einvoice_details" or "einvoice" => "e-Invoice (IRN/QR)",
             var other => string.IsNullOrWhiteSpace(other) ? "Agent" : other
         };
 
@@ -429,11 +429,31 @@ public partial class MainWindow
             else if (name is "discount_charges" or "discount_roundoff")
             {
                 AgentDiscountPropsPanel.Visibility = Visibility.Visible;
-                AgentInvDiscountBox.Text = _currentResult.InvoiceDiscount.ToString("0.00", CultureInfo.InvariantCulture);
-                AgentCreditNoteBox.Text = _currentResult.CreditNoteTotal.ToString("0.00", CultureInfo.InvariantCulture);
+                var invFmt = CultureInfo.InvariantCulture;
+                var boxDiscAmt = _currentResult.InvoiceDiscount;
+                if (box.Properties is not null &&
+                    box.Properties.TryGetValue("boxDiscountAmount", out var rawBd) &&
+                    decimal.TryParse(rawBd, NumberStyles.Any, invFmt, out var parsedBd))
+                {
+                    boxDiscAmt = parsedBd;
+                }
+                var boxCnAmt = _currentResult.CreditNoteTotal;
+                if (box.Properties is not null &&
+                    box.Properties.TryGetValue("boxCreditNoteAmount", out var rawBcn) &&
+                    decimal.TryParse(rawBcn, NumberStyles.Any, invFmt, out var parsedBcn))
+                {
+                    boxCnAmt = parsedBcn;
+                }
+                var boxMode = box.Properties is not null &&
+                              box.Properties.TryGetValue("boxDiscountMode", out var rawBm) &&
+                              !string.IsNullOrWhiteSpace(rawBm)
+                    ? rawBm.Trim()
+                    : _currentResult.DiscountMode;
+                AgentInvDiscountBox.Text = boxDiscAmt.ToString("0.00", invFmt);
+                AgentCreditNoteBox.Text = boxCnAmt.ToString("0.00", invFmt);
                 foreach (ComboBoxItem item in AgentDiscountModeCombo.Items)
                 {
-                    if (string.Equals(item.Content?.ToString(), _currentResult.DiscountMode, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(item.Content?.ToString(), boxMode, StringComparison.OrdinalIgnoreCase))
                     {
                         AgentDiscountModeCombo.SelectedItem = item;
                         break;
@@ -450,24 +470,35 @@ public partial class MainWindow
                 AgentFooterPropsPanel.Visibility = Visibility.Visible;
                 AgentFooterTotalBox.Text = _currentResult.InvoiceTotal.ToString("0.00", CultureInfo.InvariantCulture);
             }
-            else if (name is "qr_authority" or "qr_cross_check")
+            else if (name is "qr_authority" or "qr_cross_check" or "einvoice_irn" or "einvoice_details" or "einvoice")
             {
                 AgentQrPropsPanel.Visibility = Visibility.Visible;
+                var irnEff = _currentResult.Irn;
+                var ackNoEff = _currentResult.AckNo;
+                var ackDtEff = _currentResult.AckDate;
                 if (_currentResult.QrEvidence is { Detected: true } qr)
                 {
-                    var irnEff = !string.IsNullOrWhiteSpace(_currentResult.Irn) ? _currentResult.Irn : qr.Irn;
-                    var ackNoEff = !string.IsNullOrWhiteSpace(_currentResult.AckNo) ? _currentResult.AckNo : qr.AckNo;
-                    var ackDtEff = !string.IsNullOrWhiteSpace(_currentResult.AckDate) ? _currentResult.AckDate : qr.AckDate;
+                    if (string.IsNullOrWhiteSpace(irnEff)) irnEff = qr.Irn;
+                    if (string.IsNullOrWhiteSpace(ackNoEff)) ackNoEff = qr.AckNo;
+                    if (string.IsNullOrWhiteSpace(ackDtEff)) ackDtEff = qr.AckDate;
                     AgentQrSummaryText.Text = $"IRN: {irnEff}\nAck No: {ackNoEff} | Ack Date: {ackDtEff} | QR Doc: {qr.DocNo} | Total: {qr.TotalValue:N2}";
-                }
-                else if (!string.IsNullOrWhiteSpace(_currentResult.Irn))
-                {
-                    AgentQrSummaryText.Text = $"IRN: {_currentResult.Irn}\nAck No: {_currentResult.AckNo} | Ack Date: {_currentResult.AckDate}";
+                    AgentQrApplyTruthBtn.Visibility = Visibility.Visible;
                 }
                 else
                 {
-                    AgentQrSummaryText.Text = "No e-Invoice QR or IRN detected on the current image.";
+                    AgentQrApplyTruthBtn.Visibility = Visibility.Collapsed;
+                    if (!string.IsNullOrWhiteSpace(irnEff) || !string.IsNullOrWhiteSpace(ackNoEff) || !string.IsNullOrWhiteSpace(ackDtEff))
+                    {
+                        AgentQrSummaryText.Text = $"IRN: {irnEff}\nAck No: {ackNoEff} | Ack Date: {ackDtEff}";
+                    }
+                    else
+                    {
+                        AgentQrSummaryText.Text = "No e-Invoice QR or IRN detected on the current image. Draw a box around the IRN / Ack No / QR area or enter them below.";
+                    }
                 }
+                AgentIrnBox.Text = irnEff;
+                AgentAckNoBox.Text = ackNoEff;
+                AgentAckDateBox.Text = ackDtEff;
             }
         }
         finally
@@ -603,34 +634,88 @@ public partial class MainWindow
         StatusFooterText.Text = $"Set {rate:0.##}% GST (locked={lockRate}) on {indices.Count} row(s) and recalculated from OCR base.";
     }
 
+    private void ApplyDiscountBoxesToInvoiceAndRecalculate(decimal boxDiscAmt, string boxMode, decimal boxCnAmt, bool resetNettedOnEdit)
+    {
+        var invFmt = CultureInfo.InvariantCulture;
+        var selBox = GetSelectedAgentBox();
+        var discBoxes = _currentResult.AgentRegions
+            .Where(b => b.AgentName.Equals("discount_charges", StringComparison.OrdinalIgnoreCase) && b.HasRegion)
+            .ToList();
+
+        if (selBox is not null && selBox.AgentName.Equals("discount_charges", StringComparison.OrdinalIgnoreCase))
+        {
+            selBox.Properties ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            selBox.Properties["boxDiscountAmount"] = Math.Abs(boxDiscAmt).ToString("0.00", invFmt);
+            selBox.Properties["boxDiscountMode"] = boxMode;
+            selBox.Properties["boxDiscountModeUserSet"] = "true";
+            selBox.Properties["boxCreditNoteAmount"] = Math.Abs(boxCnAmt).ToString("0.00", invFmt);
+            if (resetNettedOnEdit)
+                selBox.Properties["boxAlreadyNetted"] = "false";
+        }
+
+        var trackedBoxes = discBoxes
+            .Where(b => b.Properties is not null &&
+                        (b.Properties.ContainsKey("boxDiscountAmount") || b.Properties.ContainsKey("boxCreditNoteAmount")))
+            .ToList();
+
+        if (trackedBoxes.Count > 1)
+        {
+            decimal preNettable = 0m;
+            decimal postTotal = 0m;
+            decimal cnSum = 0m;
+            foreach (var db in trackedBoxes)
+            {
+                var p = db.Properties!;
+                var amt = p.TryGetValue("boxDiscountAmount", out var sa) && decimal.TryParse(sa, NumberStyles.Any, invFmt, out var da) ? Math.Abs(da) : 0m;
+                var cn = p.TryGetValue("boxCreditNoteAmount", out var sc) && decimal.TryParse(sc, NumberStyles.Any, invFmt, out var dc) ? Math.Abs(dc) : 0m;
+                var dm = p.TryGetValue("boxDiscountMode", out var sm) && sm.Equals("PostTax", StringComparison.OrdinalIgnoreCase) ? "PostTax" : "PreTax";
+                var netted = p.TryGetValue("boxAlreadyNetted", out var sn) && sn.Equals("true", StringComparison.OrdinalIgnoreCase);
+                if (dm == "PostTax")
+                    postTotal += amt;
+                else if (!netted)
+                    preNettable += amt;
+                cnSum += cn;
+            }
+            _currentResult.InvoiceDiscount = Math.Round(preNettable, 2, MidpointRounding.AwayFromZero);
+            _currentResult.PostTaxDiscountTotal = Math.Round(postTotal, 2, MidpointRounding.AwayFromZero);
+            _currentResult.DiscountMode = (postTotal > 0m && preNettable <= 0m) ? "PostTax" : "PreTax";
+            _currentResult.CreditNoteTotal = Math.Round(cnSum, 2, MidpointRounding.AwayFromZero);
+        }
+        else
+        {
+            var prevDisc = _currentResult.InvoiceDiscount;
+            _currentResult.InvoiceDiscount = Math.Abs(boxDiscAmt);
+            _currentResult.DiscountMode = boxMode;
+            _currentResult.PostTaxDiscountTotal = boxMode.Equals("PostTax", StringComparison.OrdinalIgnoreCase) ? Math.Abs(boxDiscAmt) : 0m;
+            if (prevDisc > 0m && Math.Abs(boxDiscAmt) == 0m)
+            {
+                foreach (var r in _currentResult.Rows)
+                    r.Discount = 0m;
+            }
+            _currentResult.CreditNoteTotal = Math.Abs(boxCnAmt);
+        }
+
+        AgentCalculationEngine.RecalculateFromOcrBase(_currentResult);
+        BindResult(_currentResult);
+    }
+
     private void AgentDiscountModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressAgentEvents || !IsLoaded) return;
         var mode = (AgentDiscountModeCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "PreTax";
         var boxVal = Math.Abs(ParseDec(AgentInvDiscountBox.Text));
-        if (boxVal > 0m)
-            _currentResult.InvoiceDiscount = boxVal;
-        _currentResult.DiscountMode = mode;
-        AgentCalculationEngine.RecalculateFromOcrBase(_currentResult);
-        BindResult(_currentResult);
-        StatusFooterText.Text = $"Switched discount mode to {mode} (Discount={_currentResult.DiscountTotal:N2}, Taxable={_currentResult.TaxableTotal:N2}, Total={_currentResult.InvoiceTotal:N2}).";
+        var cnVal = Math.Abs(ParseDec(AgentCreditNoteBox.Text));
+        ApplyDiscountBoxesToInvoiceAndRecalculate(boxVal, mode, cnVal, resetNettedOnEdit: true);
+        StatusFooterText.Text = $"Switched box discount mode to {mode} (Discount={_currentResult.DiscountTotal:N2}, Taxable={_currentResult.TaxableTotal:N2}, Total={_currentResult.InvoiceTotal:N2}).";
     }
 
     private void ApplyAgentDiscount_Click(object sender, RoutedEventArgs e)
     {
-        var prevDisc = _currentResult.InvoiceDiscount;
         var newDisc = Math.Abs(ParseDec(AgentInvDiscountBox.Text));
-        _currentResult.InvoiceDiscount = newDisc;
-        if (prevDisc > 0m && newDisc == 0m)
-        {
-            foreach (var r in _currentResult.Rows)
-                r.Discount = 0m;
-        }
-        _currentResult.DiscountMode = (AgentDiscountModeCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "PreTax";
-        _currentResult.CreditNoteTotal = Math.Abs(ParseDec(AgentCreditNoteBox.Text));
-        AgentCalculationEngine.RecalculateFromOcrBase(_currentResult);
-        BindResult(_currentResult);
-        StatusFooterText.Text = $"Applied {_currentResult.DiscountMode} discount ({_currentResult.DiscountTotal:N2}) & recalculated GST + totals.";
+        var mode = (AgentDiscountModeCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "PreTax";
+        var newCn = Math.Abs(ParseDec(AgentCreditNoteBox.Text));
+        ApplyDiscountBoxesToInvoiceAndRecalculate(newDisc, mode, newCn, resetNettedOnEdit: true);
+        StatusFooterText.Text = $"Applied {mode} discount ({_currentResult.DiscountTotal:N2}) & recalculated GST + totals.";
     }
 
     private void ApplyAgentRoundOff_Click(object sender, RoutedEventArgs e)
@@ -656,6 +741,37 @@ public partial class MainWindow
         StatusFooterText.Text = $"Updated Grand Total = {_currentResult.InvoiceTotal:N2}.";
     }
 
+    private void ApplyAgentEinvoice_Click(object sender, RoutedEventArgs e)
+    {
+        var rawIrn = (AgentIrnBox.Text ?? string.Empty).Trim();
+        var cleanedIrn = new string(rawIrn.Where(char.IsLetterOrDigit).ToArray());
+        if (cleanedIrn.Length == 64)
+        {
+            cleanedIrn = cleanedIrn
+                .Replace('O', '0')
+                .Replace('o', '0')
+                .Replace('I', '1')
+                .Replace('l', '1')
+                .ToLowerInvariant();
+        }
+        else if (!string.IsNullOrEmpty(rawIrn))
+        {
+            cleanedIrn = rawIrn.Replace("-", string.Empty).Replace(" ", string.Empty).ToLowerInvariant();
+        }
+
+        _currentResult.Irn = cleanedIrn;
+        _currentResult.AckNo = new string((AgentAckNoBox.Text ?? string.Empty).Where(char.IsDigit).ToArray());
+        if (string.IsNullOrWhiteSpace(_currentResult.AckNo))
+            _currentResult.AckNo = (AgentAckNoBox.Text ?? string.Empty).Trim();
+        _currentResult.AckDate = (AgentAckDateBox.Text ?? string.Empty).Trim();
+
+        AgentCalculationEngine.BuildOrRefreshAgentViews(_currentResult);
+        BindResult(_currentResult);
+        StatusFooterText.Text = string.IsNullOrWhiteSpace(_currentResult.Irn) && string.IsNullOrWhiteSpace(_currentResult.AckNo)
+            ? "Cleared e-Invoice IRN / Ack fields."
+            : $"Updated e-Invoice details (IRN={(string.IsNullOrWhiteSpace(_currentResult.Irn) ? "-" : _currentResult.Irn[..Math.Min(12, _currentResult.Irn.Length)] + "...")}, AckNo={_currentResult.AckNo}).";
+    }
+
     private void ApplyQrTruth_Click(object sender, RoutedEventArgs e)
     {
         if (_currentResult.QrEvidence is not { Detected: true } qr) return;
@@ -673,10 +789,12 @@ public partial class MainWindow
         var box = GetSelectedAgentBox();
         if (box is null) return;
         box.UserHint = RegionHintBox.Text.Trim();
-        var targets = _currentResult.AgentRegions
-            .Where(b => b.AgentName.Equals(box.AgentName, StringComparison.OrdinalIgnoreCase) &&
-                        b.HasRegion && (b.X2 - b.X1) > 0.005 && (b.Y2 - b.Y1) > 0.005)
-            .ToList();
+        var targets = box.AgentName.Equals("discount_charges", StringComparison.OrdinalIgnoreCase)
+            ? new List<AgentRegionBox> { box }
+            : _currentResult.AgentRegions
+                .Where(b => b.AgentName.Equals(box.AgentName, StringComparison.OrdinalIgnoreCase) &&
+                            b.HasRegion && (b.X2 - b.X1) > 0.005 && (b.Y2 - b.Y1) > 0.005)
+                .ToList();
         if (targets.Count == 0) targets.Add(box);
         await ExecuteRegionReocrAsync(targets);
     }
@@ -726,6 +844,12 @@ public partial class MainWindow
             X2 = b.X2,
             Y2 = b.Y2,
             UserHint = b.UserHint ?? string.Empty,
+            DiscountMode = b.Properties is not null &&
+                           b.Properties.TryGetValue("boxDiscountModeUserSet", out var us) &&
+                           us.Equals("true", StringComparison.OrdinalIgnoreCase) &&
+                           b.Properties.TryGetValue("boxDiscountMode", out var bdm)
+                ? bdm
+                : string.Empty,
             ImagePath = b.PageIndex == activePage ? (_activeDisplayedImagePath ?? string.Empty) : string.Empty,
             DetectedOrientationDeg = b.DetectedOrientationDeg
         }).ToList();
@@ -965,8 +1089,17 @@ public partial class MainWindow
             AgentRegionBox? targetBox = existingSel;
             if (drawExtra && existingSel is not null && existingSel.HasRegion)
             {
-                var agentCount = _currentResult.AgentRegions.Count(b => b.AgentName.Equals(existingSel.AgentName, StringComparison.OrdinalIgnoreCase));
-                var nextNum = agentCount + 1;
+                var peers = _currentResult.AgentRegions
+                    .Where(b => b.AgentName.Equals(existingSel.AgentName, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                var maxNum = peers.Count;
+                foreach (var p in peers)
+                {
+                    var hIdx = p.RegionId?.LastIndexOf('#') ?? -1;
+                    if (hIdx >= 0 && int.TryParse(p.RegionId![(hIdx + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedNum) && parsedNum > maxNum)
+                        maxNum = parsedNum;
+                }
+                var nextNum = maxNum + 1;
                 var baseDisp = existingSel.DisplayName;
                 if (existingSel.AgentName.Equals("discount_charges", StringComparison.OrdinalIgnoreCase) &&
                     baseDisp.Contains("Round Off", StringComparison.OrdinalIgnoreCase))

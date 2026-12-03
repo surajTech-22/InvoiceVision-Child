@@ -303,7 +303,14 @@ def discover_bill_categories(ctx: InvoiceWorkContext) -> List[str]:
     canon = ctx.canonical or {}
     cats: List[str] = ["supplier_identity", "buyer_direction", "invoice_header"]
 
-    if (ctx.qr_info or {}).get("einvoice") or (ctx.qr_info or {}).get("upi_meta") or canon.get("irn") or "irn" in low:
+    if (
+        (ctx.qr_info or {}).get("einvoice")
+        or (ctx.qr_info or {}).get("upi_meta")
+        or canon.get("irn")
+        or canon.get("ackNo")
+        or canon.get("ackDate")
+        or re.search(r"\b(?:irn|ack(?:nowledgement)?\.?\s*(?:no|date|dt)|e-?inv(?:oice)?)\b", low)
+    ):
         cats.append("qr_authority")
 
     if len(ctx.page_texts) > 1 or re.search(r"page\s+\d+\s+of\s+[2-9]", low):
@@ -680,6 +687,12 @@ def _handle_tax_summary_slab(ctx: InvoiceWorkContext, bus: PeerBus, directive: O
                 or (inv_tot > 0 and row_lt_tot > 0 and abs(row_lt_tot - inv_tot) <= max(2.0, inv_tot * 0.015) and (cg_tot + sg_tot + ig_tot) > 0 and abs((row_lt_tot + cg_tot + sg_tot + ig_tot) - inv_tot) > 2.0)
             )
         )
+        sg_doc = re.sub(r"[^A-Z0-9]", "", str((ctx.canonical.get("seller") or {}).get("gstin") or "").upper())
+        bg_doc = re.sub(r"[^A-Z0-9]", "", str((ctx.canonical.get("buyer") or {}).get("gstin") or "").upper())
+        is_interstate_doc = (
+            (ig_tot > 0 and cg_tot == 0 and sg_tot == 0)
+            or (len(sg_doc) == 15 and len(bg_doc) == 15 and sg_doc[:2] != bg_doc[:2])
+        )
         for r in rows:
             if r.get("lockGstRate") or r.get("_explicit_zero_rate"):
                 continue
@@ -697,7 +710,7 @@ def _handle_tax_summary_slab(ctx: InvoiceWorkContext, bus: PeerBus, directive: O
             elif rt > 0 and tx > 0 and rtax == 0.0:
                 if is_incl_doc and lt > 0 and abs(tx - lt) <= 0.02:
                     raw_tx = round2(lt / (1.0 + rt / 100.0))
-                    if ig_tot > 0 and cg_tot == 0 and sg_tot == 0:
+                    if is_interstate_doc:
                         r["taxable"] = raw_tx
                         r["igst"] = round2(lt - raw_tx)
                     else:
@@ -705,7 +718,7 @@ def _handle_tax_summary_slab(ctx: InvoiceWorkContext, bus: PeerBus, directive: O
                         r["cgst"] = half
                         r["sgst"] = half
                         r["taxable"] = round2(lt - 2.0 * half)
-                elif ig_tot > 0 and cg_tot == 0 and sg_tot == 0:
+                elif is_interstate_doc:
                     r["igst"] = round2(tx * rt / 100.0)
                     r["lineTotal"] = round2(tx + r["igst"])
                 else:

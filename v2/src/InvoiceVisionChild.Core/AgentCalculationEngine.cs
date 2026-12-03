@@ -19,7 +19,7 @@ public static class AgentCalculationEngine
             "discount_charges" or "discount_roundoff" => "discount_charges",
             "round_off" or "roundoff" or "rounding" => "round_off",
             "totals_words" or "footer_grand_total" => "totals_words",
-            "qr_authority" or "qr_cross_check" => "qr_authority",
+            "qr_authority" or "qr_cross_check" or "einvoice_irn" or "einvoice_details" or "einvoice" => "qr_authority",
             var other => other
         };
 
@@ -34,7 +34,7 @@ public static class AgentCalculationEngine
         ("discount_charges", "Discounts & Scheme"),
         ("round_off", "Round Off"),
         ("totals_words", "Grand Total & Amount in Words"),
-        ("qr_authority", "e-Invoice QR Cross-Check"),
+        ("qr_authority", "e-Invoice (IRN / Ack / QR)"),
     ];
 
     public static void BuildOrRefreshAgentViews(InvoiceExtractionResult result)
@@ -189,6 +189,11 @@ public static class AgentCalculationEngine
             : "PreTax";
         result.DiscountMode = dMode;
         var invDiscount = Math.Abs(result.InvoiceDiscount);
+        var postTaxDed = dMode == "PostTax"
+            ? Math.Max(Math.Abs(result.PostTaxDiscountTotal), invDiscount)
+            : Math.Abs(result.PostTaxDiscountTotal);
+        if (dMode == "PostTax" && result.PostTaxDiscountTotal <= 0m && invDiscount > 0m)
+            result.PostTaxDiscountTotal = Round2(invDiscount);
 
         foreach (var row in result.Rows)
         {
@@ -335,9 +340,23 @@ public static class AgentCalculationEngine
             result.SgstTotal = Round2(itemRows.Sum(r => r.Sgst));
             result.IgstTotal = Round2(itemRows.Sum(r => r.Igst));
             result.CessTotal = Round2(itemRows.Sum(r => r.Cess));
-            result.DiscountTotal = invDiscount > 0m && dMode == "PostTax"
-                ? Round2(invDiscount)
-                : Round2(itemRows.Sum(r => r.Discount));
+            decimal nettedBoxSum = 0m;
+            foreach (var dBox in result.AgentRegions.Where(b => CanonicalAgentKey(b.AgentName) == "discount_charges" && b.HasRegion))
+            {
+                if (dBox.Properties is not null &&
+                    dBox.Properties.TryGetValue("boxAlreadyNetted", out var bn) &&
+                    bn.Equals("true", StringComparison.OrdinalIgnoreCase) &&
+                    dBox.Properties.TryGetValue("boxDiscountAmount", out var ba) &&
+                    decimal.TryParse(ba, NumberStyles.Any, CultureInfo.InvariantCulture, out var baVal) &&
+                    baVal > 0m)
+                {
+                    nettedBoxSum += baVal;
+                }
+            }
+            var rowDiscSum = Round2(itemRows.Sum(r => r.Discount));
+            result.DiscountTotal = dMode == "PostTax"
+                ? Round2(postTaxDed + rowDiscSum)
+                : Round2(Math.Max(rowDiscSum, nettedBoxSum) + postTaxDed);
             result.GstSlabs = itemRows
                 .GroupBy(r => r.GstRate)
                 .OrderBy(g => g.Key)
@@ -361,7 +380,6 @@ public static class AgentCalculationEngine
                 .ToList();
         }
 
-        var postTaxDed = dMode == "PostTax" ? invDiscount : 0m;
         if (syncRoundOff && result.InvoiceTotal > 0m)
         {
             var taxSum = result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal;
@@ -519,10 +537,36 @@ public static class AgentCalculationEngine
 
     private static decimal Round2(decimal value) => Math.Round(value, 2, MidpointRounding.AwayFromZero);
 
+    private static decimal GetPostTaxDiscount(InvoiceExtractionResult result) =>
+        result.PostTaxDiscountTotal > 0m
+            ? Math.Abs(result.PostTaxDiscountTotal)
+            : (result.DiscountMode.Equals("PostTax", StringComparison.OrdinalIgnoreCase)
+                ? Math.Abs(result.InvoiceDiscount)
+                : 0m);
+
+    private static readonly string[] PreservedBoxPropertyKeys =
+    [
+        "zoneMethod",
+        "boxDiscountAmount",
+        "boxDiscountMode",
+        "boxDiscountModeUserSet",
+        "boxCreditNoteAmount",
+        "boxAlreadyNetted",
+        "boxLabels"
+    ];
+
     private static void PopulateAgentDetails(InvoiceExtractionResult result, AgentRegionBox box)
     {
         var inv = CultureInfo.InvariantCulture;
+        var preservedProps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pKey in PreservedBoxPropertyKeys)
+        {
+            if (box.Properties.TryGetValue(pKey, out var pVal) && pVal is not null)
+                preservedProps[pKey] = pVal;
+        }
         box.Properties.Clear();
+        foreach (var kv in preservedProps)
+            box.Properties[kv.Key] = kv.Value;
         switch (CanonicalAgentKey(box.AgentName))
         {
             case "supplier_identity":
@@ -646,18 +690,48 @@ public static class AgentCalculationEngine
 
             case "discount_charges":
                 box.Passed = true;
-                box.Summary = $"Disc: {result.DiscountTotal:N2} ({result.DiscountMode})" + (result.CreditNoteTotal > 0m ? $" | CN: {result.CreditNoteTotal:N2}" : string.Empty);
+                decimal boxDiscVal = 0m;
+                var hasBoxDisc = box.Properties.TryGetValue("boxDiscountAmount", out var rawBoxDisc) &&
+                    decimal.TryParse(rawBoxDisc, NumberStyles.Any, inv, out boxDiscVal);
+                decimal boxCnVal = 0m;
+                var hasBoxCn = box.Properties.TryGetValue("boxCreditNoteAmount", out var rawBoxCn) &&
+                    decimal.TryParse(rawBoxCn, NumberStyles.Any, inv, out boxCnVal);
+                if (hasBoxDisc || hasBoxCn)
+                {
+                    var bDisc = hasBoxDisc ? Math.Abs(boxDiscVal) : 0m;
+                    var bCn = hasBoxCn ? Math.Abs(boxCnVal) : 0m;
+                    var bMode = box.Properties.TryGetValue("boxDiscountMode", out var rawBoxMode) && !string.IsNullOrWhiteSpace(rawBoxMode)
+                        ? rawBoxMode.Trim()
+                        : result.DiscountMode;
+                    var bNetted = box.Properties.TryGetValue("boxAlreadyNetted", out var rawNet) &&
+                        rawNet.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    var netTag = bNetted ? " · in Taxable" : string.Empty;
+                    box.Summary = (bDisc > 0m, bCn > 0m) switch
+                    {
+                        (true, true) => $"Disc: {bDisc:N2} ({bMode}{netTag}) · CN: {bCn:N2}",
+                        (false, true) => $"CN: {bCn:N2}",
+                        _ => $"Disc: {bDisc:N2} ({bMode}{netTag})"
+                    };
+                    box.FormulaText = $"This Box: Amount={bDisc:N2} (Mode={bMode}{(bNetted ? ", already deducted in printed Taxable" : string.Empty)}) | CN={bCn:N2}\n" +
+                        $"Invoice Totals -> LineDisc={result.DiscountTotal:N2} | PreTaxInvDisc={result.InvoiceDiscount:N2} | PostTaxDisc={result.PostTaxDiscountTotal:N2} | CreditNote={result.CreditNoteTotal:N2}";
+                }
+                else
+                {
+                    var postDiscHdr = GetPostTaxDiscount(result);
+                    box.Summary = $"Disc: {result.DiscountTotal:N2} ({result.DiscountMode})" + (result.CreditNoteTotal > 0m ? $" | CN: {result.CreditNoteTotal:N2}" : string.Empty);
+                    box.FormulaText = $"LineDiscountSum={result.DiscountTotal:N2} | PreTaxInvDisc={result.InvoiceDiscount:N2} | PostTaxDisc={postDiscHdr:N2} (Mode={result.DiscountMode}) | CreditNote={result.CreditNoteTotal:N2}";
+                }
                 box.IssueText = string.Empty;
-                box.FormulaText = $"LineDiscountSum={result.DiscountTotal:N2} | InvoiceDiscount={result.InvoiceDiscount:N2} (DiscountMode={result.DiscountMode}) | CreditNote={result.CreditNoteTotal:N2}";
                 box.Properties["discountTotal"] = result.DiscountTotal.ToString("0.00", inv);
                 box.Properties["invoiceDiscount"] = result.InvoiceDiscount.ToString("0.00", inv);
+                box.Properties["postTaxDiscountTotal"] = result.PostTaxDiscountTotal.ToString("0.00", inv);
                 box.Properties["discountMode"] = result.DiscountMode;
                 box.Properties["creditNoteTotal"] = result.CreditNoteTotal.ToString("0.00", inv);
                 break;
 
             case "round_off":
                 var roPass = Math.Abs(result.RoundOff) <= 5.0m;
-                var roPostTax = result.DiscountMode.Equals("PostTax", StringComparison.OrdinalIgnoreCase) ? Math.Abs(result.InvoiceDiscount) : 0m;
+                var roPostTax = GetPostTaxDiscount(result);
                 var beforeRo = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal - roPostTax);
                 box.Passed = roPass;
                 box.Summary = $"Round Off: {result.RoundOff:+0.00;-0.00;0.00}";
@@ -667,7 +741,7 @@ public static class AgentCalculationEngine
                 break;
 
             case "totals_words":
-                var twPostTax = result.DiscountMode.Equals("PostTax", StringComparison.OrdinalIgnoreCase) ? Math.Abs(result.InvoiceDiscount) : 0m;
+                var twPostTax = GetPostTaxDiscount(result);
                 var calc = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal - twPostTax + result.RoundOff);
                 var diff = Round2(calc - result.InvoiceTotal);
                 box.Passed = result.InvoiceTotal > 0m && Math.Abs(diff) <= 1.00m;
@@ -702,12 +776,23 @@ public static class AgentCalculationEngine
                     box.Properties["qrBuyerGstin"] = qr.BuyerGstin;
                     box.Properties["qrDocNo"] = qr.DocNo;
                 }
-                else if (!string.IsNullOrWhiteSpace(result.Irn))
+                else if (!string.IsNullOrWhiteSpace(result.Irn) ||
+                         !string.IsNullOrWhiteSpace(result.AckNo) ||
+                         !string.IsNullOrWhiteSpace(result.AckDate))
                 {
+                    var parts = new List<string>();
+                    if (!string.IsNullOrWhiteSpace(result.Irn))
+                        parts.Add($"IRN: {result.Irn[..Math.Min(12, result.Irn.Length)]}...");
+                    if (!string.IsNullOrWhiteSpace(result.AckNo))
+                        parts.Add($"Ack# {result.AckNo}");
+                    if (!string.IsNullOrWhiteSpace(result.AckDate))
+                        parts.Add(string.IsNullOrWhiteSpace(result.AckNo) && string.IsNullOrWhiteSpace(result.Irn)
+                            ? $"Ack Date {result.AckDate}"
+                            : result.AckDate);
                     box.Passed = true;
-                    box.Summary = $"e-Invoice IRN: {result.Irn[..Math.Min(12, result.Irn.Length)]}..." + (string.IsNullOrWhiteSpace(result.AckNo) ? string.Empty : $" · Ack# {result.AckNo}");
+                    box.Summary = $"e-Invoice: {string.Join(" · ", parts)}";
                     box.IssueText = string.Empty;
-                    box.FormulaText = $"IRN={result.Irn}\nAckNo={result.AckNo} | AckDate={result.AckDate} (extracted from printed e-Invoice header)";
+                    box.FormulaText = $"IRN={result.Irn}\nAckNo={result.AckNo} | AckDate={result.AckDate} (extracted from printed e-Invoice section)";
                     box.Properties["detected"] = "false";
                     box.Properties["irn"] = result.Irn;
                     box.Properties["ackNo"] = result.AckNo;
@@ -716,10 +801,13 @@ public static class AgentCalculationEngine
                 else
                 {
                     box.Passed = true;
-                    box.Summary = "No e-Invoice QR on invoice";
+                    box.Summary = "No e-Invoice IRN/QR on invoice";
                     box.IssueText = string.Empty;
-                    box.FormulaText = "No NIC e-Invoice QR detected in document.";
+                    box.FormulaText = "No NIC e-Invoice QR or IRN detected in document.";
                     box.Properties["detected"] = "false";
+                    box.Properties["irn"] = string.Empty;
+                    box.Properties["ackNo"] = string.Empty;
+                    box.Properties["ackDate"] = string.Empty;
                 }
                 break;
         }
@@ -728,7 +816,11 @@ public static class AgentCalculationEngine
         var canonKey = CanonicalAgentKey(box.AgentName);
         if (string.IsNullOrWhiteSpace(box.ExtractedBy))
         {
-            if (canonKey == "qr_authority" && result.QrEvidence is not { Detected: true })
+            if (canonKey == "qr_authority" &&
+                result.QrEvidence is not { Detected: true } &&
+                string.IsNullOrWhiteSpace(result.Irn) &&
+                string.IsNullOrWhiteSpace(result.AckNo) &&
+                string.IsNullOrWhiteSpace(result.AckDate))
                 box.ExtractedBy = "Not Detected";
             else
                 box.ExtractedBy = !string.IsNullOrWhiteSpace(box.SourceEngine) && !box.SourceEngine.Equals("Auto", StringComparison.OrdinalIgnoreCase)

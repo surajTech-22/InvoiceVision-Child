@@ -151,6 +151,9 @@ public sealed class InvoiceExtractionResult
     [JsonPropertyName("invoiceDiscount")]
     public decimal InvoiceDiscount { get; set; }
 
+    [JsonPropertyName("postTaxDiscountTotal")]
+    public decimal PostTaxDiscountTotal { get; set; }
+
     [JsonPropertyName("discountMode")]
     public string DiscountMode { get; set; } = "PreTax";
 

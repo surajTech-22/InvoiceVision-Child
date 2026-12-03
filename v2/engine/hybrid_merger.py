@@ -2857,6 +2857,9 @@ _AGENT_NAME_ALIASES: Dict[str, str] = {
     "rounding": "round_off",
     "totals_words": "footer_grand_total",
     "qr_authority": "qr_cross_check",
+    "einvoice_irn": "qr_cross_check",
+    "einvoice_details": "qr_cross_check",
+    "einvoice": "qr_cross_check",
 }
 
 def _with_detected_labels_schema(prompt: str, schema: Dict[str, Any]) -> tuple[str, Dict[str, Any]]:
@@ -3018,8 +3021,9 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
     "discount_charges": _with_detected_labels_schema(
         "The user marked this cropped region specifically as a DISCOUNT / SCHEME / REBATE / CREDIT NOTE area "
         "(labels such as Total Sch(INR), Total Scheme, Scheme Disc, Other Disc, DB Disc, Special Disc, Cash Disc, CD, TD, Rebate, Less, Cr.Note). "
-        "Extract ONLY the rupee discount/scheme/credit-note amount(s) — NEVER put percentage values (such as 3.00% under Sch(%)) into discountTotal, "
-        "and if a table column shows line amounts plus a column bottom total, return the total rupee discount (do not double-count). "
+        "Extract ONLY the rupee discount/scheme/credit-note amount(s) — NEVER put percentage values (such as 3.00% under Sch(%)) into discountTotal. "
+        "If a Total / -Total / Sub Total row is shown at the bottom of a scheme/discount table, return ONLY that total amount (NEVER add detail rows on top of their own Total row). "
+        "Note whether this discount is deducted BEFORE tax on line items ('PreTax') or deducted AFTER tax from invoice total ('PostTax'). "
         "Return JSON with discountTotal, invoiceDiscount, discountMode ('PreTax' or 'PostTax'), and creditNoteTotal.",
         {
             "type": "object",
@@ -3047,6 +3051,21 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
         "Read ONLY the Grand Total / Net Payable / Amount in Words region carefully. Return JSON with "
         "invoiceTotal, roundOff (signed), creditNoteTotal, and amountInWordsText.",
         TARGETED_FOOTER_SCHEMA,
+    ),
+    "qr_cross_check": _with_detected_labels_schema(
+        "Read ONLY the NIC e-Invoice / IRN / Acknowledgement details printed in this cropped region carefully. "
+        "Copy the exact 64-character hex IRN (digits 0-9 and letters a-f only, never invent characters), "
+        "the numeric Ack No. (10 to 20 digits), and Ack Date (normalized as YYYY-MM-DD). "
+        "Leave any absent field empty.",
+        {
+            "type": "object",
+            "required": ["irn", "ackNo", "ackDate", "detectedLabels"],
+            "properties": {
+                "irn": {"type": "string"},
+                "ackNo": {"type": "string"},
+                "ackDate": {"type": "string"},
+            },
+        },
     ),
 }
 
@@ -3181,6 +3200,38 @@ def _extract_candidate_labels_from_ocr_and_obj(
             _add(s)
 
     return out
+
+
+def _is_noise_discount_learned_label(label: str) -> bool:
+    s = re.sub(r"\s+", " ", str(label or "").strip())
+    if not s or re.search(r"\d{2,}", s):
+        return True
+    low = s.lower()
+    if any(
+        bad in low
+        for bad in (
+            "free product",
+            "initiative name",
+            "initiativename",
+            "product name",
+            "particulars",
+            "credit note number",
+            "wslaundry",
+            "abtmk",
+            "abtmik",
+        )
+    ):
+        return True
+    toks = re.findall(r"[A-Za-z]+", s)
+    if not toks:
+        return True
+    if len(toks) == 1 and len(toks[0]) <= 4 and toks[0].lower() not in ("disc", "less", "sch", "cd", "td", "cn"):
+        return True
+    if re.search(r"[a-z][A-Z][a-z]|[A-Z]{2,}[a-z]+[A-Z]", s) and not any(
+        k in low for k in ("disc", "scheme", "rebate", "credit", "round", "charge", "less", "payout", "deduct")
+    ):
+        return True
+    return False
 
 
 def _infer_learned_field_role(canon_agent: str, label_text: str) -> str:
@@ -3563,7 +3614,7 @@ def run_user_region_reocr(
 
     own_session: Optional[Any] = None
     sess = server_session
-    if sess is None and any(str(it.get("agentName") or "") != "qr_cross_check" for it in region_items):
+    if sess is None:
         rcfg = get_remote_gpu_config(cache_dir)
         if rcfg:
             own_session = RemoteLlamaSession(str(rcfg["url"]), role="qwen", api_key=str(rcfg.get("apiKey") or ""))
@@ -3622,7 +3673,54 @@ def run_user_region_reocr(
         excluded_overlaps: List[Dict[str, Any]] = []
         seen_pending: set[Tuple[str, str, str]] = set()
         orient_by_page: Dict[int, int] = {}
-        discount_box_entries: List[Tuple[float, set[str], str, float]] = []
+        discount_box_entries: List[Dict[str, Any]] = []
+        discount_entry_by_req_idx: Dict[int, Dict[str, Any]] = {}
+        discount_entry_by_rid: Dict[str, Dict[str, Any]] = {}
+        requested_disc_rids: set[str] = {
+            str(it.get("regionId") or "").strip().lower()
+            for it in region_items
+            if canonical_agent_name(str(it.get("agentName") or "")) == "discount_charges"
+            and str(it.get("regionId") or "").strip()
+        }
+        for pr in regions_pool:
+            if canonical_agent_name(str(pr.get("agentName") or "")) != "discount_charges" or not bool(pr.get("hasRegion")):
+                continue
+            pr_rid = str(pr.get("regionId") or "").strip()
+            if pr_rid and pr_rid.lower() in requested_disc_rids:
+                continue
+            p_props = pr.get("properties") if isinstance(pr.get("properties"), dict) else {}
+            if "boxDiscountAmount" not in p_props and "boxCreditNoteAmount" not in p_props:
+                continue
+            try:
+                s_disc = round2(abs(float(p_props.get("boxDiscountAmount") or 0.0)))
+            except Exception:
+                s_disc = 0.0
+            try:
+                raw_cn_s = str(p_props.get("boxCreditNoteAmount") or "").strip()
+                s_cn = round2(abs(float(raw_cn_s))) if raw_cn_s != "" else -1.0
+            except Exception:
+                s_cn = -1.0
+            s_dm = "PostTax" if str(p_props.get("boxDiscountMode") or "").strip().lower() == "posttax" else "PreTax"
+            s_sigs = {
+                canonical_label_signature(lbl)
+                for lbl in re.split(r"[,;]+", str(p_props.get("boxLabels") or ""))
+                if lbl.strip()
+            }
+            s_sigs.discard("")
+            sib_entry = {
+                "regionId": pr_rid,
+                "reqIdx": -1,
+                "disc": s_disc,
+                "sigs": s_sigs,
+                "mode": s_dm,
+                "cn": s_cn,
+                "alreadyNetted": str(p_props.get("boxAlreadyNetted") or "").lower() == "true",
+                "isUntouchedSibling": True,
+                "labels": [lbl.strip() for lbl in re.split(r"[,;]+", str(p_props.get("boxLabels") or "")) if lbl.strip()],
+            }
+            discount_box_entries.append(sib_entry)
+            if pr_rid:
+                discount_entry_by_rid[pr_rid.lower()] = sib_entry
         explicit_roundoff_updated = False
         reocr_item_results: List[Tuple[Dict[str, Any], str, str]] = []
 
@@ -3723,79 +3821,151 @@ def run_user_region_reocr(
             )
             hint = str(item.get("userHint") or "").strip()
 
+            qr_handled = False
             if agent_name == "qr_cross_check":
                 from qr_decode import decode_qr_from_image
+                from gst_parser import extract_einvoice_details
 
+                qr_decoded = False
+                einv_qr: Dict[str, Any] = {}
                 qr_res = decode_qr_from_image([str(crop_png)])
                 if isinstance(qr_res, dict) and qr_res.get("detected"):
+                    qr_decoded = True
                     wo["qrInfo"] = qr_res
-                    einv = qr_res.get("einvoice") if isinstance(qr_res.get("einvoice"), dict) else {}
-                    if einv:
-                        if float(einv.get("totalValue") or 0.0) > 0.0:
-                            cand_canon["invoiceTotal"] = round2(float(einv["totalValue"]))
-                        corrections.append("qr_cross_check: decoded QR from user crop")
+                    einv_qr = qr_res.get("einvoice") if isinstance(qr_res.get("einvoice"), dict) else {}
+                    einv_tot = round2(clean_num(einv_qr.get("totalValue") or einv_qr.get("TotInvVal")))
+                    if einv_tot > 0.0:
+                        cand_canon["invoiceTotal"] = einv_tot
+
+                def _norm_irn_64(raw_irn: Any) -> str:
+                    s_irn = re.sub(r"[^0-9A-Za-z]", "", str(raw_irn or "").strip())
+                    if len(s_irn) != 64:
+                        return ""
+                    s_irn = s_irn.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1").lower()
+                    if re.fullmatch(r"[0-9a-f]{64}", s_irn) and re.search(r"[0-9]", s_irn) and re.search(r"[a-f]", s_irn):
+                        return s_irn
+                    return ""
+
+                qr_irn_v = _norm_irn_64(einv_qr.get("irn") or einv_qr.get("Irn") or "")
+                qr_ack_v = re.sub(r"[^0-9]", "", str(einv_qr.get("ackNo") or einv_qr.get("AckNo") or ""))
+                if not (10 <= len(qr_ack_v) <= 20):
+                    qr_ack_v = ""
+                qr_dt_raw = str(einv_qr.get("ackDate") or einv_qr.get("AckDt") or "").strip()
+                qr_dt_v = normalize_date(qr_dt_raw) if qr_dt_raw else ""
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", qr_dt_v):
+                    qr_dt_v = ""
+
+                crop_text = ""
+                obj = None
+                if (not qr_decoded) or (not qr_irn_v) or (not qr_ack_v) or (not qr_dt_v):
+                    crop_text, _ = _rapidocr_boxes_fallback(crop_png)
+                    if sess is not None:
+                        p_qr, s_qr = _USER_REGION_PROMPTS["qr_cross_check"]
+                        full_qr_prompt = p_qr + (f"\nUser instruction / hint: {hint}" if hint else "")
+                        res_qr = sess.chat_image_stream(
+                            img_to_data_url(str(crop_png)),
+                            full_qr_prompt,
+                            max_tokens=512,
+                            timeout_s=180,
+                            json_schema=s_qr,
+                        )
+                        obj = _parse_json_object_reply(str((res_qr or {}).get("text") or ""))
+
+                parsed_einv_txt = extract_einvoice_details(crop_text, qr_einvoice=einv_qr if einv_qr else None)
+                q_irn_v = _norm_irn_64((obj or {}).get("irn") or "")
+                q_ack_v = re.sub(r"[^0-9]", "", str((obj or {}).get("ackNo") or ""))
+                if not (10 <= len(q_ack_v) <= 20):
+                    q_ack_v = ""
+                q_dt_raw = str((obj or {}).get("ackDate") or "").strip()
+                q_dt_v = normalize_date(q_dt_raw) if q_dt_raw else ""
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", q_dt_v):
+                    q_dt_v = ""
+
+                final_irn = qr_irn_v or q_irn_v or _norm_irn_64(parsed_einv_txt.get("irn") or "")
+                final_ack = qr_ack_v or q_ack_v or str(parsed_einv_txt.get("ackNo") or "").strip()
+                final_dt = qr_dt_v or q_dt_v or str(parsed_einv_txt.get("ackDate") or "").strip()
+                if final_irn:
+                    cand_canon["irn"] = final_irn
+                if final_ack:
+                    cand_canon["ackNo"] = final_ack
+                if final_dt:
+                    cand_canon["ackDate"] = final_dt
+
+                cand_labels = _extract_candidate_labels_from_ocr_and_obj(obj, crop_text, prefer_obj_labels=True)
+                if qr_decoded or final_irn or final_ack or final_dt:
                     parsed_ok_indices.add(idx)
                     regions_updated.append(agent_name)
+                    parts_desc = []
+                    if qr_decoded:
+                        parts_desc.append("QR decoded")
+                    if final_irn:
+                        parts_desc.append(f"IRN {final_irn[:12]}...")
+                    if final_ack:
+                        parts_desc.append(f"Ack# {final_ack}")
+                    if final_dt:
+                        parts_desc.append(f"Date {final_dt}")
+                    corrections.append(f"qr_cross_check: {', '.join(parts_desc)} from user crop")
                 else:
-                    w_msg = f"{canon_agent}: Region Re-OCR could not decode a QR code from the cropped area."
+                    w_msg = f"{canon_agent}: No e-Invoice QR, IRN, Ack No, or Ack Date found in the cropped area."
                     reocr_warnings.append(w_msg)
                     failed_warning_by_idx[idx] = w_msg
-                continue
+                qr_handled = True
 
-            prompt_tpl, schema_tpl = _USER_REGION_PROMPTS.get(
-                agent_name,
-                _with_detected_labels_schema(
-                    f"Read this invoice region ({agent_name}) carefully and return clean JSON matching invoice fields.",
-                    {"type": "object", "properties": {}},
-                ),
-            )
-            full_prompt = prompt_tpl + (f"\nUser instruction / hint: {hint}" if hint else "")
-            obj: Optional[Dict[str, Any]] = None
-            crop_text, crop_word_boxes = _rapidocr_boxes_fallback(crop_png)
-            if sess is not None:
-                res = sess.chat_image_stream(
-                    img_to_data_url(str(crop_png)),
-                    full_prompt,
-                    max_tokens=2048 if agent_name == "item_table" else (1536 if agent_name in ("hsn_classification", "tax_summary_slab") else 512),
-                    timeout_s=180,
-                    json_schema=schema_tpl,
+            if not qr_handled:
+                prompt_tpl, schema_tpl = _USER_REGION_PROMPTS.get(
+                    agent_name,
+                    _with_detected_labels_schema(
+                        f"Read this invoice region ({agent_name}) carefully and return clean JSON matching invoice fields.",
+                        {"type": "object", "properties": {}},
+                    ),
                 )
-                obj = _parse_json_object_reply(str((res or {}).get("text") or ""))
-
-            fb_ro_val: Optional[float] = None
-            fb_ro_neg = False
-            if agent_name == "discount_charges":
-                if obj is None and crop_text:
-                    obj = _parse_discount_text_fallback(crop_text)
-                qwen_disc = round2(
-                    max(
-                        abs(clean_num((obj or {}).get("discountTotal"))),
-                        abs(clean_num((obj or {}).get("invoiceDiscount"))),
+                full_prompt = prompt_tpl + (f"\nUser instruction / hint: {hint}" if hint else "")
+                obj = None
+                crop_text, crop_word_boxes = _rapidocr_boxes_fallback(crop_png)
+                if sess is not None:
+                    res = sess.chat_image_stream(
+                        img_to_data_url(str(crop_png)),
+                        full_prompt,
+                        max_tokens=2048 if agent_name == "item_table" else (1536 if agent_name in ("hsn_classification", "tax_summary_slab") else 512),
+                        timeout_s=180,
+                        json_schema=schema_tpl,
                     )
+                    obj = _parse_json_object_reply(str((res or {}).get("text") or ""))
+
+                fb_ro_val: Optional[float] = None
+                fb_ro_neg = False
+                if agent_name == "discount_charges":
+                    if obj is None and crop_text:
+                        obj = _parse_discount_text_fallback(crop_text)
+                    qwen_disc = round2(
+                        max(
+                            abs(clean_num((obj or {}).get("discountTotal"))),
+                            abs(clean_num((obj or {}).get("invoiceDiscount"))),
+                        )
+                    )
+                    if qwen_disc <= 0.0:
+                        cur_pos_cnt = sum(
+                            1
+                            for r in (cand_canon.get("rows") or [])
+                            if isinstance(r, dict)
+                            and str(r.get("rowKind") or "Item") != "IgnoredSummary"
+                            and (float(r.get("taxable") or 0.0) > 0.0 or float(r.get("ocrBaseAmount") or 0.0) > 0.0)
+                        )
+                        fb_disc = _extract_discount_rupee_from_crop(crop_text, crop_word_boxes, active_row_count=cur_pos_cnt)
+                        if fb_disc > 0.0:
+                            obj = dict(obj) if isinstance(obj, dict) else {}
+                            obj["discountTotal"] = fb_disc
+                            obj["invoiceDiscount"] = fb_disc
+                elif agent_name == "round_off":
+                    fb_ro_val, fb_ro_neg = _extract_roundoff_from_crop(crop_text)
+                    if obj is None and fb_ro_val is not None:
+                        obj = {"roundOff": fb_ro_val}
+
+                cand_labels = _extract_candidate_labels_from_ocr_and_obj(
+                    obj,
+                    crop_text,
+                    prefer_obj_labels=(canon_agent in ("line_items", "discount_charges")),
                 )
-                if qwen_disc <= 0.0:
-                    cur_pos_cnt = sum(
-                        1
-                        for r in (cand_canon.get("rows") or [])
-                        if isinstance(r, dict)
-                        and str(r.get("rowKind") or "Item") != "IgnoredSummary"
-                        and (float(r.get("taxable") or 0.0) > 0.0 or float(r.get("ocrBaseAmount") or 0.0) > 0.0)
-                    )
-                    fb_disc = _extract_discount_rupee_from_crop(crop_text, crop_word_boxes, active_row_count=cur_pos_cnt)
-                    if fb_disc > 0.0:
-                        obj = dict(obj) if isinstance(obj, dict) else {}
-                        obj["discountTotal"] = fb_disc
-                        obj["invoiceDiscount"] = fb_disc
-            elif agent_name == "round_off":
-                fb_ro_val, fb_ro_neg = _extract_roundoff_from_crop(crop_text)
-                if obj is None and fb_ro_val is not None:
-                    obj = {"roundOff": fb_ro_val}
-
-            cand_labels = _extract_candidate_labels_from_ocr_and_obj(
-                obj,
-                crop_text,
-                prefer_obj_labels=(canon_agent == "line_items"),
-            )
 
             if agent_name == "supplier_identity":
                 if obj:
@@ -4062,16 +4232,33 @@ def run_user_region_reocr(
                         )
                     )
                     b_cn = round2(abs(clean_num(obj.get("creditNoteTotal")))) if obj.get("creditNoteTotal") is not None else -1.0
-                    raw_dm = str(item.get("discountMode") or obj.get("discountMode") or cand_canon.get("discountMode") or "PreTax").strip()
+                    explicit_item_dm = str(item.get("discountMode") or "").strip()
+                    raw_dm = str(explicit_item_dm or obj.get("discountMode") or cand_canon.get("discountMode") or "PreTax").strip()
                     b_dm = "PostTax" if raw_dm.lower() == "posttax" else "PreTax"
                     b_sigs = {
                         canonical_label_signature(lbl)
                         for lbl in cand_labels
                         if not label_has_percent_semantics(lbl)
+                        and not _is_noise_discount_learned_label(lbl)
                         and _infer_learned_field_role("discount_charges", lbl) in ("disc", "discount_charges")
                     }
                     b_sigs.discard("")
-                    discount_box_entries.append((b_disc, b_sigs, b_dm, b_cn))
+                    req_rid_d = str(item.get("regionId") or "").strip()
+                    d_entry = {
+                        "regionId": req_rid_d,
+                        "reqIdx": idx,
+                        "disc": b_disc,
+                        "sigs": b_sigs,
+                        "mode": b_dm,
+                        "cn": b_cn,
+                        "alreadyNetted": False,
+                        "isUntouchedSibling": False,
+                        "labels": [l for l in cand_labels if not _is_noise_discount_learned_label(l)][:6],
+                    }
+                    discount_box_entries.append(d_entry)
+                    discount_entry_by_req_idx[idx] = d_entry
+                    if req_rid_d:
+                        discount_entry_by_rid[req_rid_d.lower()] = d_entry
                     reocr_item_results.append((item, canon_agent, agent_name))
                     parsed_ok_indices.add(idx)
                     regions_updated.append(agent_name)
@@ -4137,6 +4324,8 @@ def run_user_region_reocr(
                     w_msg = f"{canon_agent}: Region Re-OCR could not extract grand total from the cropped area."
                     reocr_warnings.append(w_msg)
                     failed_warning_by_idx[idx] = w_msg
+            elif agent_name == "qr_cross_check":
+                pass
             else:
                 if obj is not None:
                     parsed_ok_indices.add(idx)
@@ -4151,6 +4340,8 @@ def run_user_region_reocr(
             if idx not in parsed_ok_indices:
                 continue
             for lbl in cand_labels:
+                if canon_agent == "discount_charges" and _is_noise_discount_learned_label(lbl):
+                    continue
                 is_conf, owner_ag, c_reason = check_label_ownership_conflict(
                     lbl,
                     canon_agent,
@@ -4191,26 +4382,44 @@ def run_user_region_reocr(
                         "source": "user_region_reocr",
                     })
 
-        # Combined multi-box discount recalculation (PreTax vs PostTax)
+        # Combined multi-box discount recalculation (isolated per-box PreTax vs PostTax, anti-double-counting)
         if discount_box_entries:
-            chosen_entries: List[Tuple[float, set[str], str, float]] = []
-            for b_disc, b_sigs, b_dm, b_cn in discount_box_entries:
+            chosen_entries: List[Dict[str, Any]] = []
+            for entry in discount_box_entries:
+                b_disc = float(entry["disc"])
+                b_sigs = entry["sigs"]
+                b_dm = str(entry["mode"] or "PreTax")
                 is_dup = False
-                if b_disc > 0.0 and b_sigs:
-                    for e_disc, e_sigs, _, _ in chosen_entries:
-                        if abs(b_disc - e_disc) <= 0.02 and (b_sigs & e_sigs):
+                if b_disc > 0.0:
+                    for existing in chosen_entries:
+                        if abs(b_disc - float(existing["disc"])) <= 0.02 and (
+                            (b_sigs and existing["sigs"] and (b_sigs & existing["sigs"]))
+                            or ((not b_sigs or not existing["sigs"]) and b_dm == existing["mode"])
+                        ):
                             is_dup = True
                             break
                 if not is_dup:
-                    chosen_entries.append((b_disc, b_sigs, b_dm, b_cn))
-            eff_disc = round2(sum(e[0] for e in chosen_entries if e[0] > 0.0))
-            d_mode = next((e[2] for e in reversed(chosen_entries) if e[2]), "PreTax")
-            cn_vals = [e[3] for e in chosen_entries if e[3] >= 0.0]
-            if cn_vals:
-                cand_canon["creditNoteTotal"] = round2(sum(cn_vals))
+                    chosen_entries.append(entry)
+
+            pre_entries = [e for e in chosen_entries if str(e["mode"]).lower() != "posttax" and float(e["disc"]) > 0.0]
+            post_entries = [e for e in chosen_entries if str(e["mode"]).lower() == "posttax" and float(e["disc"]) > 0.0]
+            pre_tax_disc = round2(sum(float(e["disc"]) for e in pre_entries))
+            post_tax_disc = round2(sum(float(e["disc"]) for e in post_entries))
+            eff_disc = round2(pre_tax_disc + post_tax_disc)
+
+            cn_pos_vals: List[float] = []
+            for e in chosen_entries:
+                cv = float(e.get("cn", -1.0))
+                if cv > 0.0 and not any(abs(cv - pcv) <= 0.02 for pcv in cn_pos_vals):
+                    cn_pos_vals.append(round2(cv))
+            if any(float(e.get("cn", -1.0)) >= 0.0 for e in chosen_entries):
+                cand_canon["creditNoteTotal"] = round2(sum(cn_pos_vals))
+
+            d_mode = "PostTax" if (post_tax_disc > 0.0 and pre_tax_disc <= 0.0) else "PreTax"
             cand_canon["discountMode"] = d_mode
+            cand_canon["postTaxDiscountTotal"] = post_tax_disc
             cand_canon["discountTotal"] = eff_disc
-            cand_canon["invoiceDiscount"] = eff_disc
+            cand_canon["invoiceDiscount"] = post_tax_disc if d_mode == "PostTax" else pre_tax_disc
 
             cur_rows = [r for r in (cand_canon.get("rows") or []) if isinstance(r, dict)]
             pos_rows = [
@@ -4218,68 +4427,127 @@ def run_user_region_reocr(
                 if str(r.get("rowKind") or "Item") != "IgnoredSummary"
                 and (float(r.get("taxable") or 0.0) > 0.0 or float(r.get("ocrBaseAmount") or 0.0) > 0.0)
             ]
+            pre_already_netted = False
+            use_cur_as_netted = False
             if eff_disc > 0.0 and pos_rows:
                 is_incl = str(cand_canon.get("taxBasis") or "Exclusive").lower() == "inclusive"
                 base_vals = []
+                cur_tx_vals = []
                 for r in pos_rows:
                     tx_cur = float(r.get("taxable") or 0.0)
                     d_cur = float(r.get("discount") or 0.0)
                     obase = float(r.get("ocrBaseAmount") or 0.0)
-                    if not is_incl and obase >= tx_cur and obase > 0.0:
+                    cur_tx_vals.append(round2(tx_cur))
+                    if obase > 0.0 and (not is_incl or obase >= tx_cur):
                         base_vals.append(round2(obase))
                     else:
                         base_vals.append(round2(tx_cur + d_cur))
                 sum_base = round2(sum(base_vals))
-                if sum_base > eff_disc:
-                    sg_c = str((cand_canon.get("seller") or {}).get("gstin") or "")
-                    bg_c = str((cand_canon.get("buyer") or {}).get("gstin") or "")
-                    is_igst_doc = (
-                        float(cand_canon.get("igstTotal") or 0.0) > 0.0
-                        and float(cand_canon.get("cgstTotal") or 0.0) == 0.0
-                        and float(cand_canon.get("sgstTotal") or 0.0) == 0.0
-                    ) or (len(sg_c) >= 2 and len(bg_c) >= 2 and sg_c[:2].upper() != bg_c[:2].upper())
-                    rem_d = eff_disc
+                sum_cur = round2(sum(cur_tx_vals))
+                sg_c = str((cand_canon.get("seller") or {}).get("gstin") or "")
+                bg_c = str((cand_canon.get("buyer") or {}).get("gstin") or "")
+                is_igst_doc = (
+                    float(cand_canon.get("igstTotal") or 0.0) > 0.0
+                    and float(cand_canon.get("cgstTotal") or 0.0) == 0.0
+                    and float(cand_canon.get("sgstTotal") or 0.0) == 0.0
+                ) or (len(sg_c) >= 2 and len(bg_c) >= 2 and sg_c[:2].upper() != bg_c[:2].upper())
+
+                def _row_taxes_for_tx(rw_d: Dict[str, Any], tx_amt: float) -> Tuple[float, float, float]:
+                    gr_x = float(rw_d.get("gstRate") or 0.0)
+                    if gr_x > 0.0 and tx_amt > 0.0:
+                        if is_igst_doc:
+                            return 0.0, 0.0, round2(tx_amt * gr_x / 100.0)
+                        half_x = round2(tx_amt * gr_x / 200.0)
+                        return half_x, half_x, 0.0
+                    return 0.0, 0.0, 0.0
+
+                cur_tot_chk = float(cand_canon.get("invoiceTotal") or 0.0)
+                cn_v = float(cand_canon.get("creditNoteTotal") or 0.0)
+                ro_v = float(cand_canon.get("roundOff") or 0.0)
+                cess_v = round2(sum(float(r.get("cess") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
+
+                if pre_tax_disc > 0.0 and sum_base > pre_tax_disc:
+                    tax_cur = 0.0
+                    for rw, c_val in zip(pos_rows, cur_tx_vals):
+                        cg_c, sg_c2, ig_c = _row_taxes_for_tx(rw, c_val)
+                        tax_cur = round2(tax_cur + cg_c + sg_c2 + ig_c)
+                    grand_cur = round2(sum_cur + tax_cur + cess_v - cn_v - post_tax_disc)
+
+                    tax_a = 0.0
+                    for rw, b_val in zip(pos_rows, base_vals):
+                        cg_a, sg_a, ig_a = _row_taxes_for_tx(rw, b_val)
+                        tax_a = round2(tax_a + cg_a + sg_a + ig_a)
+                    grand_a = round2(sum_base + tax_a + cess_v - cn_v - post_tax_disc)
+
+                    rem_tmp = pre_tax_disc
+                    tx_b_sum = 0.0
+                    tax_b = 0.0
                     for ri, (rw, b_val) in enumerate(zip(pos_rows, base_vals)):
-                        if d_mode.lower() == "posttax":
-                            d_part = 0.0
-                            new_tx = round2(b_val)
+                        if ri == len(pos_rows) - 1:
+                            dp_b = round2(rem_tmp)
                         else:
+                            dp_b = round2(pre_tax_disc * b_val / sum_base)
+                            rem_tmp = round2(rem_tmp - dp_b)
+                        tx_b = round2(max(0.0, b_val - dp_b))
+                        tx_b_sum = round2(tx_b_sum + tx_b)
+                        cg_b, sg_b, ig_b = _row_taxes_for_tx(rw, tx_b)
+                        tax_b = round2(tax_b + cg_b + sg_b + ig_b)
+                    grand_b = round2(tx_b_sum + tax_b + cess_v - cn_v - post_tax_disc)
+
+                    words_chk = extract_amount_in_words(new_raw)
+                    ref_tot = cur_tot_chk if cur_tot_chk > 0.0 else (words_chk if words_chk and words_chk > 0.0 else 0.0)
+                    if ref_tot > 0.0:
+                        best_diff_cur = min(abs((grand_cur + ro_v) - ref_tot), abs(grand_cur - ref_tot))
+                        best_diff_a = min(abs((grand_a + ro_v) - ref_tot), abs(grand_a - ref_tot))
+                        best_diff_b = min(abs((grand_b + ro_v) - ref_tot), abs(grand_b - ref_tot))
+                        if best_diff_cur <= 1.50 and best_diff_b > best_diff_cur + 1.00:
+                            pre_already_netted = True
+                            use_cur_as_netted = True
+                        elif best_diff_a <= 1.50 and best_diff_b > best_diff_a + 1.00:
+                            pre_already_netted = True
+
+                apply_pre_ded = pre_tax_disc > 0.0 and not pre_already_netted and sum_base > pre_tax_disc
+                if apply_pre_ded or pre_already_netted or post_tax_disc > 0.0:
+                    rem_d = pre_tax_disc
+                    for ri, (rw, b_val) in enumerate(zip(pos_rows, base_vals)):
+                        if apply_pre_ded:
                             if ri == len(pos_rows) - 1:
                                 d_part = round2(rem_d)
                             else:
-                                d_part = round2(eff_disc * b_val / sum_base)
+                                d_part = round2(pre_tax_disc * b_val / sum_base)
                                 rem_d = round2(rem_d - d_part)
                             new_tx = round2(max(0.0, b_val - d_part))
-                        rw["discount"] = round2(d_part)
+                            rw["discount"] = round2(d_part)
+                        else:
+                            new_tx = round2(cur_tx_vals[ri]) if use_cur_as_netted else round2(b_val)
+                            if not pre_already_netted:
+                                rw["discount"] = 0.0
                         rw["taxable"] = new_tx
                         if not is_incl:
-                            rw["ocrBaseAmount"] = round2(b_val)
-                        gr = float(rw.get("gstRate") or 0.0)
+                            rw["ocrBaseAmount"] = round2(cur_tx_vals[ri]) if use_cur_as_netted else round2(b_val)
                         cs_r = round2(float(rw.get("cess") or 0.0))
-                        if gr > 0.0 and new_tx > 0.0:
-                            if is_igst_doc:
-                                rw["cgst"] = 0.0
-                                rw["sgst"] = 0.0
-                                rw["igst"] = round2(new_tx * gr / 100.0)
-                            else:
-                                half_t = round2(new_tx * gr / 200.0)
-                                rw["cgst"] = half_t
-                                rw["sgst"] = half_t
-                                rw["igst"] = 0.0
-                        else:
-                            rw["cgst"] = 0.0
-                            rw["sgst"] = 0.0
-                            rw["igst"] = 0.0
-                        rw["lineTotal"] = round2(new_tx + float(rw["cgst"]) + float(rw["sgst"]) + float(rw["igst"]) + cs_r)
+                        cg_n, sg_n, ig_n = _row_taxes_for_tx(rw, new_tx)
+                        rw["cgst"] = cg_n
+                        rw["sgst"] = sg_n
+                        rw["igst"] = ig_n
+                        rw["lineTotal"] = round2(new_tx + cg_n + sg_n + ig_n + cs_r)
+
+                    for pe in pre_entries:
+                        pe["alreadyNetted"] = bool(pre_already_netted)
+
                     cand_canon["taxableTotal"] = round2(sum(float(r.get("taxable") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
-                    cand_canon["discountTotal"] = round2(eff_disc) if d_mode.lower() == "posttax" else round2(sum(float(r.get("discount") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
-                    cand_canon["invoiceDiscount"] = round2(eff_disc)
+                    cand_canon["invoiceDiscount"] = (
+                        post_tax_disc if d_mode == "PostTax" else (0.0 if pre_already_netted else pre_tax_disc)
+                    )
+                    row_disc_sum = round2(sum(float(r.get("discount") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
+                    cand_canon["discountTotal"] = round2(max(pre_tax_disc, row_disc_sum) + post_tax_disc) if pre_already_netted else (
+                        round2(post_tax_disc) if d_mode == "PostTax" else round2(row_disc_sum + post_tax_disc)
+                    )
                     cand_canon["cgstTotal"] = round2(sum(float(r.get("cgst") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
                     cand_canon["sgstTotal"] = round2(sum(float(r.get("sgst") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
                     cand_canon["igstTotal"] = round2(sum(float(r.get("igst") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
                     cand_canon["cessTotal"] = round2(sum(float(r.get("cess") or 0.0) for r in cur_rows if str(r.get("rowKind") or "Item") != "IgnoredSummary"))
                     cand_canon["gstSlabs"] = build_gst_slabs(cur_rows)
-                    post_ded = eff_disc if d_mode.lower() == "posttax" else 0.0
                     new_no_ro = round2(
                         cand_canon["taxableTotal"]
                         + cand_canon["cgstTotal"]
@@ -4287,7 +4555,7 @@ def run_user_region_reocr(
                         + cand_canon["igstTotal"]
                         + cand_canon["cessTotal"]
                         - float(cand_canon.get("creditNoteTotal") or 0.0)
-                        - post_ded
+                        - post_tax_disc
                     )
                     words_tot = extract_amount_in_words(new_raw)
                     cur_tot = float(cand_canon.get("invoiceTotal") or 0.0)
@@ -4300,7 +4568,8 @@ def run_user_region_reocr(
                     if not explicit_roundoff_updated and cur_tot > 0.0 and abs(cur_tot - new_no_ro) <= 1.00:
                         if abs((new_no_ro + float(cand_canon.get("roundOff") or 0.0)) - cur_tot) > 0.01:
                             cand_canon["roundOff"] = round2(cur_tot - new_no_ro)
-            corrections.append(f"discount_charges ({d_mode}) = {eff_disc:.2f} updated from {len(chosen_entries)} cropped region(s)")
+            net_note = " (already netted in Taxable Amt)" if pre_already_netted else ""
+            corrections.append(f"discount_charges ({d_mode}) = {eff_disc:.2f}{net_note} updated from {len(chosen_entries)} cropped region(s)")
 
         qr_info = wo.get("qrInfo") or {}
         enforce_post_extraction_ground_rules(
@@ -4348,25 +4617,31 @@ def run_user_region_reocr(
                     cn = canonical_agent_name(str(lr.get("agentName") or ""))
                     if cn:
                         lr["agentName"] = cn
-                used_idx: set[int] = set()
+                used_ids: set[int] = set()
                 for idx_it, item in enumerate(region_items):
                     an_raw = str(item.get("agentName") or "")
                     an_canon = canonical_agent_name(an_raw)
                     req_rid = str(item.get("regionId") or "").strip()
-                    hit_i: Optional[int] = None
+                    hit_obj: Optional[Dict[str, Any]] = None
                     if req_rid:
-                        for ki, kr in enumerate(located):
-                            if ki not in used_idx and str(kr.get("regionId") or "").strip().lower() == req_rid.lower():
-                                hit_i = ki
+                        for kr in located:
+                            if id(kr) not in used_ids and str(kr.get("regionId") or "").strip().lower() == req_rid.lower():
+                                hit_obj = kr
                                 break
-                    if hit_i is None:
-                        for ki, kr in enumerate(located):
-                            if ki not in used_idx and canonical_agent_name(str(kr.get("agentName") or "")) == an_canon:
-                                hit_i = ki
+                    if hit_obj is None and (not req_rid or req_rid.lower().endswith("#1")):
+                        for kr in located:
+                            kr_rid = str(kr.get("regionId") or "").strip().lower()
+                            if (
+                                id(kr) not in used_ids
+                                and canonical_agent_name(str(kr.get("agentName") or "")) == an_canon
+                                and (not req_rid or not kr_rid or kr_rid == req_rid.lower())
+                            ):
+                                hit_obj = kr
                                 break
 
                     did_parse_ok = idx_it in parsed_ok_indices
                     fail_warn = failed_warning_by_idx.get(idx_it, "")
+                    d_ent = discount_entry_by_req_idx.get(idx_it) or (discount_entry_by_rid.get(req_rid.lower()) if req_rid else None)
 
                     def _apply_item_to_box(box_d: Dict[str, Any], rid_val: str, disp_val: str) -> None:
                         box_d["regionId"] = rid_val
@@ -4386,6 +4661,14 @@ def run_user_region_reocr(
                         box_d["userHint"] = str(item.get("userHint") or "")
                         props_d = box_d.get("properties") if isinstance(box_d.get("properties"), dict) else {}
                         props_d["zoneMethod"] = "user_drawn"
+                        if an_canon == "discount_charges" and d_ent is not None:
+                            props_d["boxDiscountAmount"] = f"{float(d_ent.get('disc') or 0.0):.2f}"
+                            props_d["boxDiscountMode"] = str(d_ent.get("mode") or "PreTax")
+                            if float(d_ent.get("cn", -1.0)) >= 0.0:
+                                props_d["boxCreditNoteAmount"] = f"{float(d_ent['cn']):.2f}"
+                            props_d["boxAlreadyNetted"] = "true" if d_ent.get("alreadyNetted") else "false"
+                            if d_ent.get("labels"):
+                                props_d["boxLabels"] = ", ".join(str(x) for x in d_ent["labels"])
                         box_d["properties"] = props_d
                         if did_parse_ok:
                             box_d["extractedBy"] = "User Region Re-OCR"
@@ -4399,11 +4682,10 @@ def run_user_region_reocr(
                                 box_d["issueText"] = fail_warn
                             box_d["isModified"] = True
 
-                    if hit_i is not None:
-                        used_idx.add(hit_i)
-                        target = located[hit_i]
-                        eff_rid = req_rid or str(target.get("regionId") or "") or f"{an_canon}#1"
-                        _apply_item_to_box(target, eff_rid, str(target.get("displayName") or AGENT_DISPLAY_NAMES.get(an_canon, an_canon)))
+                    if hit_obj is not None:
+                        used_ids.add(id(hit_obj))
+                        eff_rid = req_rid or str(hit_obj.get("regionId") or "") or f"{an_canon}#1"
+                        _apply_item_to_box(hit_obj, eff_rid, str(hit_obj.get("displayName") or AGENT_DISPLAY_NAMES.get(an_canon, an_canon)))
                     else:
                         same_count = sum(1 for kr in located if canonical_agent_name(str(kr.get("agentName") or "")) == an_canon)
                         base_tpl = next((dict(kr) for kr in located if canonical_agent_name(str(kr.get("agentName") or "")) == an_canon), None)
@@ -4414,16 +4696,26 @@ def run_user_region_reocr(
                             "passed": True,
                             "properties": {},
                         }
+                        if isinstance(new_box.get("properties"), dict):
+                            for k_clr in ("boxDiscountAmount", "boxDiscountMode", "boxDiscountModeUserSet", "boxCreditNoteAmount", "boxAlreadyNetted", "boxLabels"):
+                                new_box["properties"].pop(k_clr, None)
                         eff_rid = req_rid or f"{an_canon}#{same_count + 1}"
                         base_disp = AGENT_DISPLAY_NAMES.get(an_canon, an_canon)
                         eff_disp = base_disp if same_count == 0 else f"{base_disp} #{same_count + 1}"
                         _apply_item_to_box(new_box, eff_rid, eff_disp)
                         last_same_idx = max((ki for ki, kr in enumerate(located) if canonical_agent_name(str(kr.get("agentName") or "")) == an_canon), default=len(located) - 1)
                         located.insert(last_same_idx + 1, new_box)
-                        used_idx.add(last_same_idx + 1)
+                        used_ids.add(id(new_box))
 
                 for lr in located:
                     an_c = canonical_agent_name(str(lr.get("agentName") or ""))
+                    if an_c == "discount_charges":
+                        lr_rid = str(lr.get("regionId") or "").strip().lower()
+                        sib = discount_entry_by_rid.get(lr_rid) if lr_rid else None
+                        if sib is not None:
+                            lp = lr.get("properties") if isinstance(lr.get("properties"), dict) else {}
+                            lp["boxAlreadyNetted"] = "true" if sib.get("alreadyNetted") else "false"
+                            lr["properties"] = lp
                     lr["summary"] = _summarize_agent(an_c, cand_canon, cand_audit, lr.get("properties") or {})
                 wo["agentRegions"] = located
             else:

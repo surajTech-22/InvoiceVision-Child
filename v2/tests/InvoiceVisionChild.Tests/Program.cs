@@ -24,7 +24,8 @@ internal static class Program
             ("InvoiceLineItem raises INotifyPropertyChanged for UI edits and MathStatus updates", TestInvoiceLineItemNotifyPropertyChanged),
             ("AgentCalculationEngine supports Exclusive/Inclusive toggle, 0% lock, row merge, free/ignored classification & address/PAN mapping", TestAgentCalculationEngineAndAddressPanMapping),
             ("URP supplier-memory direction, dual-title Bill of Supply upgrade, and GSTIN-PAN sync", TestV21011AuditFixes),
-            ("v2.10.12 Invoice+GST upgrade, URP verified status/score=100, ReocrWarnings & ForceFreshOcr", TestV21012AuditFixes)
+            ("v2.10.12 Invoice+GST upgrade, URP verified status/score=100, ReocrWarnings & ForceFreshOcr", TestV21012AuditFixes),
+            ("v2.10.13 multi-box discount isolation, e-Invoice category aliases, and inter-state IGST blocking check", TestV21013MultiBoxDiscountEinvoiceAndInterstateIgst)
         };
 
         var passed = 0;
@@ -1183,5 +1184,140 @@ internal static class Program
             JsonSerializer.Serialize(new InvoiceExtractionRequest { ClientGstin = client, ForceFreshOcr = true }));
         Check(reqRound is { ForceFreshOcr: true }, "ForceFreshOcr must round-trip cleanly");
         _ = invWithGst;
+    }
+
+    private static void TestV21013MultiBoxDiscountEinvoiceAndInterstateIgst()
+    {
+        const string client = "29ABZPB5530G1ZE";
+        const string intraSeller = "29ABCDE1234F1Z";
+        var validIntraSeller = intraSeller + GstChecksumValidator.ComputeCheckDigit(intraSeller);
+        const string interPrefix = "37ABCDE1234F1Z";
+        var validInterSeller = interPrefix + GstChecksumValidator.ComputeCheckDigit(interPrefix);
+
+        // 1. Mixed PreTax (already netted) + PostTaxDiscountTotal + per-box isolated summaries
+        var mixedRes = new InvoiceExtractionResult
+        {
+            DocumentType = "Tax Invoice",
+            InvoiceNumber = "MIX-21013",
+            InvoiceDate = "2026-12-03",
+            Direction = "Purchase",
+            Seller = new InvoicePartyInfo { Name = "Seller Ltd", Gstin = validIntraSeller },
+            Buyer = new InvoicePartyInfo { Name = "Balaji Trading Co", Gstin = client },
+            TaxBasis = "Exclusive",
+            DiscountMode = "PreTax",
+            InvoiceDiscount = 0m,
+            PostTaxDiscountTotal = 50.00m,
+            TaxableTotal = 1000.00m,
+            CgstTotal = 25.00m,
+            SgstTotal = 25.00m,
+            InvoiceTotal = 1000.00m,
+            Rows =
+            [
+                new InvoiceLineItem
+                {
+                    Description = "Item 1",
+                    HsnSac = "19053100",
+                    Quantity = 10m,
+                    Rate = 110.00m,
+                    Discount = 100.00m,
+                    Taxable = 1000.00m,
+                    OcrBaseAmount = 1000.00m,
+                    GstRate = 5m,
+                    Cgst = 25.00m,
+                    Sgst = 25.00m,
+                    LineTotal = 1050.00m
+                }
+            ],
+            AgentRegions =
+            [
+                new AgentRegionBox
+                {
+                    RegionId = "discount_charges#1",
+                    AgentName = "discount_charges",
+                    HasRegion = true,
+                    Properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["boxDiscountAmount"] = "100.00",
+                        ["boxDiscountMode"] = "PreTax",
+                        ["boxAlreadyNetted"] = "true"
+                    }
+                },
+                new AgentRegionBox
+                {
+                    RegionId = "discount_charges#2",
+                    AgentName = "discount_charges",
+                    HasRegion = true,
+                    Properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["boxDiscountAmount"] = "50.00",
+                        ["boxDiscountMode"] = "PostTax",
+                        ["boxAlreadyNetted"] = "false"
+                    }
+                },
+                new AgentRegionBox
+                {
+                    RegionId = "qr_authority#1",
+                    AgentName = "einvoice_irn",
+                    HasRegion = false
+                }
+            ]
+        };
+
+        mixedRes.AckNo = "112233445566778";
+        mixedRes.AckDate = "2026-12-03";
+        AgentCalculationEngine.RecalculateFromOcrBase(mixedRes);
+        AgentCalculationEngine.BuildOrRefreshAgentViews(mixedRes);
+        InvoiceMathVerifier.Verify(mixedRes, client, "Purchase");
+
+        Check(mixedRes.Verification.IsBalanced && mixedRes.Status == "Verified",
+            $"Expected mixed PreTax+PostTax invoice to verify cleanly, got Errors={string.Join("; ", mixedRes.Verification.Errors)}");
+        Check(mixedRes.DiscountTotal == 150.00m, $"Expected DiscountTotal=150.00, got {mixedRes.DiscountTotal}");
+
+        var b1 = mixedRes.AgentRegions.First(b => b.RegionId == "discount_charges#1");
+        var b2 = mixedRes.AgentRegions.First(b => b.RegionId == "discount_charges#2");
+        Check(b1.Summary.Contains("100.00") && b1.Summary.Contains("PreTax") && b1.Summary.Contains("in Taxable"),
+            $"Unexpected Box #1 summary: {b1.Summary}");
+        Check(b2.Summary.Contains("50.00") && b2.Summary.Contains("PostTax"),
+            $"Unexpected Box #2 summary: {b2.Summary}");
+
+        // 2. e-Invoice category alias + Ack-only summary formatting
+        var qrBox = mixedRes.AgentRegions.First(b => b.AgentName.Equals("qr_authority", StringComparison.OrdinalIgnoreCase) || b.AgentName.Equals("einvoice_irn", StringComparison.OrdinalIgnoreCase));
+        Check(qrBox.DisplayName == "e-Invoice (IRN / Ack / QR)", $"Unexpected QR display name: {qrBox.DisplayName}");
+        Check(qrBox.Summary.Contains("112233445566778"), $"Expected Ack No in QR summary, got: {qrBox.Summary}");
+
+        // 3. Inter-state CGST+SGST blocking error
+        var badInterstate = new InvoiceExtractionResult
+        {
+            DocumentType = "Tax Invoice",
+            InvoiceNumber = "IS-ERR",
+            InvoiceDate = "2026-12-03",
+            Direction = "Purchase",
+            Seller = new InvoicePartyInfo { Name = "Andhra Seller", Gstin = validInterSeller },
+            Buyer = new InvoicePartyInfo { Name = "Balaji Trading Co", Gstin = client },
+            TaxableTotal = 1000.00m,
+            CgstTotal = 25.00m,
+            SgstTotal = 25.00m,
+            IgstTotal = 0m,
+            InvoiceTotal = 1050.00m,
+            Rows =
+            [
+                new InvoiceLineItem
+                {
+                    Description = "Item",
+                    HsnSac = "15121910",
+                    Quantity = 10m,
+                    Rate = 100m,
+                    Taxable = 1000m,
+                    GstRate = 5m,
+                    Cgst = 25m,
+                    Sgst = 25m,
+                    Igst = 0m,
+                    LineTotal = 1050m
+                }
+            ]
+        };
+        InvoiceMathVerifier.Verify(badInterstate, client, "Purchase");
+        Check(!badInterstate.Verification.IsBalanced && badInterstate.Verification.Errors.Any(e => e.Contains("Inter-state invoice") && e.Contains("IGST")),
+            $"Expected inter-state CGST+SGST blocking error, got: {string.Join("; ", badInterstate.Verification.Errors)}");
     }
 }

@@ -58,7 +58,7 @@ public partial class MainWindow : Window
         _lastSavedResultPath = launch.ResultPath;
 
         var asmVer = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-        var verTag = asmVer is not null ? $"v{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "v2.10.12";
+        var verTag = asmVer is not null ? $"v{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "v2.10.13";
         VersionBadgeText.Text = $"{verTag} · LightOn 1B + GLM + Qwen3-VL-4B";
 
         RowsGrid.ItemsSource = _rows;

@@ -103,6 +103,9 @@ public sealed class AgentRegionReocrItem
     [JsonPropertyName("userHint")]
     public string UserHint { get; set; } = string.Empty;
 
+    [JsonPropertyName("discountMode")]
+    public string DiscountMode { get; set; } = string.Empty;
+
     [JsonPropertyName("imagePath")]
     public string ImagePath { get; set; } = string.Empty;
 
