@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-WORKER_VERSION = "2.10.14"
+WORKER_VERSION = "2.10.15"
 SMALL_CO_RESIDENT_ROLES = ("ocr", "table_helper")
 GLM_OCR_MODEL_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf"
 GLM_OCR_MMPROJ_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf"
@@ -665,7 +665,7 @@ def main() -> int:
     p.add_argument("--auto-download-table-helper", dest="auto_download_table_helper", action="store_true", default=True)
     p.add_argument("--no-auto-download-table-helper", dest="auto_download_table_helper", action="store_false")
     p.add_argument("--threads", type=int, default=8)
-    p.add_argument("--idle-unload-sec", type=float, default=180.0)
+    p.add_argument("--idle-unload-sec", type=float, default=300.0)
     p.add_argument("--log-dir", default=str(d["log_dir"]))
     args = p.parse_args()
 
@@ -720,7 +720,52 @@ def main() -> int:
             self.end_headers()
 
         def do_POST(self) -> None:
-            if self.path != "/v1/chat/completions":
+            path_only = self.path.split("?", 1)[0]
+            if path_only == "/warmup":
+                if not self._check_auth():
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    req_json = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+                    role = str((req_json or {}).get("role") or "ocr")
+                except Exception:
+                    role = "ocr"
+                norm_r = _normalize_role_name(role)
+                with sup.state_lock:
+                    existing = sup.loaded_slots.get(norm_r)
+                    already = bool(
+                        existing is not None
+                        and existing.get("proc") is not None
+                        and existing["proc"].poll() is None
+                        and int(existing.get("port") or 0) > 0
+                    )
+                    in_progress = bool(sup.swapping and sup.target_role == norm_r)
+                    if already:
+                        now = time.monotonic()
+                        existing["last_used"] = now
+                        sup.last_used = now
+                if already:
+                    body = json.dumps({"ok": True, "alreadyLoaded": True, "role": norm_r}).encode("utf-8")
+                    self.send_response(200)
+                else:
+                    if not in_progress:
+                        def _bg_warm(r_name: str = norm_r) -> None:
+                            try:
+                                with scheduler.slot(r_name):
+                                    sup.ensure_role(r_name)
+                            except Exception as wex:
+                                print(f"[GPU Worker] Warmup '{r_name}' skipped/failed: {wex}", flush=True)
+
+                        threading.Thread(target=_bg_warm, daemon=True, name=f"warmup-{norm_r}").start()
+                    body = json.dumps({"ok": True, "warming": True, "role": norm_r}).encode("utf-8")
+                    self.send_response(202)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path_only != "/v1/chat/completions":
                 self.send_response(404)
                 self.end_headers()
                 return

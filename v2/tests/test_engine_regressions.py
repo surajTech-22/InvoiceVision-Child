@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.14")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.15")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4655,6 +4655,171 @@ Net Amount Payable 7515.00"""
                 )
             self.assertAlmostEqual(float(res_seed["canonical"]["creditNoteTotal"]), 250.0, places=2)
             self.assertAlmostEqual(float(res_seed["canonical"]["invoiceDiscount"]), 100.0, places=2)
+
+    def test_v21015_async_prep_gpu_overlap_warmup_and_rapid_early_exit(self) -> None:
+        import inspect
+        import threading
+        import time
+        from unittest import mock
+        import cv2
+        import numpy as np
+        from PIL import Image
+        import extract_worker
+        import region_locator
+        sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
+        import gpu_worker_server
+
+        # 1. Version & idle-timeout defaults
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.15")
+        self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
+        ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
+        self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
+        gw_src = (ENGINE_DIR.parent / "gpu_worker" / "gpu_worker_server.py").read_text(encoding="utf-8")
+        self.assertIn('default=300.0', gw_src)
+        self.assertIn('path_only == "/warmup"', gw_src)
+
+        # 2. RapidOCR multi-orientation early-exit & aspect-aware candidate ordering
+        def _rich_boxes():
+            out = [{"x1": 0.1, "y1": 0.05, "x2": 0.6, "y2": 0.08, "text": "Tax Invoice Bill No GSTIN 29AAFCA9197E1Z9"}]
+            for idx_b in range(22):
+                y = round(0.15 + idx_b * 0.03, 4)
+                out.append({"x1": 0.1, "y1": y, "x2": 0.55, "y2": round(y + 0.015, 4), "text": f"Item row total tax amt {idx_b}.00"})
+            out.append({"x1": 0.1, "y1": 0.90, "x2": 0.8, "y2": 0.93, "text": "Amount in words Rupees Grand Total Net Payable 1180.00"})
+            return out
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            land_p = tdp / "landscape_90ccw.png"
+            port_p = tdp / "portrait_180.png"
+            cv2.imwrite(str(land_p), np.full((80, 120, 3), 255, dtype=np.uint8))
+            cv2.imwrite(str(port_p), np.full((120, 80, 3), 255, dtype=np.uint8))
+
+            seen_shapes_land = []
+            def _fake_rapid_land(im_bgr):
+                seen_shapes_land.append(im_bgr.shape[:2])
+                return [] if len(seen_shapes_land) == 1 else _rich_boxes()
+
+            with mock.patch.object(region_locator, "_run_rapid_boxes", side_effect=_fake_rapid_land):
+                w_l, h_l, b_l, o_l = region_locator._detect_word_boxes_with_orient(land_p, cache_dir=tdp / "c1")
+            self.assertEqual((w_l, h_l, o_l), (120, 80, "90_ccw"))
+            self.assertEqual(seen_shapes_land, [(80, 120), (120, 80)])
+            self.assertTrue(b_l)
+
+            seen_shapes_port = []
+            def _fake_rapid_port(im_bgr):
+                seen_shapes_port.append(im_bgr.shape[:2])
+                return [] if len(seen_shapes_port) == 1 else _rich_boxes()
+
+            with mock.patch.object(region_locator, "_run_rapid_boxes", side_effect=_fake_rapid_port):
+                w_p, h_p, b_p, o_p = region_locator._detect_word_boxes_with_orient(port_p, cache_dir=tdp / "c2")
+            self.assertEqual((w_p, h_p, o_p), (80, 120, "180"))
+            self.assertEqual(len(seen_shapes_port), 2)
+            self.assertTrue(b_p)
+
+            # 3. Prep+GPU overlap + /warmup in remote GPU mode vs synchronous CPU fallback
+            img_p = tdp / "inv_p1.png"
+            Image.new("RGB", (400, 600), color=(255, 255, 255)).save(img_p)
+            out_json = tdp / "out.json"
+            sample_html = (
+                f"<p>Seller Co</p><p>GSTIN: 29AAFCA9197E1Z9</p>"
+                f"<p>Balaji Trading Co</p><p>GSTIN: {CLIENT_GSTIN}</p>"
+                f"<p>Invoice No: V21015-1 Date: 03-12-2026</p>"
+                "<table><tr><th>Item</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST %</th><th>CGST</th><th>SGST</th><th>Total</th></tr>"
+                "<tr><td>Coffee</td><td>1 Nos</td><td>100.00</td><td>100.00</td><td>5%</td><td>2.50</td><td>2.50</td><td>105.00</td></tr></table>"
+                "<p>Grand Total 105.00</p>"
+            )
+
+            warmup_urls = []
+            gpu_entered_ts = [0.0]
+            doc_idx_done_ts = [0.0]
+            gate_ev = threading.Event()
+
+            class _FakeRemoteSrv:
+                def __init__(self, url, role="ocr", api_key=""):
+                    self.url = url
+                    self.role = role
+                def chat_image_stream(self, data_url, prompt, max_tokens=None, timeout_s=600):
+                    gpu_entered_ts[0] = time.perf_counter()
+                    gate_ev.set()
+                    return {"text": sample_html, "finish_reason": "stop", "truncated": False}
+
+            def _slow_doc_index(p2_paths, canonical=None, cache_dir=None):
+                gate_ev.wait(timeout=2.0)
+                time.sleep(0.12)
+                doc_idx_done_ts[0] = time.perf_counter()
+                return {
+                    "pages": [{"page": 0, "width": 400, "height": 600, "lines": []}],
+                    "tableCropBoxes": {},
+                    "wordBoxesByPage": {"0": []},
+                    "orientationByPage": {"0": "0"},
+                }
+
+            fake_cfg = {"enabled": True, "url": "http://127.0.0.1:18081", "apiKey": "", "health": {"loadedRoles": [], "swapping": False}}
+            job = batch_manager.BatchJob(
+                invoice_id="OVLP-1",
+                input_paths=[img_p],
+                output_path=out_json,
+                work_dir=tdp / "work",
+                mode="fast",
+                client_gstin=CLIENT_GSTIN,
+                bypass_ocr_cache=True,
+            )
+            with (
+                mock.patch.object(batch_manager, "get_remote_gpu_config", return_value=fake_cfg),
+                mock.patch.object(batch_manager, "RemoteLlamaSession", side_effect=_FakeRemoteSrv),
+                mock.patch.object(batch_manager, "preprocess_pages_p2", return_value=[{"raw_page": str(img_p), "p2_path": str(img_p), "ori_label": "0"}]),
+                mock.patch.object(batch_manager, "decode_qr_from_image", return_value={"einvoice": None, "einvoice_found": False, "upi_meta": None}),
+                mock.patch.object(batch_manager, "build_document_line_index", side_effect=_slow_doc_index),
+                mock.patch.object(batch_manager.requests, "post", side_effect=lambda u, **kw: warmup_urls.append(u)),
+                mock.patch.object(batch_manager, "locate_agent_regions", return_value=[]),
+            ):
+                batch_manager.run_batch_jobs(
+                    [job],
+                    llama_server=tdp / "llama.exe",
+                    lighton_model=tdp / "lo.gguf",
+                    lighton_mmproj=tdp / "mm.gguf",
+                    paddlex_cache=tdp / "pdx",
+                    cache_dir=tdp / "cache",
+                )
+
+            self.assertIsNone(job.error)
+            self.assertTrue(job.result_payload is not None)
+            self.assertGreater(gpu_entered_ts[0], 0.0)
+            self.assertGreater(doc_idx_done_ts[0], gpu_entered_ts[0])
+            self.assertEqual(warmup_urls, ["http://127.0.0.1:18081/warmup"])
+
+            # Verify local CPU mode keeps prep synchronous (does not defer fut_doc_index)
+            mgr_sync = batch_manager.ManagerAgent(
+                llama_server=tdp / "llama.exe",
+                lighton_model=tdp / "lo.gguf",
+                lighton_mmproj=tdp / "mm.gguf",
+                paddlex_cache=tdp / "pdx",
+                cache_dir=tdp / "cache_sync",
+            )
+            try:
+                queued_pkts = []
+                mgr_sync._q_ocr.put = queued_pkts.append  # type: ignore[method-assign]
+                sync_job = batch_manager.BatchJob(
+                    invoice_id="SYNC-1",
+                    input_paths=[img_p],
+                    output_path=tdp / "sync_out.json",
+                    work_dir=tdp / "sync_work",
+                    mode="fast",
+                    bypass_ocr_cache=True,
+                )
+                with (
+                    mock.patch.object(batch_manager, "get_remote_gpu_config", return_value=None),
+                    mock.patch.object(batch_manager, "preprocess_pages_p2", return_value=[{"raw_page": str(img_p), "p2_path": str(img_p), "ori_label": "0"}]),
+                    mock.patch.object(batch_manager, "decode_qr_from_image", return_value={"einvoice": None, "einvoice_found": False, "upi_meta": None}),
+                    mock.patch.object(batch_manager, "build_document_line_index", return_value={"pages": [], "tableCropBoxes": {}, "wordBoxesByPage": {"0": []}, "orientationByPage": {"0": "0"}}),
+                ):
+                    mgr_sync._prep_one_job({"job": sync_job, "started": time.perf_counter()})
+                self.assertEqual(len(queued_pkts), 1)
+                self.assertNotIn("fut_doc_index", queued_pkts[0])
+                self.assertNotIn("fut_qr", queued_pkts[0])
+                self.assertIsNotNone(queued_pkts[0]["document_index"])
+            finally:
+                mgr_sync.shutdown()
 
 
 if __name__ == "__main__":

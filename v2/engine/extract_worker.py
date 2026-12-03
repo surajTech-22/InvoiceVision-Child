@@ -615,7 +615,7 @@ def main() -> int:
     parser.add_argument("--no-ocr-cache", action="store_true", help="Bypass SHA-256 LightOnOCR page cache and run fresh visual OCR")
     parser.add_argument("--no-daemon", action="store_true", help="Run in-process and exit immediately after batch/job completes")
     parser.add_argument("--daemon", action="store_true", help="Serve warm ManagerAgent HTTP endpoint until idle timeout")
-    parser.add_argument("--idle-timeout", type=float, default=45.0, help="Daemon idle auto-exit timeout in seconds")
+    parser.add_argument("--idle-timeout", type=float, default=600.0, help="Daemon idle auto-exit timeout in seconds")
     parser.add_argument("--progress", action="store_true")
     args = parser.parse_args()
 

@@ -72,6 +72,29 @@ def _should_fallback_to_local_cpu(exc: Exception, cache_dir: Optional[Path] = No
     return get_remote_gpu_config(cache_dir) is None
 
 
+def _trigger_remote_gpu_warmup(rcfg: Optional[Dict[str, Any]], role: str = "ocr") -> None:
+    """Fire-and-forget POST /warmup so a cold LAN GPU worker starts loading while local P2 prep runs."""
+    if not isinstance(rcfg, dict):
+        return
+    url = str(rcfg.get("url") or "").strip().rstrip("/")
+    if not url:
+        return
+    health = rcfg.get("health") if isinstance(rcfg.get("health"), dict) else {}
+    loaded = [str(r or "").strip().lower() for r in (health.get("loadedRoles") or [])]
+    if role.lower() in loaded or bool(health.get("swapping")):
+        return
+    api_key = str(rcfg.get("apiKey") or "").strip()
+    hdrs = {"X-API-Key": api_key} if api_key else {}
+
+    def _fire() -> None:
+        try:
+            requests.post(f"{url}/warmup", json={"role": role}, headers=hdrs, timeout=2.0)
+        except Exception:
+            pass
+
+    threading.Thread(target=_fire, daemon=True, name=f"gpu-warmup-{role}").start()
+
+
 @dataclass
 class BatchJob:
     invoice_id: str
@@ -520,6 +543,9 @@ class ManagerAgent:
             src_meta, page_shas, all_cached = fut_probe.result()
             has_cached_override = bool(job.cached_ocr_json and Path(job.cached_ocr_json).is_file())
             all_cached_ready = bool(all_cached or has_cached_override)
+            rcfg_prep = None if all_cached_ready else get_remote_gpu_config(self.cache_dir)
+            if rcfg_prep is not None:
+                _trigger_remote_gpu_warmup(rcfg_prep, role="ocr")
             if all_cached_ready:
                 # Cache hits or explicit cached OCR don't need UVDoc dewarping; keep rendered pages cleanly
                 prep_records = [{"raw_page": str(p), "p2_path": str(p), "skipped_cached": True} for p in raw_pages]
@@ -536,20 +562,21 @@ class ManagerAgent:
                 prep_records = fut_p2.result()
                 p2_paths = [Path(str(r["p2_path"])) for r in prep_records]
 
-            qr_info = fut_qr.result()
-            doc_index: Optional[Dict[str, Any]] = None
-            try:
-                t_idx = time.perf_counter()
-                doc_index = build_document_line_index(p2_paths, canonical={}, cache_dir=self.cache_dir)
-                self.tracker.record_child_agent(
-                    job.invoice_id,
-                    "PREP_QR",
-                    "doc_line_index_child",
-                    (time.perf_counter() - t_idx) * 1000.0,
-                    detail={"pages": len(p2_paths), "tables": len((doc_index or {}).get("tableCropBoxes") or {})},
-                )
-            except Exception:
-                doc_index = None
+            def _doc_index_child() -> Optional[Dict[str, Any]]:
+                try:
+                    t_idx = time.perf_counter()
+                    idx_res = build_document_line_index(p2_paths, canonical={}, cache_dir=self.cache_dir)
+                    self.tracker.record_child_agent(
+                        job.invoice_id,
+                        "PREP_QR",
+                        "doc_line_index_child",
+                        (time.perf_counter() - t_idx) * 1000.0,
+                        detail={"pages": len(p2_paths), "tables": len((idx_res or {}).get("tableCropBoxes") or {})},
+                    )
+                    return idx_res
+                except Exception:
+                    return None
+
             job.source_sha256 = src_meta
             pkt.update(
                 {
@@ -557,14 +584,36 @@ class ManagerAgent:
                     "prep_records": prep_records,
                     "p2_paths": p2_paths,
                     "page_shas": page_shas,
-                    "qr_info": qr_info,
-                    "document_index": doc_index,
                     "all_cached_ready": all_cached_ready,
                 }
             )
+            if rcfg_prep is not None:
+                # Overlap CPU QR decode & RapidOCR region indexing with Stage 2 remote GPU inference.
+                pkt["qr_info"] = {}
+                pkt["document_index"] = None
+                pkt["fut_qr"] = fut_qr
+                pkt["fut_doc_index"] = self._prep_pool.submit(_doc_index_child)
+            else:
+                pkt["qr_info"] = fut_qr.result()
+                pkt["document_index"] = _doc_index_child()
             self._q_ocr.put(pkt)
         except Exception as ex:
             self._mark_job_failed(pkt, f"Stage1 Prep+QR error: {ex}")
+
+    def _resolve_prep_futures(self, pkt: Dict[str, Any]) -> None:
+        """Ensure deferred CPU QR and RapidOCR indexing futures have landed before downstream parsing/zoning."""
+        fut_qr = pkt.pop("fut_qr", None)
+        if fut_qr is not None:
+            try:
+                pkt["qr_info"] = fut_qr.result() or {}
+            except Exception:
+                pkt.setdefault("qr_info", {})
+        fut_doc = pkt.pop("fut_doc_index", None)
+        if fut_doc is not None:
+            try:
+                pkt["document_index"] = fut_doc.result()
+            except Exception:
+                pkt.setdefault("document_index", None)
 
     def _run_prep_stage(self) -> None:
         configure_isolated_paddlex(self.paddlex_cache)
@@ -815,6 +864,7 @@ class ManagerAgent:
     def _table_one_job(self, pkt: Dict[str, Any]) -> None:
         job: BatchJob = pkt["job"]
         try:
+            self._resolve_prep_futures(pkt)
             pkt.setdefault("table_analyzer_ran", False)
             pkt.setdefault("table_verifier_reports", [])
             page_texts: List[str] = list(pkt.get("page_texts") or [])
@@ -1067,6 +1117,7 @@ class ManagerAgent:
                 break
             job: BatchJob = pkt["job"]
             try:
+                self._resolve_prep_futures(pkt)
                 ctx = InvoiceWorkContext(
                     invoice_id=job.invoice_id,
                     raw_ocr_text=pkt["combined_ocr"],
@@ -1466,6 +1517,7 @@ class ManagerAgent:
         job: BatchJob = pkt["job"]
         ctx: InvoiceWorkContext = pkt["ctx"]
         try:
+            self._resolve_prep_futures(pkt)
             self.tracker.transition(job.invoice_id, "FINAL_HANDOFF")
             canon = dict(ctx.canonical)
             canon.pop("_audit", None)
@@ -1804,7 +1856,7 @@ def run_batch_jobs(
 def serve_warm_daemon(
     manager: ManagerAgent,
     daemon_info_file: Path,
-    idle_timeout_s: float = 45.0,
+    idle_timeout_s: float = 600.0,
 ) -> int:
     """Keep ManagerAgent + warm LightOnOCR-2-1B alive across C# ExtractionQueue calls and auto-exit when idle."""
     if manager.daemon_log_dir is None:
@@ -2082,6 +2134,9 @@ def serve_warm_daemon(
             with activity_lock:
                 idle_for = time.monotonic() - last_activity[0]
                 esc_active = active_escalations[0]
+            if idle_for >= 45.0 and manager._pending_count == 0 and esc_active == 0:
+                manager._close_ocr_session()
+                manager._close_text_session()
             if idle_for >= idle_timeout_s and manager._pending_count == 0 and esc_active == 0:
                 break
     finally:

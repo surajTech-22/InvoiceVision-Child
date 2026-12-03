@@ -271,18 +271,21 @@ def _detect_word_boxes_with_orient(
     best_score = sc0
 
     if not (kw0 >= 3 and read0 >= 20 and up0 >= 0 and hr0 >= 0.55):
-        for cand_orient, rot_code in (
-            ("180", cv2.ROTATE_180),
-            ("90_ccw", cv2.ROTATE_90_CLOCKWISE),
-            ("90_cw", cv2.ROTATE_90_COUNTERCLOCKWISE),
-        ):
+        cand_list = (
+            (("90_ccw", cv2.ROTATE_90_CLOCKWISE), ("90_cw", cv2.ROTATE_90_COUNTERCLOCKWISE), ("180", cv2.ROTATE_180))
+            if w > h
+            else (("180", cv2.ROTATE_180), ("90_ccw", cv2.ROTATE_90_CLOCKWISE), ("90_cw", cv2.ROTATE_90_COUNTERCLOCKWISE))
+        )
+        for cand_orient, rot_code in cand_list:
             rot_im = cv2.rotate(img, rot_code)
             bc = _run_rapid_boxes(rot_im)
-            scc, _, _, _, _ = _score_rapid_boxes(bc)
+            scc, kwc, readc, upc, hrc = _score_rapid_boxes(bc)
             if scc > best_score:
                 best_score = scc
                 best_orient = cand_orient
                 best_boxes = bc
+            if kwc >= 3 and readc >= 20 and upc >= 1 and hrc >= 0.60:
+                break
 
     if best_orient != "0" and best_boxes:
         mapped_boxes: List[Dict[str, Any]] = []
