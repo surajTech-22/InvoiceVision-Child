@@ -37,13 +37,32 @@ def parse_upi_invoice_meta(raw_text: str) -> Optional[Dict[str, Any]]:
         inv_no = (lowered.get("invoiceno") or lowered.get("tr") or "").strip()
         payee = (lowered.get("pn") or "").strip()
         amt = (lowered.get("am") or "").strip()
-        if not gstin and not inv_no:
+        upi_cgst = upi_sgst = upi_igst = upi_cess = 0.0
+        brkup = (lowered.get("gstbrkup") or "").strip()
+        if brkup:
+            for key_b in ("cgst", "sgst", "igst", "cess"):
+                mb = re.search(rf"\b{key_b}\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", brkup, re.IGNORECASE)
+                if mb:
+                    val_b = float(mb.group(1))
+                    if key_b == "cgst":
+                        upi_cgst = val_b
+                    elif key_b == "sgst":
+                        upi_sgst = val_b
+                    elif key_b == "igst":
+                        upi_igst = val_b
+                    elif key_b == "cess":
+                        upi_cess = val_b
+        if not gstin and not inv_no and (upi_cgst + upi_sgst + upi_igst) <= 0.0:
             return None
         return {
             "sellerGstin": gstin,
             "payeeName": payee,
             "invoiceNo": inv_no,
             "amount": amt,
+            "cgst": round(upi_cgst, 2),
+            "sgst": round(upi_sgst, 2),
+            "igst": round(upi_igst, 2),
+            "cess": round(upi_cess, 2),
         }
     except Exception:
         return None
@@ -174,6 +193,10 @@ def _prep_variants(crop_bgr: np.ndarray, heavy: bool = False) -> List[tuple]:
             up2_gray = cv2.cvtColor(up2, cv2.COLOR_BGR2GRAY)
             up2_clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(up2_gray)
             out.append(("up2_clahe", cv2.cvtColor(up2_clahe, cv2.COLOR_GRAY2BGR)))
+            if max(h, w) <= 1400:
+                blur = cv2.GaussianBlur(up2_gray, (0, 0), 1.0)
+                sharp = cv2.addWeighted(up2_gray, 1.6, blur, -0.6, 0)
+                out.append(("up2_sharp", cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)))
     return out
 
 

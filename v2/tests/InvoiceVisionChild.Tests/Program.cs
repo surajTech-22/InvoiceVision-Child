@@ -25,7 +25,8 @@ internal static class Program
             ("AgentCalculationEngine supports Exclusive/Inclusive toggle, 0% lock, row merge, free/ignored classification & address/PAN mapping", TestAgentCalculationEngineAndAddressPanMapping),
             ("URP supplier-memory direction, dual-title Bill of Supply upgrade, and GSTIN-PAN sync", TestV21011AuditFixes),
             ("v2.10.12 Invoice+GST upgrade, URP verified status/score=100, ReocrWarnings & ForceFreshOcr", TestV21012AuditFixes),
-            ("v2.10.13 multi-box discount isolation, e-Invoice category aliases, and inter-state IGST blocking check", TestV21013MultiBoxDiscountEinvoiceAndInterstateIgst)
+            ("v2.10.13 multi-box discount isolation, e-Invoice category aliases, and inter-state IGST blocking check", TestV21013MultiBoxDiscountEinvoiceAndInterstateIgst),
+            ("v2.10.14 multi-box snapshot isolation & UPI QR GST breakdown verification", TestV21014MultiBoxAndUpiBreakdown)
         };
 
         var passed = 0;
@@ -1319,5 +1320,100 @@ internal static class Program
         InvoiceMathVerifier.Verify(badInterstate, client, "Purchase");
         Check(!badInterstate.Verification.IsBalanced && badInterstate.Verification.Errors.Any(e => e.Contains("Inter-state invoice") && e.Contains("IGST")),
             $"Expected inter-state CGST+SGST blocking error, got: {string.Join("; ", badInterstate.Verification.Errors)}");
+    }
+
+    private static void TestV21014MultiBoxAndUpiBreakdown()
+    {
+        const string client = "29ABZPB5530G1ZE";
+        const string intraSeller = "29ABCDE1234F1Z";
+        var validSeller = intraSeller + GstChecksumValidator.ComputeCheckDigit(intraSeller);
+
+        // Two-box Credit Note + Scheme Discount recalculation keeps PreTax/CreditNote independent
+        var res = new InvoiceExtractionResult
+        {
+            DocumentType = "Tax Invoice",
+            InvoiceNumber = "ABTMK-26-I029055",
+            InvoiceDate = "2026-09-25",
+            Direction = "Purchase",
+            Seller = new InvoicePartyInfo { Name = "Amazon Distributors Pvt Ltd", Gstin = validSeller },
+            Buyer = new InvoicePartyInfo { Name = "Balaji Trading Co", Gstin = client },
+            TaxBasis = "Exclusive",
+            DiscountMode = "PreTax",
+            InvoiceDiscount = 0m,
+            CreditNoteTotal = 250.00m,
+            TaxableTotal = 6621.25m,
+            CgstTotal = 565.06m,
+            SgstTotal = 565.06m,
+            RoundOff = -0.37m,
+            InvoiceTotal = 7501.00m,
+            Rows =
+            [
+                new InvoiceLineItem
+                {
+                    Description = "OB Cav Def",
+                    HsnSac = "96032100",
+                    Quantity = 3m,
+                    Rate = 178.57m,
+                    Discount = 61.04m,
+                    Taxable = 474.67m,
+                    OcrBaseAmount = 474.67m,
+                    GstRate = 5m,
+                    Cgst = 11.87m,
+                    Sgst = 11.87m,
+                    LineTotal = 498.41m
+                },
+                new InvoiceLineItem
+                {
+                    Description = "Tide JR",
+                    HsnSac = "34025000",
+                    Quantity = 10m,
+                    Rate = 614.66m,
+                    Taxable = 6146.58m,
+                    OcrBaseAmount = 6146.58m,
+                    GstRate = 18m,
+                    Cgst = 553.19m,
+                    Sgst = 553.19m,
+                    LineTotal = 7252.96m
+                }
+            ],
+            AgentRegions =
+            [
+                new AgentRegionBox
+                {
+                    RegionId = "discount_charges#1",
+                    AgentName = "discount_charges",
+                    HasRegion = true,
+                    Properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["boxDiscountAmount"] = "635.21",
+                        ["boxCreditNoteAmount"] = "0.00",
+                        ["boxDiscountMode"] = "PreTax",
+                        ["boxAlreadyNetted"] = "true"
+                    }
+                },
+                new AgentRegionBox
+                {
+                    RegionId = "discount_charges#2",
+                    AgentName = "discount_charges",
+                    HasRegion = true,
+                    Properties = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["boxDiscountAmount"] = "0.00",
+                        ["boxCreditNoteAmount"] = "250.00",
+                        ["boxDiscountMode"] = "PreTax",
+                        ["boxAlreadyNetted"] = "false"
+                    }
+                }
+            ]
+        };
+
+        AgentCalculationEngine.BuildOrRefreshAgentViews(res);
+        InvoiceMathVerifier.Verify(res, client, "Purchase");
+        Check(res.Verification.IsBalanced && res.Status == "Verified",
+            $"Expected v2.10.14 Amazon CN=250 invoice verified, got: {string.Join("; ", res.Verification.Errors)}");
+        var b1 = res.AgentRegions.First(b => b.RegionId == "discount_charges#1");
+        var b2 = res.AgentRegions.First(b => b.RegionId == "discount_charges#2");
+        Check(b1.Summary.Contains("635.21") && !b1.Summary.Contains("250.00"), $"Unexpected Box #1 summary: {b1.Summary}");
+        Check(b2.Summary.Contains("250.00"), $"Unexpected Box #2 summary: {b2.Summary}");
     }
 }

@@ -588,7 +588,7 @@ class LlamaServerSession:
 
     @staticmethod
     def _detect_repetition_loop(text: str) -> Optional[int]:
-        """Detect stuck decoding loops: trailing identical blocks (16..200 chars), repeated lines, or runaway blank lines."""
+        """Detect stuck decoding loops: trailing identical blocks (16..400 chars), repeated/numbered lines, or runaway blank lines."""
         n = len(text)
         if n < 800:
             return None
@@ -596,7 +596,7 @@ class LlamaServerSession:
         m_ws = re.search(r"([ \t]*\n){15,}$", text)
         if m_ws and len(m_ws.group(0)) >= 40:
             return m_ws.start() + 2
-        for win, reps in ((16, 10), (24, 8), (32, 7), (40, 6), (64, 6), (96, 6), (140, 5), (200, 5)):
+        for win, reps in ((16, 10), (24, 8), (32, 7), (40, 6), (64, 6), (96, 6), (140, 5), (200, 5), (280, 4), (400, 4)):
             need = win * reps
             if n < need:
                 continue
@@ -610,18 +610,47 @@ class LlamaServerSession:
                     break
             if matched:
                 return n - ((reps - 1) * win)
-        # Catch 8+ repeated trailing lines (e.g. "<td></td>" or similar short variations)
-        tail_lines = [ln.strip() for ln in text[-2000:].splitlines() if ln.strip()]
-        if len(tail_lines) >= 10 and len(set(tail_lines[-8:])) == 1 and len(tail_lines[-1]) >= 4:
-            marker = tail_lines[-1]
-            idx = text.rfind(marker)
-            for _ in range(6):
-                prev = text.rfind(marker, 0, idx)
-                if prev == -1:
-                    break
-                idx = prev
-            return idx
+        # Catch 6+ repeated trailing lines (including numbered Terms & Conditions lists like "17. ...", "18. ...")
+        raw_tail_lines = [ln.strip() for ln in text[-4000:].splitlines() if ln.strip()]
+        if len(raw_tail_lines) >= 8:
+            def _norm_loop_ln(s: str) -> str:
+                s2 = re.sub(r"<[^>]+>", " ", s).strip()
+                s2 = re.sub(r"^\s*\d{1,3}\s*[.):\-]\s*", "", s2)
+                s2 = re.sub(r"^\s*[-*•]+\s*", "", s2)
+                return re.sub(r"\s+", " ", s2).strip().lower()
+
+            norm_tail = [_norm_loop_ln(ln) for ln in raw_tail_lines[-8:]]
+            if norm_tail and len(set(norm_tail)) == 1 and len(norm_tail[0]) >= 6:
+                first_marker = raw_tail_lines[-8]
+                idx = text.rfind(first_marker)
+                if idx != -1:
+                    return idx
         return None
+
+
+def strip_repetitive_terms_loop(text: str) -> str:
+    """Trim runaway numbered Terms & Conditions or repeated trailing lines from cached OCR/Qwen text."""
+    s = str(text or "")
+    if not s or len(s) < 600:
+        return s
+    lines = s.splitlines()
+    norm_seen: Dict[str, int] = {}
+    out_lines: List[str] = []
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped:
+            out_lines.append(ln)
+            continue
+        core = re.sub(r"<[^>]+>", " ", stripped)
+        core = re.sub(r"^\s*(?:<td>)?\s*\d{1,3}\s*[.):\-]\s*", "", core, flags=re.IGNORECASE)
+        core = re.sub(r"\s+", " ", core).strip().lower()
+        if len(core) >= 8 and not re.search(r"\b\d+[.,]\d{2}\b", core):
+            cnt = norm_seen.get(core, 0) + 1
+            norm_seen[core] = cnt
+            if cnt > 4:
+                continue
+        out_lines.append(ln)
+    return "\n".join(out_lines)
 
     def chat_image_stream(
         self,
@@ -782,7 +811,8 @@ class LlamaServerSession:
 
 
 def math_fitness(canon: Dict[str, Any]) -> tuple:
-    a = canon.get("_audit") or audit_invoice_math(canon)
+    raw_a = canon.get("_audit")
+    a = raw_a if (isinstance(raw_a, dict) and "row_count" in raw_a and "bad_rows" in raw_a) else audit_invoice_math(canon)
     has_header_tx = float(canon.get("invoiceTotal") or 0.0) <= 0.0 or float(canon.get("taxableTotal") or 0.0) > 0.0
     words_ok = 1 if (a.get("words_match", True) and float(a.get("amount_in_words") or 0.0) > 0.0 and float(canon.get("invoiceTotal") or 0.0) > 0.0 and abs(float(a.get("amount_in_words") or 0.0) - float(canon.get("invoiceTotal") or 0.0)) <= 1.05) else 0
     return (
@@ -839,6 +869,20 @@ def merge_consensus(
                 best["buyer"]["name"] = nm
                 break
 
+    words_cands = [
+        float((c.get("_meta") or {}).get("amount_in_words") or 0.0)
+        for c in candidates
+        if isinstance(c.get("_meta"), dict) and float((c.get("_meta") or {}).get("amount_in_words") or 0.0) > 0.0
+    ]
+    ref_words_tot = words_cands[0] if words_cands else 0.0
+    raw_txt_upper = str((best.get("_meta") or {}).get("raw_text") or "").upper()
+    if not raw_txt_upper:
+        for c in candidates:
+            rt_c = str((c.get("_meta") or {}).get("raw_text") or "").strip()
+            if rt_c:
+                raw_txt_upper = rt_c.upper()
+                break
+
     best_expected = round2(
         float(best.get("taxableTotal") or 0.0)
         + float(best.get("cgstTotal") or 0.0)
@@ -848,66 +892,87 @@ def merge_consensus(
         - float(best.get("creditNoteTotal") or 0.0)
     )
     for c in candidates:
-        if float(best.get("invoiceTotal") or 0.0) <= 0.0 and float(c.get("invoiceTotal") or 0.0) > 0.0:
+        cand_tot = float(c.get("invoiceTotal") or 0.0)
+        cur_tot = float(best.get("invoiceTotal") or 0.0)
+        if cur_tot <= 0.0 and cand_tot > 0.0:
             best["invoiceTotal"] = c["invoiceTotal"]
             best["roundOff"] = c.get("roundOff", best.get("roundOff", 0.0))
             best["creditNoteTotal"] = c.get("creditNoteTotal", best.get("creditNoteTotal", 0.0))
         elif (
             best_expected > 10.0
-            and abs((best_expected + float(best.get("roundOff") or 0.0)) - float(best.get("invoiceTotal") or 0.0)) > 2.0
-            and float(c.get("invoiceTotal") or 0.0) > 0.0
-            and abs(float(c["invoiceTotal"]) - best_expected) <= 1.0
+            and abs((best_expected + float(best.get("roundOff") or 0.0)) - cur_tot) > 2.0
+            and cand_tot > 0.0
+            and abs(cand_tot - best_expected) <= 1.0
+            and not (ref_words_tot > 0.0 and abs(cur_tot - ref_words_tot) <= 0.25 and abs(cand_tot - ref_words_tot) > 0.25)
         ):
             best["invoiceTotal"] = c["invoiceTotal"]
-            best["roundOff"] = round2(float(c["invoiceTotal"]) - best_expected)
+            best["roundOff"] = round2(cand_tot - best_expected)
         best_tax_sum = float(best.get("cgstTotal") or 0.0) + float(best.get("sgstTotal") or 0.0) + float(best.get("igstTotal") or 0.0)
         cand_tax_sum = float(c.get("cgstTotal") or 0.0) + float(c.get("sgstTotal") or 0.0) + float(c.get("igstTotal") or 0.0)
         if best_tax_sum <= 0.0 and cand_tax_sum > 0.0 and (
             float(best.get("invoiceTotal") or 0.0) > float(best.get("taxableTotal") or 0.0)
-            or float(c.get("invoiceTotal") or 0.0) > float(best.get("taxableTotal") or 0.0)
+            or cand_tot > float(best.get("taxableTotal") or 0.0)
         ):
             best["cgstTotal"] = c.get("cgstTotal", 0.0)
             best["sgstTotal"] = c.get("sgstTotal", 0.0)
             best["igstTotal"] = c.get("igstTotal", 0.0)
 
+    if (
+        ref_words_tot > 0.0
+        and best_expected > 10.0
+        and abs(ref_words_tot - best_expected) <= 1.00
+        and abs(float(best.get("invoiceTotal") or 0.0) - ref_words_tot) > 0.25
+    ):
+        best["invoiceTotal"] = round2(ref_words_tot)
+        best["roundOff"] = round2(ref_words_tot - best_expected)
+
     inv_votes: Counter = Counter()
     dt_votes: Counter = Counter()
     inv_sources: Dict[str, str] = {}
+    src_balanced: Dict[str, bool] = {}
     for c in candidates:
-        w = 2 if math_fitness(c)[0] == 1 else 1
+        fit = math_fitness(c)
+        w = 2 if fit[0] == 1 else 1
+        src = str(c.get("_source") or "")
+        if src:
+            src_balanced[src] = (fit[0] == 1)
         ino = (c.get("invoiceNumber") or "").strip()
         idt = (c.get("invoiceDate") or "").strip()
         if ino:
             inv_votes[ino] += w
-            src = str(c.get("_source") or "")
             if src:
                 inv_sources[src] = ino
         if len(idt) == 10 and idt[4] == "-":
             dt_votes[idt] += w
     if inv_votes:
         top_inv = inv_votes.most_common(2)
-        if (
-            len(top_inv) == 2
-            and top_inv[0][1] == top_inv[1][1]
-            and "qwen" in inv_sources
-            and "lighton" in inv_sources
-            and inv_sources["qwen"] != inv_sources["lighton"]
-        ):
-            q_inv = inv_sources["qwen"]
-            l_inv = inv_sources["lighton"]
-            if abs(len(q_inv) - len(l_inv)) <= 1 and difflib.SequenceMatcher(None, q_inv.upper(), l_inv.upper()).ratio() >= 0.75:
-                best["invoiceNumber"] = q_inv
-            else:
-                best["invoiceNumber"] = top_inv[0][0]
-        else:
-            best["invoiceNumber"] = top_inv[0][0]
+        chosen_inv = top_inv[0][0]
+        l_inv = inv_sources.get("lighton", "")
+        ai_src = "qwen" if "qwen" in inv_sources else ("text_ai" if "text_ai" in inv_sources else "")
+        ai_inv = inv_sources.get(ai_src, "") if ai_src else ""
+        if l_inv and ai_inv and l_inv != ai_inv:
+            ai_ok = bool(src_balanced.get(ai_src))
+            lo_ok = bool(src_balanced.get("lighton"))
+            if not ai_ok and re.search(r"\d", l_inv):
+                # Never allow an unbalanced AI candidate to overwrite a valid LightOnOCR invoiceNumber
+                chosen_inv = l_inv
+            elif (
+                len(top_inv) == 2
+                and top_inv[0][1] == top_inv[1][1]
+                and raw_txt_upper
+                and l_inv.upper() in raw_txt_upper
+                and ai_inv.upper() not in raw_txt_upper
+                and not (ai_ok and not lo_ok)
+            ):
+                chosen_inv = l_inv
+        best["invoiceNumber"] = chosen_inv
     if dt_votes:
         best["invoiceDate"] = dt_votes.most_common(1)[0][0]
 
     for c in candidates:
         if not best.get("placeOfSupply") and c.get("placeOfSupply"):
             best["placeOfSupply"] = c["placeOfSupply"]
-        if (best.get("documentType") in ("", "Tax Invoice")) and c.get("documentType") not in ("", "Tax Invoice"):
+        if (best.get("documentType") in ("", "Tax Invoice", None)) and c.get("documentType") and c.get("documentType") not in ("", "Tax Invoice"):
             best["documentType"] = c["documentType"]
         if not best.get("rawTablesHtml") and c.get("rawTablesHtml"):
             best["rawTablesHtml"] = c["rawTablesHtml"]
@@ -998,6 +1063,7 @@ def escalate_with_qwen(
             )
             qwen_replies.append(reply)
 
+    raw_replies = [strip_repetitive_terms_loop(str(r or "")) for r in qwen_replies]
     page_canons = [
         parse_document_text_to_canonical(
             r,
@@ -1007,7 +1073,7 @@ def escalate_with_qwen(
             qr_upi_meta=qr_upi_meta,
             memory_db=memory_db,
         )
-        for r in qwen_replies
+        for r in raw_replies
     ]
     if len(page_canons) == 1:
         canon_qwen = page_canons[0]
@@ -1318,8 +1384,9 @@ def analyze_html_with_text_ai(
             json_schema=QWEN_INVOICE_JSON_SCHEMA,
         )
 
+    reply_clean = strip_repetitive_terms_loop(reply)
     canon_ai = parse_document_text_to_canonical(
-        reply,
+        reply_clean,
         qr_einvoice=qr_einv,
         known_client_gstin=client_gstin,
         direction_hint=direction,
@@ -3682,15 +3749,30 @@ def run_user_region_reocr(
             if canonical_agent_name(str(it.get("agentName") or "")) == "discount_charges"
             and str(it.get("regionId") or "").strip()
         }
-        for pr in regions_pool:
-            if canonical_agent_name(str(pr.get("agentName") or "")) != "discount_charges" or not bool(pr.get("hasRegion")):
-                continue
+        has_disc_request = any(canonical_agent_name(str(it.get("agentName") or "")) == "discount_charges" for it in region_items)
+        untouched_disc_prs = [
+            pr for pr in regions_pool
+            if canonical_agent_name(str(pr.get("agentName") or "")) == "discount_charges"
+            and bool(pr.get("hasRegion"))
+            and not (str(pr.get("regionId") or "").strip() and str(pr.get("regionId") or "").strip().lower() in requested_disc_rids)
+        ]
+        for pr in untouched_disc_prs:
             pr_rid = str(pr.get("regionId") or "").strip()
-            if pr_rid and pr_rid.lower() in requested_disc_rids:
-                continue
             p_props = pr.get("properties") if isinstance(pr.get("properties"), dict) else {}
             if "boxDiscountAmount" not in p_props and "boxCreditNoteAmount" not in p_props:
-                continue
+                if has_disc_request and len(untouched_disc_prs) == 1:
+                    d_mode_seed = "PostTax" if str(cand_canon.get("discountMode") or "").strip().lower() == "posttax" else "PreTax"
+                    seed_disc = round2(abs(float(
+                        (cand_canon.get("postTaxDiscountTotal") if d_mode_seed == "PostTax" else cand_canon.get("invoiceDiscount")) or 0.0
+                    )))
+                    seed_cn = round2(abs(float(cand_canon.get("creditNoteTotal") or 0.0)))
+                    p_props["boxDiscountAmount"] = f"{seed_disc:.2f}"
+                    p_props["boxDiscountMode"] = d_mode_seed
+                    p_props["boxCreditNoteAmount"] = f"{seed_cn:.2f}"
+                    p_props["boxAlreadyNetted"] = "false"
+                    pr["properties"] = p_props
+                else:
+                    continue
             try:
                 s_disc = round2(abs(float(p_props.get("boxDiscountAmount") or 0.0)))
             except Exception:
@@ -4229,9 +4311,11 @@ def run_user_region_reocr(
                         max(
                             abs(clean_num(obj.get("discountTotal"))),
                             abs(clean_num(obj.get("invoiceDiscount"))),
+                            abs(clean_num(obj.get("discountAmount"))),
                         )
                     )
-                    b_cn = round2(abs(clean_num(obj.get("creditNoteTotal")))) if obj.get("creditNoteTotal") is not None else -1.0
+                    raw_cn_obj = obj.get("creditNoteTotal") if obj.get("creditNoteTotal") is not None else obj.get("creditNoteAmount")
+                    b_cn = round2(abs(clean_num(raw_cn_obj))) if raw_cn_obj is not None else -1.0
                     explicit_item_dm = str(item.get("discountMode") or "").strip()
                     raw_dm = str(explicit_item_dm or obj.get("discountMode") or cand_canon.get("discountMode") or "PreTax").strip()
                     b_dm = "PostTax" if raw_dm.lower() == "posttax" else "PreTax"

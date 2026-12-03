@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.13")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.14")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4359,6 +4359,302 @@ Net Amount Payable 7515.00"""
         c_comp = gst_parser.parse_document_text_to_canonical(comp_shift_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
         self.assertAlmostEqual(float(c_comp["cgstTotal"]), 487.06, places=2)
         self.assertAlmostEqual(float(c_comp["sgstTotal"]), 487.06, places=2)
+
+    def test_v21014_queue_regressions_all_fixes(self) -> None:
+        import json
+        import sqlite3
+        import tempfile
+        from unittest import mock
+        import cv2
+        import numpy as np
+        import ai_self_learning
+        import qr_decode
+        import region_locator
+        import supplier_memory
+
+        # 1. Same-width +1 right-shift repair (6042d5bc) & merge_consensus unbalanced Qwen guard
+        sw_html = f"""
+        <p>REGISTERED NAME: AMAZON DISTRIBUTORS Pvt.LTD. GSTIN: 29AAFCA9197E1Z9</p>
+        <p>Customer Name: Balaji Trading Co GSTIN: {CLIENT_GSTIN}</p>
+        <p>INVOICE NO: ABTMK-26-1025395 Date: 04-09-2026</p>
+        <p>IRN No. 72891821e8ebu0c9h9b9605a89ad878909d3685ac3dbb78c77d1f86324ef0</p>
+        <table>
+          <thead><tr><th>SI</th><th>Item Description</th><th>HSN</th><th>Cs</th><th>Pcs</th><th>Pc Price</th><th>Gross Amt</th><th>SCH Amt</th><th>Disc %</th><th>Taxable Amt</th><th>GST %</th><th>IGST/ CGST Amt</th><th>SGST Amt</th><th>TCS Amt</th><th>Net Amt</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>H&amp;S S&amp;S 500ml</td><td>33051090</td><td>0</td><td>2</td><td>346.32</td><td>692.64</td><td>294.38</td><td>1.00</td><td>3.98</td><td>394.28</td><td>5.00</td><td>9.86</td><td>9.86</td><td>0.00</td></tr>
+          </tbody>
+        </table>
+        <p>Net Payable: 414.00</p>
+        """
+        c_sw = gst_parser.parse_document_text_to_canonical(sw_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(c_sw["invoiceNumber"], "ABTMK-26-1025395")
+        self.assertGreaterEqual(len(c_sw["irn"]), 60)
+        self.assertAlmostEqual(float(c_sw["rows"][0]["taxable"]), 394.28, places=2)
+        self.assertAlmostEqual(float(c_sw["rows"][0]["discount"]), 298.36, places=2)
+        self.assertAlmostEqual(float(c_sw["rows"][0]["cgst"]), 9.86, places=2)
+        self.assertAlmostEqual(float(c_sw["rows"][0]["sgst"]), 9.86, places=2)
+
+        c_lo_m = dict(c_sw, _source="lighton")
+        c_qw_m = {
+            "seller": {"name": "AMAZON", "gstin": "29AAFCA9197E1Z9"},
+            "buyer": {"name": "Balaji Trading Co", "gstin": CLIENT_GSTIN},
+            "invoiceNumber": "ABTMK-26-023395",
+            "invoiceDate": "2026-09-04",
+            "taxableTotal": 394.28,
+            "cgstTotal": 10.00,
+            "sgstTotal": 10.00,
+            "invoiceTotal": 414.50,
+            "rows": [],
+            "_source": "qwen",
+        }
+        merged_sw = hybrid_merger.merge_consensus([c_lo_m, c_qw_m])
+        self.assertEqual(merged_sw["invoiceNumber"], "ABTMK-26-1025395")
+
+        # 1b. Repetition loop detection + Terms stripper (numbered Terms & Conditions)
+        terms_blob = "\n".join(f"{i}. Goods once sold cannot be returned or exchanged under any circumstances." for i in range(1, 20))
+        stripped_terms = hybrid_merger.strip_repetitive_terms_loop("Header\n" + terms_blob)
+        self.assertLess(stripped_terms.count("Goods once sold"), 6)
+        self.assertIsNotNone(hybrid_merger.LlamaServerSession._detect_repetition_loop("x" * 900 + "\n" + terms_blob))
+
+        # 2. Nilgiri <br>-merged discount+tax+roundOff + same-page 1-row footer crop dedup (776cf5ff)
+        nilgiri_html = f"""
+        <p>Seller: NILGIRI COFFEE GSTIN: 29AAACN1234N1Z8</p>
+        <p>Buyer: Balaji Trading Co GSTIN: {CLIENT_GSTIN}</p>
+        <p>Invoice No: CF/26-27/1448 Dated: 11-09-2026</p>
+        <table>
+          <thead><tr><th>Sl No.</th><th>Description of Goods</th><th>HSN/SAC</th><th>Quantity</th><th>Rate</th><th>per</th><th>Disc. %</th><th>Amount</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>Gold Beans Coffee Powder</td><td>090111</td><td>17.00 Kgs</td><td>780.95</td><td>Kgs</td><td></td><td>13,276.15</td></tr>
+            <tr><td>Less : DISCOUNT ALLOWED</td><td>(-)404.92</td></tr>
+            <tr><td></td><td>CGST</td><td></td><td></td><td></td><td></td><td></td><td>321.78</td></tr>
+            <tr><td></td><td>SGST</td><td></td><td></td><td></td><td></td><td></td><td>321.78</td></tr>
+            <tr><td></td><td>Round Off</td><td></td><td></td><td></td><td></td><td></td><td>0.21</td></tr>
+          </tbody>
+        </table>
+        <table>
+          <thead><tr><th>SI No.</th><th>Description of Goods</th><th>HSN/SAC</th><th>Quantity</th><th>Rate</th><th>per</th><th>Disc. %</th><th>Amount</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>Gold Beans Coffee Powder Less: DISCOUNT ALLOWED CGST SGST Round Off</td><td>090111</td><td>17.00 Kgs</td><td>780.95</td><td>Kgs</td><td></td><td>13,276.15 (-)404.92 321.78 321.78 0.21</td></tr>
+            <tr><td></td><td>Total</td><td></td><td>17.00 Kgs</td><td></td><td></td><td></td><td>₹ 13,515.00</td></tr>
+          </tbody>
+        </table>
+        """
+        c_nil = gst_parser.parse_document_text_to_canonical(nilgiri_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(len(c_nil["rows"]), 1)
+        self.assertEqual(c_nil["taxBasis"], "Exclusive")
+        self.assertAlmostEqual(float(c_nil["taxableTotal"]), 12871.23, places=2)
+        self.assertAlmostEqual(float(c_nil["cgstTotal"]), 321.78, places=2)
+        self.assertAlmostEqual(float(c_nil["sgstTotal"]), 321.78, places=2)
+        self.assertAlmostEqual(float(c_nil["roundOff"]), 0.21, places=2)
+        self.assertAlmostEqual(float(c_nil["invoiceTotal"]), 13515.00, places=2)
+        self.assertTrue(c_nil["_audit"]["fully_balanced"])
+
+        # 3. Intelligent Retail colspan Tax Summary + EA qty fallback (e8b1b6c8)
+        ir_html = f"""
+        <p>Seller: INTELLIGENT RETAIL PVT LTD GSTIN: 29AABCI1234K1Z4</p>
+        <p>Buyer: Balaji Trading Co GSTIN: {CLIENT_GSTIN}</p>
+        <p>Invoice No: G788726009248 Date: 03-09-2026</p>
+        <p>**IRN**: `{"a1b2c3d4" * 8}`</p>
+        <table>
+          <thead><tr><th>Si No</th><th>Product Name</th><th>HSN</th><th>MRP</th><th>CS</th><th>EA</th><th>Rate</th><th>Gross Amt(INR)</th><th>Scheme Amt.</th><th>CGST %</th><th>CGST Amt</th><th>SGST %</th><th>SGST Amt</th><th>Net Amt</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>ITEM A</td><td>38089191</td><td>110</td><td>0</td><td>6</td><td>84.75</td><td>508.47</td><td>5.08</td><td>9 %</td><td>45.31</td><td>9 %</td><td>45.31</td><td>594.00</td></tr>
+          </tbody>
+        </table>
+        <table>
+          <thead><tr><th>CGST</th><th>SGST</th><th>CESS</th></tr></thead>
+          <tbody>
+            <tr><td>Taxable</td><td>Tax % Amount</td><td>Tax % Amount</td><td>Tax % Amount</td><td>Tax % Amount</td><td>Tax % Amount</td></tr>
+            <tr><td>503.39</td><td>9.00</td><td>45.31</td><td>9.00</td><td>45.31</td><td>0.00</td></tr>
+          </tbody>
+        </table>
+        """
+        c_ir = gst_parser.parse_document_text_to_canonical(ir_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(c_ir["taxBasis"], "Exclusive")
+        self.assertAlmostEqual(float(c_ir["rows"][0]["quantity"]), 6.0, places=2)
+        self.assertEqual(c_ir["rows"][0]["unit"], "EA")
+        self.assertAlmostEqual(float(c_ir["cgstTotal"]), 45.31, places=2)
+        self.assertEqual(c_ir["irn"], "a1b2c3d4" * 8)
+
+        # 4. Scored shifted summary realigner + amount_in_words snap (71fd4b30) + 1-digit row taxable slip (f6d6492c)
+        nandi_html = f"""
+        <p>Seller: NANDI MARKETING GSTIN: 29AAECN1234M1Z0</p>
+        <p>Buyer: Balaji Trading Co GSTIN: {CLIENT_GSTIN}</p>
+        <p>Invoice No: E58123 Date: 11-09-2026</p>
+        <table>
+          <thead><tr><th>SL</th><th>BSN No</th><th>Product Name</th><th>CS</th><th>Pcs</th><th>Base Rate</th><th>Taxable Amt</th><th>GST %</th><th>CGST Amt</th><th>S/UTGST Amt</th><th>Net Amt</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>34025000</td><td>SURF EXCEL</td><td>1</td><td>0</td><td>1534.54</td><td>1534.94</td><td>18</td><td>138.11</td><td>138.11</td><td>1810.76</td></tr>
+            <tr><td>2</td><td>09023020</td><td>3 ROSES</td><td>10</td><td>0</td><td>1630.63</td><td>16306.25</td><td>5</td><td>407.66</td><td>407.66</td><td>17121.57</td></tr>
+          </tbody>
+        </table>
+        <table>
+          <thead><tr><th>Particulars</th><th>Pcs</th><th>Gross Amt</th><th>Sch Amt</th><th>RS Disc Amt</th><th>Taxable Amt</th><th>Tax Amt</th></tr></thead>
+          <tbody>
+            <tr><td>CGST 2.5 + SGST 2.5</td><td></td><td>3956</td><td>16757.70</td><td>286.74</td><td>164.71</td><td>16306.25</td><td>815.31</td></tr>
+            <tr><td>CGST 9 + SGST 9</td><td></td><td>27</td><td>1590.00</td><td>55.46</td><td>0.00</td><td>1534.54</td><td>276.22</td></tr>
+          </tbody>
+        </table>
+        <p>Rupees Eighteen Thousand Nine Hundred Thirty Two Only</p>
+        """
+        c_nandi = gst_parser.parse_document_text_to_canonical(nandi_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertAlmostEqual(float(c_nandi["rows"][0]["taxable"]), 1534.54, places=2)
+        self.assertAlmostEqual(float(c_nandi["cgstTotal"]), round(407.66 + 138.11, 2), places=2)
+        self.assertAlmostEqual(float(c_nandi["invoiceTotal"]), 18932.00, places=2)
+
+        # 5. Multi-table Credit Note (T1 CGST typo 565.06 vs T4/T5 250.00) + client buyer normalization
+        amz_cn_html = f"""
+        <p>Seller: AMAZON DISTRIBUTORS GSTIN: 29AAFCA9197E1Z9</p>
+        <p>Customer Name: AMZAJ Trading Co. GSTIN: {CLIENT_GSTIN}</p>
+        <p>Invoice No: ABTMK-26-I029055 Date: 25-09-2026</p>
+        <p>IRN No fbed76b0f24177dfa ec270b1303f70ab3d8435b86 6bf3d9658a9c7e40bf0ec7</p>
+        <table>
+          <thead><tr><th>Particulars</th><th>Pcs</th><th>Taxable Amt</th><th>Tax Amt</th><th>Net Amt</th><th>Credit Note Amt</th><th>Net Payable</th></tr></thead>
+          <tbody><tr><td>Total</td><td>55</td><td>6621.25</td><td>1130.12</td><td>7751.00</td><td>565.06</td><td>7501.00</td></tr></tbody>
+        </table>
+        <table>
+          <thead><tr><th>Sl</th><th>Item Description</th><th>HSN</th><th>Cs</th><th>Pcs</th><th>Pc Price</th><th>Gross Amt</th><th>Taxable Amt</th><th>GST %</th><th>CGST Amt</th><th>SGST Amt</th><th>Net Amt</th></tr></thead>
+          <tbody><tr><td>1</td><td>Tide</td><td>34025000</td><td>1</td><td>0</td><td>6621.25</td><td>6621.25</td><td>6621.25</td><td>17.06</td><td>565.06</td><td>565.06</td><td>7751.37</td></tr></tbody>
+        </table>
+        <table>
+          <thead><tr><th>Particulars</th><th>Pcs</th><th>Taxable Amt</th><th>Tax Amt</th><th>Net Amt</th><th>Credit Note Amt</th><th>Net Payable</th></tr></thead>
+          <tbody><tr><td>Total</td><td>55</td><td>6621.25</td><td>1130.12</td><td>7751.00</td><td>250.00</td><td>7501.00</td></tr></tbody>
+        </table>
+        <table>
+          <thead><tr><th>Credit Note Number</th><th>Date</th><th>Particulars</th><th>Amount</th></tr></thead>
+          <tbody><tr><td>Total</td><td></td><td></td><td>250.00</td></tr></tbody>
+        </table>
+        """
+        c_cn = gst_parser.parse_document_text_to_canonical(
+            amz_cn_html,
+            known_client_gstin=CLIENT_GSTIN,
+            direction_hint="Purchase",
+            known_client_name="Balaji Trading Co",
+        )
+        self.assertAlmostEqual(float(c_cn["creditNoteTotal"]), 250.00, places=2)
+        self.assertAlmostEqual(float(c_cn["invoiceTotal"]), 7501.00, places=2)
+        self.assertEqual(c_cn["buyer"]["name"], "Balaji Trading Co")
+        self.assertEqual(len(c_cn["irn"]), 63)
+
+        # 6. UPI QR gstBrkUp + remaining tax gap solver (06a5b80d) + audit check
+        upi = qr_decode.parse_upi_invoice_meta(
+            "upi://pay?pa=metro@icici&pn=METRO&gstIn=29AACCM4684P1ZN&invoiceNo=29M3100002860290&am=3197.28&gstBrkUp=CGST:191.40|SGST:191.40"
+        )
+        self.assertIsNotNone(upi)
+        self.assertAlmostEqual(upi["cgst"], 191.40, places=2)
+        self.assertAlmostEqual(upi["sgst"], 191.40, places=2)
+
+        metro_html = f"""
+        <p>Seller: Metro Cash and Carry GSTIN: 29AACCM4684P1ZN</p>
+        <p>Buyer: Balaji Trading Co GSTIN: {CLIENT_GSTIN}</p>
+        <p>Invoice No: 29M3100002860290 Date: 12-09-2026</p>
+        <table>
+          <thead><tr><th>Sr.No.</th><th>HSN/SAC</th><th>Item Name</th><th>Qty</th><th>Total Value(Incl.Of Tax)(Rs)</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>09023020</td><td>Tea Pack</td><td>5</td><td>1000.00</td></tr>
+            <tr><td>2</td><td>96035900</td><td>Broom XL</td><td>10</td><td>2197.28</td></tr>
+          </tbody>
+        </table>
+        <table>
+          <thead><tr><th>HSN Code</th><th>Taxable Value</th><th>CGST Rate (%)</th><th>CGST Amt (Rs.)</th><th>SGST Rate (%)</th><th>SGST Amt (Rs.)</th></tr></thead>
+          <tbody>
+            <tr><td>09023020</td><td>952.38</td><td>2.50</td><td>23.81</td><td>2.50</td><td>23.81</td></tr>
+            <tr><td>Total</td><td>952.38</td><td></td><td>23.81</td><td></td><td>23.81</td></tr>
+          </tbody>
+        </table>
+        """
+        c_m = gst_parser.parse_document_text_to_canonical(
+            metro_html, qr_upi_meta=upi, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase"
+        )
+        self.assertAlmostEqual(float(c_m["cgstTotal"]) + float(c_m["sgstTotal"]), 382.80, places=2)
+        self.assertTrue(supplier_memory.resolve_upi_remaining_tax_gap(c_m, qr_upi_meta=upi))
+        self.assertAlmostEqual(float(c_m["rows"][1]["gstRate"]), 18.0, places=2)
+        aud_bad_upi = gst_math.audit_invoice_math({**c_m, "cgstTotal": 23.81, "sgstTotal": 23.81}, qr_upi_meta=upi)
+        self.assertTrue(any("UPI QR GST" in m for m in aud_bad_upi["blocking_issues"]))
+
+        # 7. Header fingerprint invariance & user_confirmed rule rejection when Exclusive
+        fp_a = ai_self_learning.compute_header_fingerprint(
+            "<table><tr><th>Sr.No.</th><th>HSN/SAC</th><th>Item Name</th><th>Qty(PCS)</th><th>Total Value(Incl.Of Tax)(Rs)</th></tr><tr><td>1</td><td>3402</td><td>A</td><td>1</td><td>100</td></tr></table>"
+        )
+        fp_b = ai_self_learning.compute_header_fingerprint(
+            "<table><tr><th>Sl No</th><th>HSN No</th><th>Item Name</th><th>Qty (PCS)</th><th>Total Value (Incl_Of Tax) (INR)</th></tr><tr><td>1</td><td>3402</td><td>A</td><td>1</td><td>100</td><td>EXTRA_CELL</td></tr></table>"
+            "<table><tr><th>HSN</th><th>Taxable</th></tr></table>"
+        )
+        self.assertEqual(fp_a["layoutHash"], fp_b["layoutHash"])
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            dbp = str(Path(td) / "mem.db")
+            supplier_memory.ensure_memory_db(dbp)
+            with sqlite3.connect(dbp) as conn:
+                ai_self_learning.ensure_self_learning_schema(conn)
+                conn.execute(
+                    "INSERT INTO supplier_layout_rules(supplier_gstin, supplier_name_norm, layout_hash, header_signature, rule_json, source, confidence, hit_count, success_count, created_at, updated_at) "
+                    "VALUES (?, ?, ?, '', ?, 'user_confirmed', 0.99, 1, 1, '2026-12-03', '2026-12-03')",
+                    ("29AAACN1234N1Z8", "NILGIRI", fp_a["layoutHash"], json.dumps({"taxInclusive": True})),
+                )
+            res_rule = ai_self_learning.lookup_layout_rules(
+                dbp,
+                "<table><tr><th>Sl No</th><th>Description</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></table>",
+                supplier_gstin="29AAACN1234N1Z8",
+            )
+            self.assertNotIn("taxInclusive", res_rule.get("rules") or {})
+
+            # 8. RapidOCR inverse coord helper (180° & 90_ccw)
+            rx1, ry1, rx2, ry2 = region_locator._reading_box_to_image(0.1, 0.2, 0.3, 0.4, "180")
+            self.assertAlmostEqual(rx1, 0.7, places=4)
+            self.assertAlmostEqual(ry2, 0.8, places=4)
+            dummy_b = np.full((80, 120, 3), 255, dtype=np.uint8)
+            im_p = Path(td) / "blank.png"
+            cv2.imwrite(str(im_p), dummy_b)
+            # Untouched Box #1 seeding on Box #2 Re-OCR
+            wo_seed = {
+                "schema": "AAH-INVOICEVISION-WORKER-V1",
+                "engineUsed": "LightOnOCR-2-1B-P2",
+                "preprocessedImages": [str(im_p)],
+                "renderedPageImages": [str(im_p)],
+                "qrInfo": {},
+                "canonical": {
+                    "documentType": "Tax Invoice",
+                    "invoiceNumber": "S-1",
+                    "invoiceDate": "2026-12-01",
+                    "seller": {"name": "AMAZON", "gstin": "29AAFCA9197E1Z9"},
+                    "buyer": {"name": "Balaji Trading Co", "gstin": CLIENT_GSTIN},
+                    "taxBasis": "Exclusive",
+                    "discountMode": "PreTax",
+                    "invoiceDiscount": 100.0,
+                    "creditNoteTotal": 0.0,
+                    "taxableTotal": 1000.0,
+                    "cgstTotal": 90.0,
+                    "sgstTotal": 90.0,
+                    "igstTotal": 0.0,
+                    "roundOff": 0.0,
+                    "invoiceTotal": 1080.0,
+                    "rows": [{"description": "Item", "hsnSac": "3402", "quantity": 10.0, "rate": 110.0, "discount": 100.0, "taxable": 1000.0, "ocrBaseAmount": 1100.0, "gstRate": 18.0, "cgst": 90.0, "sgst": 90.0, "igst": 0.0, "cess": 0.0, "lineTotal": 1180.0}],
+                },
+                "rawOcrText": "Net Payable 1080.00",
+                "agentRegions": [
+                    {"agentName": "discount_charges", "regionId": "discount_charges#1", "pageIndex": 0, "x1": 0.1, "y1": 0.7, "x2": 0.4, "y2": 0.8, "hasRegion": True, "passed": True}
+                ],
+                "agentPipelineTrace": {},
+            }
+            fake_cn = mock.MagicMock()
+            fake_cn.chat_image_stream.return_value = {
+                "text": json.dumps({"agent": "discount_charges", "discountAmount": 0.0, "discountMode": "PreTax", "creditNoteAmount": 250.0, "labels": ["Credit Note"], "notes": "cn"}),
+                "finish_reason": "stop",
+            }
+            with mock.patch.object(hybrid_merger, "_rapidocr_boxes_fallback", return_value=("Credit Note 250.00", [])):
+                res_seed = hybrid_merger.run_user_region_reocr(
+                    wo_seed,
+                    [{"agentName": "discount_charges", "regionId": "discount_charges#2", "pageIndex": 0, "x1": 0.5, "y1": 0.7, "x2": 0.9, "y2": 0.9}],
+                    llama_server=Path(td) / "llama.exe",
+                    qwen_model=Path(td) / "q.gguf",
+                    qwen_mmproj=None,
+                    work_dir=Path(td) / "w",
+                    client_gstin=CLIENT_GSTIN,
+                    server_session=fake_cn,
+                )
+            self.assertAlmostEqual(float(res_seed["canonical"]["creditNoteTotal"]), 250.0, places=2)
+            self.assertAlmostEqual(float(res_seed["canonical"]["invoiceDiscount"]), 100.0, places=2)
 
 
 if __name__ == "__main__":

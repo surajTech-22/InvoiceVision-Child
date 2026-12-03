@@ -68,14 +68,24 @@ _META_HDR_MARKERS = (
 
 
 def _normalize_header_token(tok: str) -> str:
-    n = re.sub(r"[^a-z0-9%/.\-]+", "_", tok.lower()).strip("_")
-    n = re.sub(r"^(?:sr\.?n|s\.?n|sl\.?n|sl_no|sr_no|s_no|slno|srno)$", "sl_no", n)
-    n = re.sub(r"^(?:bsn|bsn_no|hsn_sac|hsnsac|hsn_code|hsn/sac)$", "hsn", n)
-    n = n.replace("inclof", "incl_of")
+    s = str(tok or "").lower()
+    s = re.sub(r"\bincl[._\s]*(?:of[._\s]*)?tax\b", "incl_tax", s)
+    s = s.replace("incl.of", "incl").replace("incl_of", "incl").replace("inclof", "incl")
+    n = re.sub(r"[^a-z0-9%]+", "_", s).strip("_")
+    n = re.sub(r"_+", "_", n)
+    n = re.sub(r"^(?:sr_?n|s_?n|sl_?n|si|sl|sr|sl_no|sr_no|si_no|s_no|slno|srno|sino)$", "sl_no", n)
+    n = re.sub(r"^(?:bsn|bsn_no|hsn|hsn_no|hsn_sac|hsnsac|hsn_code|hsn/sac)$", "hsn", n)
+    n = re.sub(r"_?(?:rs|inr)$", "", n)
+    n = re.sub(r"\bnet_?amount\b", "net_amt", n)
     n = re.sub(r"\bqnty\b", "qty", n)
     n = re.sub(r"\bamnt\b", "amt", n)
     n = re.sub(r"\btaxab\b", "taxable", n)
-    return n
+    n = re.sub(r"^s_utgst", "sgst", n)
+    n = re.sub(r"^igst_cgst", "cgst", n)
+    return n.strip("_")
+
+
+_VOLATILE_HASH_MARKERS = {"overwide_rows", "two_col_kv_tot"}
 
 
 def compute_header_fingerprint(raw_text: str) -> Dict[str, Any]:
@@ -84,6 +94,7 @@ def compute_header_fingerprint(raw_text: str) -> Dict[str, Any]:
     table_matches = re.findall(r"<table\b[^>]*>(.*?)</table>", text, flags=re.IGNORECASE | re.DOTALL)
     raw_headers: List[str] = []
     table_sigs: List[str] = []
+    primary_item_sigs: List[str] = []
     overwide_table = False
 
     for tbl in table_matches:
@@ -113,6 +124,13 @@ def compute_header_fingerprint(raw_text: str) -> Dict[str, Any]:
             raw_headers.extend(hdrs)
             norm_h = "|".join(_normalize_header_token(h) for h in hdrs[:18])
             table_sigs.append(norm_h)
+            is_primary_item = (
+                len(hdrs) >= 5
+                and any(k in norm_h for k in ("item", "product", "desc", "particulars", "qty", "pcs", "mrp", "rate", "price"))
+                and not ("cgst_2" in norm_h or "particulars|pcs|gross" in norm_h or "taxable_value|cgst" in norm_h)
+            )
+            if is_primary_item:
+                primary_item_sigs.append(norm_h)
             if len(row_matches) >= 2:
                 max_tds = max(
                     (len(re.findall(r"<t[dh]\b[^>]*>.*?</t[dh]>", r, flags=re.IGNORECASE | re.DOTALL)) for r in row_matches[1:4]),
@@ -129,7 +147,7 @@ def compute_header_fingerprint(raw_text: str) -> Dict[str, Any]:
         ("company_gstin", r"company['\u2019]?s\s+gstin"),
         ("party_colon", r"\bparty\s*:"),
         ("discount_allowed", r"less\s*:\s*discount\s*allowed|trade\s*sch\s*disc|pri\.?\s*sch"),
-        ("incl_of_tax", r"incl\.?\s*of\s*tax|inclusive\s+of\s+tax|mrp\s*incl"),
+        ("incl_of_tax", r"incl[._\s]*of[._\s]*tax|inclusive\s+of\s+tax|mrp\s*incl"),
         ("marg_erp", r"marg\s*erp|cgst\s*payble|sgst\s*payble"),
         ("component_tax_tbl", r"tax\s*desc\s+tax\s*%\s+taxable|tax\s*type\s+taxable"),
         ("two_col_kv_tot", r"sub\s*total\s*.*\bsgst\b.*\bcgst\b.*\bgrand\s*total\b"),
@@ -139,7 +157,7 @@ def compute_header_fingerprint(raw_text: str) -> Dict[str, Any]:
     if overwide_table:
         markers.append("overwide_rows")
 
-    # Use first substantial line-item header table + summary signatures + markers
+    # Hash primary line-item header table only (excluding volatile secondary tables / overwide_rows)
     header_signature = " || ".join(table_sigs[:3])
     if markers:
         header_signature = (header_signature + " :: " if header_signature else "") + ",".join(markers)
@@ -147,7 +165,19 @@ def compute_header_fingerprint(raw_text: str) -> Dict[str, Any]:
         lines = [re.sub(r"\s+", " ", ln.strip().lower()) for ln in text.splitlines() if ln.strip()][:8]
         header_signature = " | ".join(lines)[:240]
 
-    layout_hash = hashlib.sha1(header_signature.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    stable_markers = [m for m in markers if m not in _VOLATILE_HASH_MARKERS]
+    if primary_item_sigs:
+        hash_input = primary_item_sigs[0]
+        if "incl_of_tax" in stable_markers:
+            hash_input += " :: incl_of_tax"
+    else:
+        hash_input = " || ".join(table_sigs[:1])
+        if stable_markers:
+            hash_input = (hash_input + " :: " if hash_input else "") + ",".join(stable_markers)
+        if not hash_input:
+            hash_input = header_signature
+
+    layout_hash = hashlib.sha1(hash_input.encode("utf-8", errors="ignore")).hexdigest()[:16]
     return {
         "layoutHash": layout_hash,
         "headerSignature": header_signature[:600],
@@ -1029,7 +1059,6 @@ def lookup_layout_rules(
                 rules = {}
             if (
                 rules.get("taxInclusive") is True
-                and str(matched_row["source"] or "") != "user_confirmed"
                 and not bool(rules.get("taxBasisConfirmed"))
                 and "incl_of_tax" not in fp["markers"]
             ):
@@ -1391,7 +1420,7 @@ def synthesize_and_save_layout_rule(
     meta_resolved = resolved_canon.get("_meta") if isinstance(resolved_canon.get("_meta"), dict) else {}
     is_confirmed_incl = (
         str(resolved_canon.get("taxBasis") or "").strip().lower() == "inclusive"
-        or bool(meta_resolved.get("explicit_table_is_incl"))
+        or bool(meta_resolved.get("_explicit_table_is_incl") or meta_resolved.get("explicit_table_is_incl"))
     )
     rule["taxInclusive"] = bool(is_confirmed_incl)
     rule["taxBasisConfirmed"] = (source == "user_confirmed")

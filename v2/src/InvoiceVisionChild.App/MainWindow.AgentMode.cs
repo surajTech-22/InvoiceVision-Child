@@ -143,8 +143,26 @@ public partial class MainWindow
         StatusFooterText.Text = $"Drawing mode ON for {FormatShortAgentTarget(_selectedAgentName)} — drag a box on the left photo.";
     }
 
+    private void SnapshotPrimaryDiscountBoxIfMissing(AgentRegionBox? box)
+    {
+        if (box is null || !box.HasRegion ||
+            !box.AgentName.Equals("discount_charges", StringComparison.OrdinalIgnoreCase))
+            return;
+        box.Properties ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (box.Properties.ContainsKey("boxDiscountAmount") || box.Properties.ContainsKey("boxCreditNoteAmount"))
+            return;
+        var invFmt = CultureInfo.InvariantCulture;
+        var mode = string.Equals(_currentResult.DiscountMode, "PostTax", StringComparison.OrdinalIgnoreCase) ? "PostTax" : "PreTax";
+        var disc = mode == "PostTax" ? _currentResult.PostTaxDiscountTotal : _currentResult.InvoiceDiscount;
+        box.Properties["boxDiscountAmount"] = Math.Abs(disc).ToString("0.00", invFmt);
+        box.Properties["boxDiscountMode"] = mode;
+        box.Properties["boxCreditNoteAmount"] = Math.Abs(_currentResult.CreditNoteTotal).ToString("0.00", invFmt);
+        box.Properties["boxAlreadyNetted"] = "false";
+    }
+
     private void AddInspectorBoxBtn_Click(object sender, RoutedEventArgs e)
     {
+        SnapshotPrimaryDiscountBoxIfMissing(GetSelectedAgentBox());
         if (ShowAgentBoxesCheck is not null) ShowAgentBoxesCheck.IsChecked = true;
         if (DrawAgentBoxBtn is not null) DrawAgentBoxBtn.IsChecked = false;
         if (AddExtraBoxBtn is not null) AddExtraBoxBtn.IsChecked = true;
@@ -430,20 +448,21 @@ public partial class MainWindow
             {
                 AgentDiscountPropsPanel.Visibility = Visibility.Visible;
                 var invFmt = CultureInfo.InvariantCulture;
-                var boxDiscAmt = _currentResult.InvoiceDiscount;
-                if (box.Properties is not null &&
-                    box.Properties.TryGetValue("boxDiscountAmount", out var rawBd) &&
-                    decimal.TryParse(rawBd, NumberStyles.Any, invFmt, out var parsedBd))
-                {
-                    boxDiscAmt = parsedBd;
-                }
-                var boxCnAmt = _currentResult.CreditNoteTotal;
-                if (box.Properties is not null &&
-                    box.Properties.TryGetValue("boxCreditNoteAmount", out var rawBcn) &&
-                    decimal.TryParse(rawBcn, NumberStyles.Any, invFmt, out var parsedBcn))
-                {
-                    boxCnAmt = parsedBcn;
-                }
+                var discBoxesCount = _currentResult.AgentRegions.Count(b =>
+                    b.AgentName.Equals("discount_charges", StringComparison.OrdinalIgnoreCase) && b.HasRegion);
+                var hasSavedDisc = box.Properties is not null && box.Properties.ContainsKey("boxDiscountAmount");
+                var hasSavedCn = box.Properties is not null && box.Properties.ContainsKey("boxCreditNoteAmount");
+                var boxOrd = 1;
+                var hasExtraOrd = box.RegionId is not null && box.RegionId.Contains('#') &&
+                    int.TryParse(box.RegionId[(box.RegionId.LastIndexOf('#') + 1)..], NumberStyles.Integer, invFmt, out boxOrd) &&
+                    boxOrd >= 2;
+                var preventCrossBoxPrefill = hasExtraOrd || discBoxesCount > 1;
+                var boxDiscAmt = hasSavedDisc
+                    ? (decimal.TryParse(box.Properties!["boxDiscountAmount"], NumberStyles.Any, invFmt, out var parsedBd) ? parsedBd : 0m)
+                    : (preventCrossBoxPrefill ? 0m : _currentResult.InvoiceDiscount);
+                var boxCnAmt = hasSavedCn
+                    ? (decimal.TryParse(box.Properties!["boxCreditNoteAmount"], NumberStyles.Any, invFmt, out var parsedBcn) ? parsedBcn : 0m)
+                    : (preventCrossBoxPrefill ? 0m : _currentResult.CreditNoteTotal);
                 var boxMode = box.Properties is not null &&
                               box.Properties.TryGetValue("boxDiscountMode", out var rawBm) &&
                               !string.IsNullOrWhiteSpace(rawBm)
@@ -1089,6 +1108,7 @@ public partial class MainWindow
             AgentRegionBox? targetBox = existingSel;
             if (drawExtra && existingSel is not null && existingSel.HasRegion)
             {
+                SnapshotPrimaryDiscountBoxIfMissing(existingSel);
                 var peers = _currentResult.AgentRegions
                     .Where(b => b.AgentName.Equals(existingSel.AgentName, StringComparison.OrdinalIgnoreCase))
                     .ToList();

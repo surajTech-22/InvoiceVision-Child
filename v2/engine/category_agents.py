@@ -38,6 +38,7 @@ class InvoiceWorkContext:
     page_texts: List[str]
     qr_info: Dict[str, Any]
     client_gstin: str = ""
+    client_name: str = ""
     direction: str = "Auto"
     memory_db: Optional[Path] = None
     canonical: Dict[str, Any] = field(default_factory=dict)
@@ -371,6 +372,8 @@ def initialize_base_parse(ctx: InvoiceWorkContext) -> None:
         direction_hint=ctx.direction,
         qr_upi_meta=qr_upi,
         learned_rules=learned_rules,
+        known_client_name=ctx.client_name,
+        memory_db=str(ctx.memory_db or ""),
     )
 
 

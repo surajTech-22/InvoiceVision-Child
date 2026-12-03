@@ -140,11 +140,110 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _detect_word_boxes(img_path: Path, cache_dir: Optional[Path] = None) -> Tuple[int, int, List[Dict[str, Any]]]:
-    """Run RapidOCR box detection on CPU with on-disk SHA-256 JSON cache."""
+_RAPID_ORIENT_KEYWORDS = (
+    "invoice", "gst", "tax", "total", "amount", "hsn", "date", "cgst", "sgst", "igst",
+    "bill", "mrp", "qty", "rate", "rupees", "net", "payable", "pan", "irn", "credit",
+    "discount", "taxable", "particulars", "buyer", "seller", "supplier",
+)
+_RAPID_HDR_Y_TOKS = ("taxinvoice", "invoiceno", "billno", "gstin", "supplier", "registeredname", "buyer", "irn")
+_RAPID_FTR_Y_TOKS = ("amountinwords", "rupees", "netpayable", "grandtotal", "authorised", "authorized", "signature", "terms")
+
+
+def _run_rapid_boxes(im_bgr: Any) -> List[Dict[str, Any]]:
+    ocr = _get_rapid_ocr()
+    boxes_out: List[Dict[str, Any]] = []
+    if ocr is None or im_bgr is None or im_bgr.size == 0:
+        return boxes_out
+    ih, iw = im_bgr.shape[:2]
+    if ih <= 0 or iw <= 0:
+        return boxes_out
+    try:
+        det_img = im_bgr
+        max_dim = max(ih, iw)
+        if max_dim > 1600:
+            scale = 1600.0 / float(max_dim)
+            det_img = cv2.resize(im_bgr, (max(1, int(iw * scale)), max(1, int(ih * scale))), interpolation=cv2.INTER_AREA)
+        with _RAPID_OCR_LOCK:
+            res, _ = ocr(det_img)
+        if res:
+            dh, dw = det_img.shape[:2]
+            for item in res:
+                if not item or len(item) < 2:
+                    continue
+                poly, txt = item[0], str(item[1] or "").strip()
+                if not txt or not poly:
+                    continue
+                xs = [float(pt[0]) / max(1, dw) for pt in poly]
+                ys = [float(pt[1]) / max(1, dh) for pt in poly]
+                boxes_out.append({
+                    "x1": round(max(0.0, min(xs)), 4),
+                    "y1": round(max(0.0, min(ys)), 4),
+                    "x2": round(min(1.0, max(xs)), 4),
+                    "y2": round(min(1.0, max(ys)), 4),
+                    "text": txt,
+                })
+    except Exception:
+        return []
+    return boxes_out
+
+
+def _score_rapid_boxes(boxes: List[Dict[str, Any]]) -> Tuple[Tuple[int, int, int, int, int, int], int, int, int, float]:
+    """Score RapidOCR output to pick true upright orientation across 0/90/180/270."""
+    if not boxes:
+        return (0, 0, 0, 0, 0, 0), 0, 0, 0, 0.0
+    joined = " ".join(str(b.get("text") or "").lower() for b in boxes)
+    kw_hits = sum(1 for k in _RAPID_ORIENT_KEYWORDS if k in joined)
+    readable = 0
+    horiz = 0
+    hy: List[float] = []
+    fy: List[float] = []
+    for b in boxes:
+        txt = str(b.get("text") or "")
+        alnum = re.sub(r"[^A-Za-z0-9]", "", txt)
+        if len(alnum) >= 3 and (len(re.findall(r"[A-Za-z]", txt)) >= 2 or re.search(r"\d+\.\d{2}", txt)):
+            readable += 1
+        if (float(b["x2"]) - float(b["x1"])) > (float(b["y2"]) - float(b["y1"])) * 1.1:
+            horiz += 1
+        tn = alnum.lower()
+        cy = 0.5 * (float(b["y1"]) + float(b["y2"]))
+        is_h = any(t in tn for t in _RAPID_HDR_Y_TOKS)
+        is_f = any(t in tn for t in _RAPID_FTR_Y_TOKS)
+        if is_h and not is_f:
+            hy.append(cy)
+        elif is_f and not is_h:
+            fy.append(cy)
+    horiz_ratio = float(horiz) / float(max(1, len(boxes)))
+    upright_bonus = 0
+    if hy and fy:
+        hm, fm = sum(hy) / len(hy), sum(fy) / len(fy)
+        if hm < fm - 0.08:
+            upright_bonus = 3
+        elif hm > fm + 0.08:
+            upright_bonus = -3
+    elif hy:
+        upright_bonus = 1 if (sum(hy) / len(hy)) < 0.45 else -1
+    elif fy:
+        upright_bonus = 1 if (sum(fy) / len(fy)) > 0.55 else -1
+
+    score = (
+        1 if kw_hits >= 2 else 0,
+        upright_bonus if kw_hits >= 2 else 0,
+        1 if horiz_ratio >= 0.55 else 0,
+        kw_hits,
+        readable,
+        len(boxes),
+    )
+    return score, kw_hits, readable, upright_bonus, horiz_ratio
+
+
+def _detect_word_boxes_with_orient(
+    img_path: Path,
+    cache_dir: Optional[Path] = None,
+) -> Tuple[int, int, List[Dict[str, Any]], str]:
+    """Run orientation-aware RapidOCR box detection on CPU with v2 on-disk SHA-256 JSON cache."""
     img = cv2.imread(str(img_path))
     if img is None or img.size == 0:
-        return 0, 0, []
+        return 0, 0, [], "0"
     h, w = img.shape[:2]
 
     cache_file: Optional[Path] = None
@@ -155,47 +254,69 @@ def _detect_word_boxes(img_path: Path, cache_dir: Optional[Path] = None) -> Tupl
             cache_file = box_cache / f"{_sha256_file(img_path)}.json"
             if cache_file.is_file():
                 cached = json.loads(cache_file.read_text(encoding="utf-8"))
-                return int(cached.get("w") or w), int(cached.get("h") or h), list(cached.get("boxes") or [])
+                if int(cached.get("v") or 0) == 2 and cached.get("boxes"):
+                    return (
+                        int(cached.get("w") or w),
+                        int(cached.get("h") or h),
+                        list(cached.get("boxes") or []),
+                        str(cached.get("orient") or "0"),
+                    )
         except Exception:
             cache_file = None
 
-    ocr = _get_rapid_ocr()
-    boxes_out: List[Dict[str, Any]] = []
-    if ocr is not None and h > 0 and w > 0:
-        try:
-            det_img = img
-            max_dim = max(h, w)
-            if max_dim > 1600:
-                scale = 1600.0 / float(max_dim)
-                det_img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
-            with _RAPID_OCR_LOCK:
-                res, _ = ocr(det_img)
-            if res:
-                dh, dw = det_img.shape[:2]
-                for item in res:
-                    if not item or len(item) < 2:
-                        continue
-                    poly, txt = item[0], str(item[1] or "").strip()
-                    if not txt or not poly:
-                        continue
-                    xs = [float(pt[0]) / max(1, dw) for pt in poly]
-                    ys = [float(pt[1]) / max(1, dh) for pt in poly]
-                    boxes_out.append({
-                        "x1": round(max(0.0, min(xs)), 4),
-                        "y1": round(max(0.0, min(ys)), 4),
-                        "x2": round(min(1.0, max(xs)), 4),
-                        "y2": round(min(1.0, max(ys)), 4),
-                        "text": txt,
-                    })
-        except Exception:
-            boxes_out = []
+    b0 = _run_rapid_boxes(img)
+    sc0, kw0, read0, up0, hr0 = _score_rapid_boxes(b0)
+    best_orient = "0"
+    best_boxes = b0
+    best_score = sc0
+
+    if not (kw0 >= 3 and read0 >= 20 and up0 >= 0 and hr0 >= 0.55):
+        for cand_orient, rot_code in (
+            ("180", cv2.ROTATE_180),
+            ("90_ccw", cv2.ROTATE_90_CLOCKWISE),
+            ("90_cw", cv2.ROTATE_90_COUNTERCLOCKWISE),
+        ):
+            rot_im = cv2.rotate(img, rot_code)
+            bc = _run_rapid_boxes(rot_im)
+            scc, _, _, _, _ = _score_rapid_boxes(bc)
+            if scc > best_score:
+                best_score = scc
+                best_orient = cand_orient
+                best_boxes = bc
+
+    if best_orient != "0" and best_boxes:
+        mapped_boxes: List[Dict[str, Any]] = []
+        for b in best_boxes:
+            x1, y1, x2, y2 = _reading_box_to_image(float(b["x1"]), float(b["y1"]), float(b["x2"]), float(b["y2"]), best_orient)
+            mapped_boxes.append({
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "text": b["text"],
+            })
+        boxes_out = mapped_boxes
+    else:
+        boxes_out = best_boxes
 
     if cache_file is not None and boxes_out:
         try:
-            cache_file.write_text(json.dumps({"w": w, "h": h, "boxes": boxes_out}), encoding="utf-8")
+            cache_file.write_text(
+                json.dumps({"v": 2, "w": w, "h": h, "orient": best_orient, "boxes": boxes_out}),
+                encoding="utf-8",
+            )
         except Exception:
             pass
+    return w, h, boxes_out, best_orient
+
+
+def _detect_word_boxes(img_path: Path, cache_dir: Optional[Path] = None) -> Tuple[int, int, List[Dict[str, Any]]]:
+    """Run orientation-aware RapidOCR box detection on CPU with on-disk SHA-256 JSON cache."""
+    w, h, boxes_out, _ = _detect_word_boxes_with_orient(img_path, cache_dir=cache_dir)
     return w, h, boxes_out
+
+
+_detect_word_boxes._is_default_detect_word_boxes = True  # type: ignore[attr-defined]
 
 
 def _detect_qr_box(img_path: Path) -> Optional[Tuple[float, float, float, float]]:
@@ -273,7 +394,7 @@ def _locate_qr_authority_text_box(
     canonical: Dict[str, Any],
 ) -> Optional[Tuple[float, float, float, float]]:
     """Fallback reading-coord box around printed IRN / Ack No / Ack Date when QR barcode pixels fail."""
-    irn = str(canonical.get("irn") or "").strip().lower()
+    irn = re.sub(r"[^0-9a-z]", "", str(canonical.get("irn") or "").strip().lower())
     ack_no = str(canonical.get("ackNo") or "").strip()
     r_boxes = pg.get("readingBoxes") or []
     hits: List[Dict[str, Any]] = []
@@ -290,15 +411,42 @@ def _locate_qr_authority_text_box(
             or "einvdt" in tn
             or "irndate" in tn
             or "einvoice" in tn
-            or (len(irn) >= 24 and (irn[:14] in tn or irn[-14:] in tn))
+            or "invoicereferenceno" in tn
+            or "invoicerefno" in tn
+            or (len(irn) >= 20 and (irn[:12] in tn or irn[-12:] in tn))
             or (len(ack_no) >= 10 and ack_no in tn)
         )
-        if is_hit and not any(k in low for k in ("irn no: na", "irn: na")):
+        if is_hit and not any(k in low for k in ("irn no: na", "irn: na", "irn no: -", "irn: -")):
             hits.append(rb)
     if not hits:
         return None
-    hits = _cluster_filter(hits, max_v_gap=0.06, max_u_gap=0.45)
-    return _union_reading_boxes(hits, pad_u=0.008, pad_v=0.005)
+    # Pull in adjacent value boxes on the same line (full IRN hex / Ack number / date)
+    expanded: List[Dict[str, Any]] = list(hits)
+    seen_ids = {id(b) for b in expanded}
+    for hb in list(hits):
+        for rb in r_boxes:
+            if id(rb) in seen_ids or rb["v1"] > 0.85:
+                continue
+            if abs(rb["vc"] - hb["vc"]) <= 0.024 and (hb["u1"] - 0.04) <= rb["u1"] <= (hb["u1"] + 0.65):
+                if not any(rj in rb["norm"] for rj in ("billto", "shipto", "buyersstate", "sellersstate", "itemname", "hsnsac")):
+                    expanded.append(rb)
+                    seen_ids.add(id(rb))
+    # Pull in wrapped multi-line hex continuation rows right below an IRN label/value box
+    for hb in list(expanded):
+        if "irn" not in hb["norm"] and len(re.findall(r"[0-9a-f]", hb["norm"])) < 10:
+            continue
+        for rb in r_boxes:
+            if id(rb) in seen_ids or rb["v1"] > 0.85:
+                continue
+            gap_v = rb["v1"] - hb["v2"]
+            if 0.0 <= gap_v <= 0.032 and abs(rb["u1"] - hb["u1"]) <= 0.30:
+                rn = rb["norm"]
+                hex_like = bool(re.fullmatch(r"[0-9a-z]{6,64}", rn)) and bool(re.search(r"[0-9]", rn))
+                if hex_like and not any(rj in rn for rj in ("gstin", "fssai", "pan", "billno", "invoiceno", "billdate")):
+                    expanded.append(rb)
+                    seen_ids.add(id(rb))
+    expanded = _cluster_filter(expanded, max_v_gap=0.06, max_u_gap=0.55)
+    return _union_reading_boxes(expanded, pad_u=0.008, pad_v=0.005)
 
 
 def _norm_alnum(text: str) -> str:
@@ -1226,10 +1374,13 @@ def build_document_line_index(
     for p_idx, raw_p in enumerate(image_paths or []):
         p_path = Path(raw_p) if raw_p else None
         raw_boxes: List[Dict[str, Any]] = []
-        img_w, img_h = 0, 0
+        img_w, img_h, det_orient = 0, 0, "0"
         if p_path is not None and p_path.is_file():
-            img_w, img_h, raw_boxes = _detect_word_boxes(p_path, cache_dir=cache_dir)
-        orient = _detect_reading_orientation(raw_boxes, canon)
+            if getattr(_detect_word_boxes, "_is_default_detect_word_boxes", False):
+                img_w, img_h, raw_boxes, det_orient = _detect_word_boxes_with_orient(p_path, cache_dir=cache_dir)
+            else:
+                img_w, img_h, raw_boxes = _detect_word_boxes(p_path, cache_dir=cache_dir)
+        orient = det_orient if det_orient != "0" else _detect_reading_orientation(raw_boxes, canon)
         orient_deg = _orient_deg(orient)
         r_boxes = _to_reading_boxes(raw_boxes, orient)
         lines = _cluster_boxes_into_lines(r_boxes)
@@ -1248,6 +1399,7 @@ def build_document_line_index(
             "width": img_w,
             "height": img_h,
             "orient": orient,
+            "lockedOrient": det_orient if det_orient != "0" else "",
             "detectedOrientationDeg": orient_deg,
             "rawBoxes": raw_boxes,
             "readingBoxes": r_boxes,
@@ -1269,7 +1421,8 @@ def _reorient_document_index(doc_index: Dict[str, Any], canonical: Dict[str, Any
     refined: List[Dict[str, Any]] = []
     for pg in (doc_index.get("pages") or []):
         raw_boxes = pg.get("rawBoxes") or []
-        orient = _detect_reading_orientation(raw_boxes, canonical)
+        locked_o = str(pg.get("lockedOrient") or "")
+        orient = locked_o if locked_o else _detect_reading_orientation(raw_boxes, canonical)
         orient_deg = _orient_deg(orient)
         if orient == pg.get("orient") and pg.get("readingBoxes") is not None:
             r_boxes = pg["readingBoxes"]
@@ -1943,7 +2096,7 @@ def locate_agent_regions_from_agents(
 
         if ag == "qr_authority":
             best_p, best_uv, best_conf = 0, None, 0.0
-            has_irn = bool(qr_info.get("einvoice") or canonical.get("irn"))
+            has_irn = bool(qr_info.get("einvoice") or canonical.get("irn") or canonical.get("ackNo") or canonical.get("ackDate"))
             if has_irn:
                 for pg in pages_idx:
                     p_path = Path(pg["imagePath"]) if pg.get("imagePath") else None
@@ -2306,7 +2459,7 @@ def locate_agent_regions(
         or canonical.get("ackNo")
         or canonical.get("ackDate")
         or any(
-            any(tok in rb["norm"] for tok in ("irn", "ackno", "ackdate", "ackdt", "einvdt"))
+            any(tok in rb["norm"] for tok in ("irn", "ackno", "ackdate", "ackdt", "einvdt", "invoicereferenceno"))
             and not any(k in rb["low"] for k in ("irn no: na", "irn: na"))
             for pg_c in pages_idx
             for rb in (pg_c.get("readingBoxes") or [])
@@ -3055,7 +3208,8 @@ def _summarize_agent(ag: str, canonical: Dict[str, Any], audit: Dict[str, Any], 
     if props.get("detected") == "true" or irn_s or ack_s or ack_dt:
         parts_qr = []
         if irn_s:
-            parts_qr.append(f"IRN {irn_s[:12]}...")
+            is_exact_irn = bool(re.fullmatch(r"[0-9a-f]{64}", irn_s.lower()))
+            parts_qr.append(f"IRN {irn_s[:12]}..." if is_exact_irn else f"IRN (OCR {len(irn_s)}/64) {irn_s[:12]}...")
         elif props.get("detected") == "true":
             parts_qr.append("NIC QR Detected")
         if ack_s:

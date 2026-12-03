@@ -517,8 +517,12 @@ def record_supplier_learning(
             final_incl = 0
         elif clean_basis.lower() == "inclusive":
             final_incl = 1
+        elif tax_inclusive_hint:
+            final_incl = 1
+        elif prev_basis.lower() == "inclusive" and prev_incl:
+            final_incl = 1
         else:
-            final_incl = 1 if (tax_inclusive_hint or prev_incl) else 0
+            final_incl = 0
         final_addr = clean_addr or prev_addr
         final_pan = clean_pan if len(clean_pan) == 10 else (prev_pan or norm_gstin[2:12])
         final_basis = clean_basis or prev_basis
@@ -837,15 +841,125 @@ def _apply_client_supplier_rules(
     return changed
 
 
-def _refresh_canonical_after_memory(canon: Dict[str, Any], client_norm: str) -> None:
+def resolve_upi_remaining_tax_gap(
+    canon: Dict[str, Any],
+    qr_upi_meta: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Resolve 1-2 uncovered item rows when decoded UPI QR gstBrkUp provides exact invoice GST total."""
+    meta_c = canon.get("_meta") if isinstance(canon.get("_meta"), dict) else {}
+    eff_upi = qr_upi_meta if isinstance(qr_upi_meta, dict) else (meta_c.get("qr_upi_meta") if isinstance(meta_c.get("qr_upi_meta"), dict) else None)
+    if not eff_upi:
+        return False
+    upi_cg = round(float(eff_upi.get("cgst") or 0.0), 2)
+    upi_sg = round(float(eff_upi.get("sgst") or 0.0), 2)
+    upi_ig = round(float(eff_upi.get("igst") or 0.0), 2)
+    upi_tax = round(upi_cg + upi_sg + upi_ig, 2)
+    if upi_tax <= 0.50:
+        return False
+
+    rows = canon.get("rows") or []
+    if not rows:
+        return False
+    unresolved = [
+        r for r in rows
+        if isinstance(r, dict)
+        and not bool(r.get("_explicit_zero_rate"))
+        and not bool(r.get("lockGstRate"))
+        and str(r.get("gstRateSource") or "").strip() != "explicit_zero"
+        and float(r.get("gstRate") or 0.0) == 0.0
+        and (float(r.get("lineTotal") or 0.0) > 0.0 or float(r.get("taxable") or 0.0) > 0.0)
+    ]
+    if not (1 <= len(unresolved) <= 2):
+        return False
+
+    known_tax = round(
+        sum(float(r.get("cgst") or 0.0) + float(r.get("sgst") or 0.0) + float(r.get("igst") or 0.0) for r in rows if r not in unresolved),
+        2,
+    )
+    rem_tax = round(upi_tax - known_tax, 2)
+    if rem_tax <= 0.25:
+        return False
+
+    is_incl = str(canon.get("taxBasis") or "").strip().lower() == "inclusive"
+    is_inter = (
+        upi_ig > 0.0 and upi_cg == 0.0 and upi_sg == 0.0
+    ) or (
+        float(canon.get("igstTotal") or 0.0) > 0.0
+        and float(canon.get("cgstTotal") or 0.0) == 0.0
+        and float(canon.get("sgstTotal") or 0.0) == 0.0
+    )
+
+    slabs = (0.0, 5.0, 12.0, 18.0, 28.0)
+
+    def _calc_row(rw: Dict[str, Any], rt: float) -> Tuple[float, float, float]:
+        if is_incl:
+            base_lt = float(rw.get("lineTotal") or rw.get("taxable") or 0.0)
+            tx_v = round(base_lt / (1.0 + rt / 100.0), 2) if rt > 0 else round(base_lt, 2)
+            return tx_v, round(base_lt - tx_v, 2), round(base_lt, 2)
+        base_tx = float(rw.get("taxable") or rw.get("lineTotal") or 0.0)
+        tax_v = round(base_tx * rt / 100.0, 2) if rt > 0 else 0.0
+        return round(base_tx, 2), tax_v, round(base_tx + tax_v, 2)
+
+    from itertools import product
+
+    candidates: List[Tuple[float, Tuple[float, ...], List[Tuple[float, float, float]]]] = []
+    for combo in product(slabs, repeat=len(unresolved)):
+        calcs = [_calc_row(rw, rt) for rw, rt in zip(unresolved, combo)]
+        tot_t = round(sum(c[1] for c in calcs), 2)
+        err = abs(tot_t - rem_tax)
+        if err <= 1.00:
+            candidates.append((err, combo, calcs))
+    if not candidates:
+        return False
+    candidates.sort(key=lambda x: x[0])
+    best_err, best_combo, best_calcs = candidates[0]
+    if len(candidates) > 1 and not (best_err <= 0.25 and candidates[1][0] > best_err + 0.50):
+        return False
+
+    for rw, rt, (tx_v, tax_v, lt_v) in zip(unresolved, best_combo, best_calcs):
+        rw["gstRate"] = rt
+        rw["gstRateSource"] = "upi_qr_gap_solver"
+        rw["taxable"] = tx_v
+        if is_inter:
+            rw["igst"] = tax_v
+            rw["cgst"] = 0.0
+            rw["sgst"] = 0.0
+        else:
+            half = round(tx_v * rt / 200.0, 2) if rt > 0 else 0.0
+            rw["cgst"] = half
+            rw["sgst"] = half
+            rw["igst"] = 0.0
+        rw["lineTotal"] = lt_v
+
+    canon["taxableTotal"] = round(sum(float(r.get("taxable") or 0.0) for r in rows), 2)
+    r_cg = round(sum(float(r.get("cgst") or 0.0) for r in rows), 2)
+    r_sg = round(sum(float(r.get("sgst") or 0.0) for r in rows), 2)
+    r_ig = round(sum(float(r.get("igst") or 0.0) for r in rows), 2)
+    if abs((r_cg + r_sg + r_ig) - upi_tax) <= 1.00:
+        canon["cgstTotal"] = r_cg
+        canon["sgstTotal"] = r_sg
+        canon["igstTotal"] = r_ig
+    return True
+
+
+def _refresh_canonical_after_memory(canon: Dict[str, Any], client_norm: str, known_client_name: str = "") -> None:
     from gst_parser import normalize_canonical_dict  # local import avoids circular startup
 
-    raw_text = str(canon.pop("_rawText", "") or "")
+    meta_c = canon.get("_meta") if isinstance(canon.get("_meta"), dict) else {}
+    raw_text = str(canon.pop("_rawText", "") or meta_c.get("raw_text") or "")
+    qr_upi = meta_c.get("qr_upi_meta") if isinstance(meta_c.get("qr_upi_meta"), dict) else None
+    eff_cname = known_client_name or str(meta_c.get("known_client_name") or "")
     canon.pop("_audit", None)
-    refreshed = normalize_canonical_dict(canon, raw_text=raw_text, known_client_gstin=client_norm)
+    refreshed = normalize_canonical_dict(
+        canon,
+        raw_text=raw_text,
+        qr_upi_meta=qr_upi,
+        known_client_gstin=client_norm,
+        known_client_name=eff_cname,
+    )
     canon.clear()
     canon.update(refreshed)
-    canon["_audit"] = audit_invoice_math(canon, known_client_gstin=client_norm)
+    canon["_audit"] = audit_invoice_math(canon, known_client_gstin=client_norm, known_client_name=eff_cname, qr_upi_meta=qr_upi)
 
 
 def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str = "") -> Dict[str, Any]:
@@ -971,7 +1085,15 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
         for r in rows_mem
     )
     tax_basis_s = str(canon.get("taxBasis") or "").strip().lower()
-    if tax_basis_s == "exclusive":
+    has_excl_row_proof = any(
+        float(r.get("quantity") or 0.0) > 0.0
+        and float(r.get("rate") or 0.0) > 0.0
+        and float(r.get("taxable") or 0.0) > 0.0
+        and abs((float(r.get("quantity") or 0.0) * float(r.get("rate") or 0.0) - float(r.get("discount") or 0.0)) - float(r.get("taxable") or 0.0)) <= max(1.0, float(r.get("taxable") or 0.0) * 0.015)
+        and float(r.get("lineTotal") or 0.0) > float(r.get("taxable") or 0.0) + 0.10
+        for r in rows_mem
+    )
+    if tax_basis_s == "exclusive" or has_excl_row_proof:
         is_incl_doc = False
     elif tax_basis_s == "inclusive":
         is_incl_doc = True
@@ -985,45 +1107,59 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
     for row in rows_mem:
         tx = float(row.get("taxable") or 0.0)
         cur_rate = float(row.get("gstRate") or 0.0)
+        cur_src = str(row.get("gstRateSource") or "").strip()
         if (
             bool(row.get("_explicit_zero_rate"))
             or bool(row.get("lockGstRate"))
-            or str(row.get("gstRateSource") or "").strip() == "explicit_zero"
+            or cur_src == "explicit_zero"
         ):
             continue
-        if tx <= 0.0 or (cur_rate > 0.0 and _is_valid_gst_rate(cur_rate)):
+        can_override_fallback = (cur_src == "slab_fallback")
+        if tx <= 0.0 or (cur_rate > 0.0 and _is_valid_gst_rate(cur_rate) and not can_override_fallback):
             continue
         learned_rate = _find_learned_hsn_rate(hsn_map, str(row.get("hsnSac") or ""))
-        if learned_rate is None:
+        if learned_rate is None or (can_override_fallback and abs(learned_rate - cur_rate) <= 0.01):
             continue
         row["gstRate"] = learned_rate
         row["gstRateSource"] = "supplier_memory"
         hsn_hits += 1
         changed = True
-        if learned_rate > 0.0 and float(row.get("cgst") or 0.0) == 0.0 and float(row.get("sgst") or 0.0) == 0.0 and float(row.get("igst") or 0.0) == 0.0:
+        has_row_tax = (float(row.get("cgst") or 0.0) + float(row.get("sgst") or 0.0) + float(row.get("igst") or 0.0)) > 0.0
+        if learned_rate > 0.0 and (not has_row_tax or can_override_fallback):
             if is_incl_doc:
                 lt_v = float(row.get("lineTotal") or tx)
                 tx_new = round(lt_v / (1.0 + learned_rate / 100.0), 2)
                 row["taxable"] = tx_new
                 if is_interstate:
                     row["igst"] = round(lt_v - tx_new, 2)
+                    row["cgst"] = 0.0
+                    row["sgst"] = 0.0
                 else:
                     half = round(tx_new * learned_rate / 200.0, 2)
                     row["cgst"] = half
                     row["sgst"] = half
+                    row["igst"] = 0.0
                 row["lineTotal"] = round(lt_v, 2)
             elif is_interstate:
                 igst = round(tx * learned_rate / 100.0, 2)
                 row["igst"] = igst
+                row["cgst"] = 0.0
+                row["sgst"] = 0.0
                 row["lineTotal"] = round(tx + igst, 2)
             else:
                 half = round(tx * learned_rate / 200.0, 2)
                 row["cgst"] = half
                 row["sgst"] = half
+                row["igst"] = 0.0
                 row["lineTotal"] = round(tx + 2.0 * half, 2)
 
     if hsn_hits > 0:
+        canon["taxableTotal"] = round(sum(float(r.get("taxable") or 0.0) for r in rows_mem), 2)
         meta["appliedRules"].append(f"Applied learned HSN->GST rate on {hsn_hits} row(s)")
+
+    if resolve_upi_remaining_tax_gap(canon):
+        meta["appliedRules"].append("Resolved remaining 0% row(s) against UPI QR GST breakdown")
+        changed = True
 
     if _apply_client_supplier_rules(canon, db_path, seller_gstin, client_norm, meta):
         changed = True

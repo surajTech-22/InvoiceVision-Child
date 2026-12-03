@@ -56,7 +56,7 @@ from hybrid_merger import (
 from preprocess import configure_isolated_paddlex, crop_footer_strip, crop_vertical_band, orient_image_upright, preprocess_pages_p2, render_input_to_images
 from qr_decode import decode_qr_from_image
 from region_locator import build_document_line_index, locate_agent_regions
-from supplier_memory import apply_supplier_memory
+from supplier_memory import apply_supplier_memory, resolve_upi_remaining_tax_gap
 
 LIGHTON_PROMPT = "Extract all text and tables from this invoice accurately."
 
@@ -80,6 +80,7 @@ class BatchJob:
     work_dir: Path
     mode: str = "auto"
     client_gstin: str = ""
+    client_name: str = ""
     direction: str = "Auto"
     memory_db: Optional[Path] = None
     cached_ocr_json: Optional[Path] = None
@@ -891,6 +892,7 @@ class ManagerAgent:
                             known_client_gstin=job.client_gstin,
                             direction_hint=job.direction,
                             qr_upi_meta=qr_info_pre.get("upi_meta"),
+                            known_client_name=job.client_name,
                             memory_db=str(job.memory_db or ""),
                         )
                         pre_audit = (pre_canon or {}).get("_audit") or audit_invoice_math(
@@ -899,6 +901,8 @@ class ManagerAgent:
                             qr_einvoice=qr_info_pre.get("einvoice"),
                             known_client_gstin=job.client_gstin,
                             direction_hint=job.direction,
+                            known_client_name=job.client_name,
+                            qr_upi_meta=qr_info_pre.get("upi_meta"),
                         )
                         if (
                             isinstance(pre_canon, dict)
@@ -907,16 +911,17 @@ class ManagerAgent:
                             and Path(str(job.memory_db)).is_file()
                         ):
                             try:
-                                from supplier_memory import apply_supplier_memory
-
                                 mem_meta_pre = apply_supplier_memory(pre_canon, str(job.memory_db), client_gstin=job.client_gstin)
-                                if mem_meta_pre.get("appliedRules"):
+                                solved_upi = resolve_upi_remaining_tax_gap(pre_canon, qr_upi_meta=qr_info_pre.get("upi_meta"))
+                                if mem_meta_pre.get("appliedRules") or solved_upi:
                                     pre_audit = audit_invoice_math(
                                         pre_canon,
                                         raw_text=combined_str,
                                         qr_einvoice=qr_info_pre.get("einvoice"),
                                         known_client_gstin=job.client_gstin,
                                         direction_hint=job.direction,
+                                        known_client_name=job.client_name,
+                                        qr_upi_meta=qr_info_pre.get("upi_meta"),
                                     )
                             except Exception:
                                 pass
@@ -1068,6 +1073,7 @@ class ManagerAgent:
                     page_texts=pkt["page_texts"],
                     qr_info=pkt["qr_info"],
                     client_gstin=job.client_gstin,
+                    client_name=job.client_name,
                     direction=job.direction,
                     memory_db=job.memory_db,
                     document_index=pkt.get("document_index"),
@@ -1082,6 +1088,10 @@ class ManagerAgent:
                     ctx.raw_ocr_text,
                     (ctx.qr_info or {}).get("einvoice"),
                     qr_upi_meta=(ctx.qr_info or {}).get("upi_meta"),
+                    known_client_gstin=job.client_gstin,
+                    direction_hint=job.direction,
+                    known_client_name=job.client_name,
+                    memory_db=str(job.memory_db or ""),
                 )
                 pkt["ctx"] = ctx
                 pkt["categories"] = categories
@@ -1265,7 +1275,16 @@ class ManagerAgent:
                         is_trunc = False
                         initialize_base_parse(ctx)
                         self._run_category_wave(ctx, categories)
-                        ctx.canonical = normalize_canonical_dict(ctx.canonical, ctx.raw_ocr_text, qr_einv, qr_upi_meta=qr_upi)
+                        ctx.canonical = normalize_canonical_dict(
+                            ctx.canonical,
+                            ctx.raw_ocr_text,
+                            qr_einv,
+                            qr_upi_meta=qr_upi,
+                            known_client_gstin=job.client_gstin,
+                            direction_hint=job.direction,
+                            known_client_name=job.client_name,
+                            memory_db=str(job.memory_db or ""),
+                        )
                         audit, audit_children = run_parallel_category_audits(
                             ctx.canonical,
                             categories,
@@ -1322,6 +1341,8 @@ class ManagerAgent:
                             known_client_gstin=job.client_gstin,
                             direction_hint=job.direction,
                             qr_upi_meta=qr_upi,
+                            known_client_name=job.client_name,
+                            memory_db=str(job.memory_db or ""),
                         )
                         strip_tot = float(np_canon.get("invoiceTotal") or 0.0)
                         target_whole = int(round(amt_w))
@@ -1341,7 +1362,16 @@ class ManagerAgent:
                             ctx.canonical["invoiceTotal"] = round(strip_tot, 2)
                             ctx.canonical["roundOff"] = round(strip_tot - (tx_v + cg_v + sg_v + ig_v + cs_v - cn_v), 2)
                             ctx.raw_ocr_text = (ctx.raw_ocr_text or "") + "\n\n<!-- NET PAYABLE VERIFY -->\n" + np_txt.strip()
-                            ctx.canonical = normalize_canonical_dict(ctx.canonical, ctx.raw_ocr_text, qr_einv, qr_upi_meta=qr_upi)
+                            ctx.canonical = normalize_canonical_dict(
+                                ctx.canonical,
+                                ctx.raw_ocr_text,
+                                qr_einv,
+                                qr_upi_meta=qr_upi,
+                                known_client_gstin=job.client_gstin,
+                                direction_hint=job.direction,
+                                known_client_name=job.client_name,
+                                memory_db=str(job.memory_db or ""),
+                            )
                             audit, audit_children = run_parallel_category_audits(
                                 ctx.canonical,
                                 categories,
@@ -1379,7 +1409,16 @@ class ManagerAgent:
                         for target_agent, d_payload in directives.items():
                             self.bus.publish("auditor_agent", target_agent, "correction_directive", ctx.invoice_id, d_payload, pass_no=2)
                         self._run_category_wave(ctx, list(directives.keys()), directives=directives)
-                        ctx.canonical = normalize_canonical_dict(ctx.canonical, ctx.raw_ocr_text, qr_einv, qr_upi_meta=qr_upi)
+                        ctx.canonical = normalize_canonical_dict(
+                            ctx.canonical,
+                            ctx.raw_ocr_text,
+                            qr_einv,
+                            qr_upi_meta=qr_upi,
+                            known_client_gstin=job.client_gstin,
+                            direction_hint=job.direction,
+                            known_client_name=job.client_name,
+                            memory_db=str(job.memory_db or ""),
+                        )
                         # Re-audit only the affected categories in parallel and merge into the 1:1 audit children list
                         re_cats = [c for c in categories if c in directives] or list(directives.keys())
                         new_audit, updated_children = run_parallel_category_audits(
@@ -1430,19 +1469,24 @@ class ManagerAgent:
             self.tracker.transition(job.invoice_id, "FINAL_HANDOFF")
             canon = dict(ctx.canonical)
             canon.pop("_audit", None)
+            qr_upi_h = (pkt.get("qr_info") or {}).get("upi_meta")
             enforce_post_extraction_ground_rules(
                 canon,
                 raw_text=ctx.raw_ocr_text or "",
                 known_client_gstin=job.client_gstin,
                 direction_hint=job.direction,
+                known_client_name=job.client_name,
                 memory_db=str(job.memory_db or ""),
             )
+            resolve_upi_remaining_tax_gap(canon, qr_upi_meta=qr_upi_h)
             audit = audit_invoice_math(
                 canon,
                 raw_text=ctx.raw_ocr_text or "",
                 qr_einvoice=(pkt.get("qr_info") or {}).get("einvoice"),
                 known_client_gstin=job.client_gstin,
                 direction_hint=job.direction,
+                known_client_name=job.client_name,
+                qr_upi_meta=qr_upi_h,
             )
             canon.pop("_audit", None)
             raw_tables = list(canon.pop("rawTablesHtml", []) or [])
@@ -1995,6 +2039,7 @@ def serve_warm_daemon(
                     work_dir=Path(req["workDir"]),
                     mode=str(req.get("mode") or "auto"),
                     client_gstin=str(req.get("clientGstin") or ""),
+                    client_name=str(req.get("clientName") or ""),
                     direction=str(req.get("direction") or "Auto"),
                     memory_db=Path(req["memoryDb"]) if req.get("memoryDb") else None,
                     cached_ocr_json=Path(req["cachedOcrJson"]) if req.get("cachedOcrJson") else None,

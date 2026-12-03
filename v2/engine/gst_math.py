@@ -559,11 +559,24 @@ def enforce_post_extraction_ground_rules(
             seller["name"] = ind_s
             repairs.append(f"Rule2: recovered seller.name '{ind_s}' from independent masthead/signature")
 
-    # Recover buyer.name from client_names when buyer.gstin == Client GSTIN and buyer.name is blank/junk
-    if cg_ok and not is_sales and buyer.get("gstin") == cg and not str(buyer.get("name") or "").strip():
-        if client_names:
-            buyer["name"] = client_names[0]
+    # Recover/normalize buyer.name from known client name when buyer.gstin == Client GSTIN
+    if cg_ok and not is_sales and buyer.get("gstin") == cg and client_names:
+        cur_bname = str(buyer.get("name") or "").strip()
+        target_cname = client_names[0]
+        if not cur_bname:
+            buyer["name"] = target_cname
             repairs.append(f"Rule2: filled client buyer.name '{buyer['name']}'")
+        elif known_client_name and known_client_name.strip():
+            kc = known_client_name.strip()
+            b_comp = re.sub(r"[^a-z0-9]", "", cur_bname.lower())
+            k_comp = re.sub(r"[^a-z0-9]", "", kc.lower())
+            if b_comp != k_comp:
+                sim = difflib.SequenceMatcher(None, b_comp, k_comp).ratio() if (b_comp and k_comp) else 0.0
+                b_toks = {t for t in re.findall(r"[a-z0-9]{3,}", cur_bname.lower())}
+                k_toks = {t for t in re.findall(r"[a-z0-9]{3,}", kc.lower())}
+                if names_match_client(cur_bname, [kc]) or sim >= 0.50 or bool(b_toks & k_toks):
+                    buyer["name"] = kc
+                    repairs.append(f"Rule2: normalized client buyer.name '{cur_bname}' -> '{kc}'")
 
     # Keep Seller/Buyer PAN synchronized with validated 15-char GSTINs and never leak Seller PAN onto URP Buyer
     if is_valid_gstin(seller.get("gstin")):
@@ -958,6 +971,7 @@ def audit_invoice_math(
     known_client_gstin: str = "",
     direction_hint: str = "Auto",
     known_client_name: str = "",
+    qr_upi_meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     rows: List[Dict[str, Any]] = inv.get("rows") or []
     meta = inv.get("_meta") if isinstance(inv.get("_meta"), dict) else {}
@@ -1148,6 +1162,15 @@ def audit_invoice_math(
         qtot = float(qr_einvoice.get("TotInvVal") or 0.0)
         if qtot > 0 and invoice_total > 0 and abs(qtot - invoice_total) > 1.05:
             blocking_issues.append(f"e-Invoice QR total ({qtot:.2f}) mismatches Invoice Total ({invoice_total:.2f}).")
+    eff_upi_meta = qr_upi_meta if isinstance(qr_upi_meta, dict) else (meta.get("qr_upi_meta") if isinstance(meta.get("qr_upi_meta"), dict) else None)
+    if eff_upi_meta:
+        upi_tax = round2(
+            float(eff_upi_meta.get("cgst") or 0.0)
+            + float(eff_upi_meta.get("sgst") or 0.0)
+            + float(eff_upi_meta.get("igst") or 0.0)
+        )
+        if upi_tax > 0.50 and abs(eff_tax - upi_tax) > max(2.0, upi_tax * 0.02):
+            blocking_issues.append(f"Extracted GST ({eff_tax:.2f}) mismatches UPI QR GST breakdown ({upi_tax:.2f}).")
 
     seller_obj = inv.get("seller") or {}
     buyer_obj = inv.get("buyer") or {}
