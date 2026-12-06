@@ -74,6 +74,7 @@ def _attach_kill_on_close_job(pid: int) -> Optional[int]:
 import requests
 import cv2
 from gst_math import (
+    _party_similarity,
     audit_invoice_math,
     clean_party_name_candidate,
     enforce_post_extraction_ground_rules,
@@ -2685,6 +2686,7 @@ def apply_targeted_region_reocr_to_worker_payload(
         new_raw = raw_orig
         corrections: List[str] = []
         regions_ran: List[str] = []
+        confirmed_suspects: set[str] = set()
         prep_dir = Path(work_dir) / "preprocessed"
         xv_s1 = base_audit.get("cross_verification") or {}
         suspect_low = {str(s).lower() for s in (xv_s1.get("suspectFields") or [])}
@@ -2710,6 +2712,27 @@ def apply_targeted_region_reocr_to_worker_payload(
                 h_inv = str(h_obj.get("invoiceNumber") or "").strip()
                 h_dt = normalize_date(str(h_obj.get("invoiceDate") or ""))
                 h_pos = str(h_obj.get("placeOfSupply") or "").strip()
+
+                base_inv_norm = re.sub(r"[^A-Z0-9]", "", str(base_canon.get("invoiceNumber") or "").upper())
+                h_inv_norm = re.sub(r"[^A-Z0-9]", "", h_inv.upper())
+                if base_inv_norm and h_inv_norm and (base_inv_norm == h_inv_norm):
+                    confirmed_suspects.add("invoicenumber")
+                base_dt = str(base_canon.get("invoiceDate") or "").strip()
+                if h_dt and base_dt and h_dt == base_dt:
+                    confirmed_suspects.add("invoicedate")
+
+                base_sg = re.sub(r"[^A-Z0-9]", "", str((base_canon.get("seller") or {}).get("gstin") or "").upper())
+                base_bg = re.sub(r"[^A-Z0-9]", "", str((base_canon.get("buyer") or {}).get("gstin") or "").upper())
+                base_sname = str((base_canon.get("seller") or {}).get("name") or "").strip()
+                base_bname = str((base_canon.get("buyer") or {}).get("name") or "").strip()
+                if sg_ok and base_sg and h_sg == base_sg:
+                    confirmed_suspects.add("seller.gstin")
+                if bg_ok and base_bg and h_bg == base_bg:
+                    confirmed_suspects.add("buyer.gstin")
+                if h_sname and not is_suspicious_party_name(h_sname)[0] and base_sname and _party_similarity(h_sname, base_sname) >= 0.70:
+                    confirmed_suspects.add("seller.name")
+                if h_bname and not is_suspicious_party_name(h_bname)[0] and base_bname and _party_similarity(h_bname, base_bname) >= 0.70:
+                    confirmed_suspects.add("buyer.name")
 
                 cur_bg = re.sub(r"[^A-Z0-9]", "", str((cand_canon.get("buyer") or {}).get("gstin") or "").upper())
                 if sg_ok and (not base_audit.get("seller_gstin_valid") or "seller.gstin" in suspect_low):
@@ -2781,6 +2804,8 @@ def apply_targeted_region_reocr_to_worker_payload(
                 f_ro = round2(clean_num(f_obj.get("roundOff")))
                 f_cn = round2(abs(clean_num(f_obj.get("creditNoteTotal"))))
                 f_words_txt = str(f_obj.get("amountInWordsText") or "").strip()
+                if f_inv > 0.0 and abs(f_inv - float(cand_canon.get("invoiceTotal") or 0.0)) <= 1.05:
+                    confirmed_suspects.add("invoicetotal")
 
                 rows_l = cand_canon.get("rows") or []
                 tx_v = round2(sum(float(r.get("taxable") or 0.0) for r in rows_l)) if rows_l else round2(float(cand_canon.get("taxableTotal") or 0.0))
@@ -2867,6 +2892,39 @@ def apply_targeted_region_reocr_to_worker_payload(
             or header_improved
         )
         if not improved:
+            if (
+                base_audit.get("fully_balanced")
+                and not (base_audit.get("blocking_issues") or [])
+                and suspect_low
+                and suspect_low.issubset(confirmed_suspects)
+            ):
+                model_name = Path(qwen_model).name if qwen_model else "Qwen3VL-4B"
+                s2_meta = {
+                    "enabled": True,
+                    "stage1AuditCrossVerified": True,
+                    "stage1Passed": bool(xv_s1.get("stage1Passed", False)),
+                    "stage2AiCrossChecked": True,
+                    "stage2Model": model_name,
+                    "stage2Method": "targeted_region_reocr_confirmed",
+                    "agreed": True,
+                    "correctionsApplied": [],
+                    "aiNotes": f"Targeted vision re-OCR visually confirmed: {', '.join(sorted(confirmed_suspects))}",
+                    "suspectFieldsRemaining": [],
+                    "elapsedSec": round(time.perf_counter() - t0, 2),
+                }
+                base_audit["two_stage_verification"] = s2_meta
+                base_audit["needs_ai_crosscheck"] = False
+                trace = wo.get("agentPipelineTrace")
+                if isinstance(trace, dict):
+                    trace["targetedRegionReocr"] = regions_ran
+                    trace["twoStageVerification"] = s2_meta
+                return {
+                    "improved": False,
+                    "confirmed": True,
+                    "fullyBalanced": True,
+                    "skipped": False,
+                    "regionsRun": regions_ran,
+                }
             return {"improved": False, "skipped": False, "reason": "no_gain", "regionsRun": regions_ran}
 
         wo["rawOcrText"] = new_raw

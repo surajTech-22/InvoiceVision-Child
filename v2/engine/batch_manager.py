@@ -2128,6 +2128,35 @@ def serve_warm_daemon(
     os.replace(tmp_info, daemon_info_file)
 
     srv.timeout = 1.0
+
+    def _bg_prewarm_cpu_models() -> None:
+        if os.environ.get("AAH_IVC_SKIP_BG_PREWARM") == "1":
+            return
+        if stop_event.wait(0.25) or manager._stopped:
+            return
+        try:
+            configure_isolated_paddlex(manager.paddlex_cache)
+            from region_locator import _get_rapid_ocr
+
+            _get_rapid_ocr()
+            if (
+                not stop_event.is_set()
+                and not manager._stopped
+                and os.environ.get("AAH_IVC_SKIP_PADDLEX") != "1"
+            ):
+                from preprocess import _get_paddlex_models, _probe_paddlex_safe
+
+                if (
+                    _probe_paddlex_safe(manager.paddlex_cache)
+                    and not stop_event.is_set()
+                    and not manager._stopped
+                ):
+                    _get_paddlex_models(manager.paddlex_cache)
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg_prewarm_cpu_models, daemon=True, name="ivc-bg-cpu-prewarm").start()
+
     try:
         while not stop_event.is_set():
             srv.handle_request()

@@ -771,6 +771,77 @@ def _html_to_logical_lines(raw_text: str) -> List[str]:
     return out
 
 
+_AUDIT_INV_NO_STOPWORDS = {
+    "dated", "date", "no", "num", "number", "ref", "reference", "delivery",
+    "note", "mode", "terms", "buyer", "supplier", "order", "dispatch", "doc",
+    "document", "details", "invoice", "bill", "gstin", "state", "code", "eway",
+    "e-way", "vehicle", "ack", "irn", "particulars", "description", "amount",
+    "total", "page", "original", "duplicate", "triplicate", "recipient",
+    "copy", "tax", "gst", "cash", "credit", "debit", "memo",
+}
+_AUDIT_INV_LABEL_RE = re.compile(
+    r"(?:invoice|inv\.?|bill|doc(?:ument)?)\s*(?:no\.?|num(?:ber)?|#)\b",
+    re.IGNORECASE,
+)
+_AUDIT_NON_INV_PREFIX_RE = re.compile(
+    r"(?:e-?way|buyer'?s?\s*order|order|dispatch|delivery|vehicle|ack|irn|batch|po|lr|gr|challan|transporter|mobile|phone|tel|contact)\s*$",
+    re.IGNORECASE,
+)
+_AUDIT_NEXT_FIELD_LABEL_RE = re.compile(
+    r"\b(?:e-?way|buyer'?s?\s*order|order\s*no|dispatch|delivery|vehicle|ack|irn|batch|po\s*no|lr\s*no|gr\s*no|state\s*name|gstin)\b",
+    re.IGNORECASE,
+)
+_AUDIT_DATE_TOKEN_RE = re.compile(
+    r"^(?:\d{1,2}[-/.](?:[A-Za-z]{3,9}|\d{1,2})[-/.]\d{2,4}|\d{4}[-/.]\d{1,2}[-/.]\d{1,2})$"
+)
+
+
+def _is_valid_independent_invoice_number(tok: str) -> bool:
+    s = (tok or "").strip(" :;,|()[]")
+    if len(s) < 2 or len(s) > 28:
+        return False
+    if s.lower() in _AUDIT_INV_NO_STOPWORDS:
+        return False
+    if not any(ch.isdigit() for ch in s):
+        return False
+    if re.search(r"\b(?:e-?way|order|vehicle|ack|irn)\b", s, re.IGNORECASE):
+        return False
+    if _AUDIT_DATE_TOKEN_RE.match(s):
+        return False
+    if is_valid_gstin(s):
+        return False
+    return True
+
+
+def _extract_independent_invoice_number_from_header(header_lines: List[str]) -> str:
+    limit = min(len(header_lines), 24)
+    for idx in range(limit):
+        ln = header_lines[idx]
+        for m_lbl in _AUDIT_INV_LABEL_RE.finditer(ln):
+            prefix = ln[: m_lbl.start()]
+            if _AUDIT_NON_INV_PREFIX_RE.search(prefix):
+                continue
+            tail = ln[m_lbl.end() :]
+            stop_m = _AUDIT_NEXT_FIELD_LABEL_RE.search(tail)
+            tail_segment = tail[: stop_m.start()] if stop_m else tail
+            for m_tok in re.finditer(r"([A-Z0-9][A-Z0-9/\-]{1,28})\b", tail_segment, re.IGNORECASE):
+                cand = m_tok.group(1).strip(" :;,|()[]")
+                if _is_valid_independent_invoice_number(cand):
+                    return cand
+
+            # Paired column header like "Invoice No. Dated" followed on the next line by "5866 29-Aug-26"
+            if idx + 1 < len(header_lines):
+                next_ln = header_lines[idx + 1].strip()
+                if next_ln and not _AUDIT_NEXT_FIELD_LABEL_RE.match(next_ln):
+                    parts = [p.strip(" :;,|()[]") for p in re.split(r"\s+|\|", next_ln) if p.strip(" :;,|()[]")]
+                    for cand in parts[:3]:
+                        if _AUDIT_DATE_TOKEN_RE.match(cand):
+                            break
+                        if _is_valid_independent_invoice_number(cand):
+                            return cand
+    return ""
+
+
 def independent_cross_verify_invoice(
     inv: Dict[str, Any],
     raw_text: str = "",
@@ -853,16 +924,7 @@ def independent_cross_verify_invoice(
             break
 
     # Independent Invoice Number & Grand Total from raw OCR
-    ind_inv_no = ""
-    for ln in header_lines[:24]:
-        m_inv = re.search(
-            r"(?:invoice|inv\.?|bill|doc(?:ument)?)\s*(?:no\.?|num(?:ber)?|#)\s*[:.\-]?\s*([A-Z0-9][A-Z0-9/\-]{1,28})\b",
-            ln,
-            re.IGNORECASE,
-        )
-        if m_inv and not re.search(r"\b(?:e-?way|order|vehicle|ack|irn)\b", m_inv.group(1), re.I):
-            ind_inv_no = m_inv.group(1).strip()
-            break
+    ind_inv_no = _extract_independent_invoice_number_from_header(header_lines)
 
     ind_total = 0.0
     for ln in reversed(footer_lines):

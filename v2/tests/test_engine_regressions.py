@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.16")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.17")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4670,7 +4670,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.16")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.17")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4827,7 +4827,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.16")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.17")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -4860,6 +4860,229 @@ Net Amount Payable 7515.00"""
             )
         self.assertTrue(callable(hybrid_merger.strip_repetitive_terms_loop))
         self.assertEqual(hybrid_merger.strip_repetitive_terms_loop("short text"), "short text")
+
+    def test_v21017_cross_verify_tally_paired_invoice_no_dated_header(self) -> None:
+        import gst_math
+
+        raw_tally_html = (
+            "BAIRAVA ENTERPRISES 2026-2027-(from 1-Apr-26)\n"
+            "#232, Sharada Devi Nagar, Belagumba Road\n"
+            "Hanumath Pura Tumkur\n"
+            "GSTIN/UIN: 29BURPR6552A1Z6\n"
+            "State Name : Karnataka, Code : 29\n"
+            "Buyer (Bill to)\n"
+            "Balaji Trading, Co-M.P.C\n"
+            "A.P.M.C Yard\n"
+            "GSTIN/UIN: 29ABZPB5530G1ZE\n"
+            "Invoice No. Dated\n"
+            "5866 29-Aug-26\n"
+            "<table><thead><tr><th>Sl</th><th>Description of Goods</th><th>HSN/SAC</th><th>GST Rate</th><th>Qty</th><th>Rate</th><th>Amount</th></tr></thead>"
+            "<tbody><tr><td>1</td><td>Medimix 20gm Mrp 5/-</td><td>34011110</td><td>5 %</td><td>6 BDL</td><td>100.00</td><td>600.00</td></tr>"
+            "<tr><td>2</td><td>NR Black Mrp 20/-</td><td>33059040</td><td>18 %</td><td>10.0 sheet</td><td>67.80</td><td>678.00</td></tr></tbody></table>\n"
+            "CGST 76.02 SGST 76.02\n"
+            "Grand Total 1430.00\n"
+            "Amount Chargeable (in words)\n"
+            "Indian Rupees One Thousand Four Hundred Thirty Only\n"
+        )
+        inv = {
+            "direction": "Purchase",
+            "invoiceNumber": "5866",
+            "invoiceDate": "2026-08-29",
+            "seller": {"name": "BAIRAVA ENTERPRISES", "gstin": "29BURPR6552A1Z6"},
+            "buyer": {"name": "Balaji Trading, Co-M.P.C", "gstin": "29ABZPB5530G1ZE"},
+            "taxableTotal": 1278.00,
+            "cgstTotal": 76.02,
+            "sgstTotal": 76.02,
+            "igstTotal": 0.0,
+            "cessTotal": 0.0,
+            "roundOff": -0.04,
+            "invoiceTotal": 1430.00,
+            "rows": [
+                {"description": "Medimix 20gm Mrp 5/-", "hsnSac": "34011110", "quantity": 6.0, "rate": 100.0, "taxable": 600.0, "gstRate": 5.0, "cgst": 15.0, "sgst": 15.0, "igst": 0.0, "cess": 0.0, "lineTotal": 630.0},
+                {"description": "NR Black Mrp 20/-", "hsnSac": "33059040", "quantity": 10.0, "rate": 67.80, "taxable": 678.0, "gstRate": 18.0, "cgst": 61.02, "sgst": 61.02, "igst": 0.0, "cess": 0.0, "lineTotal": 800.04},
+            ],
+        }
+        aud = gst_math.audit_invoice_math(
+            inv,
+            raw_text=raw_tally_html,
+            known_client_gstin=CLIENT_GSTIN,
+            direction_hint="Purchase",
+            known_client_name="Balaji Trading Co",
+        )
+        xv = aud["cross_verification"]
+        self.assertEqual(xv["independentInvoiceNumber"], "5866")
+        self.assertTrue(xv["stage1Passed"], f"Unexpected Stage-1 mismatch: {xv}")
+        self.assertEqual(xv["suspectFields"], [])
+        self.assertFalse(aud["needs_ai_crosscheck"])
+
+    def test_v21017_cross_verify_still_flags_real_invoice_number_mismatch_and_ignores_eway_no(self) -> None:
+        import gst_math
+
+        mismatch_html = (
+            "ALPHA DISTRIBUTORS PVT LTD\n"
+            "GSTIN: 29BURPR6552A1Z6\n"
+            "Buyer (Bill to)\n"
+            "BALAJI TRADING CO\n"
+            "GSTIN: 29ABZPB5530G1ZE\n"
+            "E-Way Bill No.: 123456789012\n"
+            "Invoice No.: 9999  Dated: 29-Aug-26\n"
+            "Total: 1000.00\n"
+        )
+        inv = {
+            "invoiceNumber": "5866",
+            "invoiceTotal": 1000.0,
+            "seller": {"name": "ALPHA DISTRIBUTORS PVT LTD", "gstin": "29BURPR6552A1Z6"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": "29ABZPB5530G1ZE"},
+            "rows": [],
+        }
+        xv = gst_math.independent_cross_verify_invoice(inv, raw_text=mismatch_html)
+        self.assertEqual(xv["independentInvoiceNumber"], "9999")
+        self.assertFalse(xv["stage1Passed"])
+        self.assertIn("invoiceNumber", xv["suspectFields"])
+
+        inline_dated_html = (
+            "ALPHA DISTRIBUTORS PVT LTD\n"
+            "GSTIN: 29BURPR6552A1Z6\n"
+            "Buyer (Bill to)\n"
+            "BALAJI TRADING CO\n"
+            "GSTIN: 29ABZPB5530G1ZE\n"
+            "E-Way Bill No.: 987654321098\n"
+            "Invoice No. & Date : INV/26-27/5866 29-Aug-26\n"
+        )
+        xv2 = gst_math.independent_cross_verify_invoice(
+            {
+                "invoiceNumber": "INV/26-27/5866",
+                "invoiceTotal": 1000.0,
+                "seller": {"name": "ALPHA DISTRIBUTORS PVT LTD", "gstin": "29BURPR6552A1Z6"},
+                "buyer": {"name": "BALAJI TRADING CO", "gstin": "29ABZPB5530G1ZE"},
+                "rows": [],
+            },
+            raw_text=inline_dated_html,
+        )
+        self.assertEqual(xv2["independentInvoiceNumber"], "INV/26-27/5866")
+        self.assertTrue(xv2["stage1Passed"], xv2)
+
+    def test_v21017_targeted_region_reocr_confirms_balanced_suspect_skips_second_qwen(self) -> None:
+        import json
+        from PIL import Image
+        import hybrid_merger
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            img_p = td_p / "page_001_p2.png"
+            Image.new("RGB", (600, 900), color="white").save(img_p)
+
+            class _ConfirmHeaderSession:
+                def chat_image_stream(self, *_args, **_kwargs):
+                    return {
+                        "text": json.dumps({
+                            "sellerName": "BAIRAVA ENTERPRISES",
+                            "sellerGstin": "29BURPR6552A1Z6",
+                            "buyerName": "Balaji Trading, Co-M.P.C",
+                            "buyerGstin": "29ABZPB5530G1ZE",
+                            "invoiceNumber": "5866",
+                            "invoiceDate": "2026-08-29",
+                            "placeOfSupply": "Karnataka (29)",
+                        })
+                    }
+
+            base_canon = {
+                "direction": "Purchase",
+                "placeOfSupply": "Karnataka (29)",
+                "invoiceNumber": "5866",
+                "invoiceDate": "2026-08-29",
+                "seller": {"name": "BAIRAVA ENTERPRISES", "gstin": "29BURPR6552A1Z6"},
+                "buyer": {"name": "Balaji Trading, Co-M.P.C", "gstin": "29ABZPB5530G1ZE"},
+                "invoiceTotal": 1430.0,
+                "taxableTotal": 1278.0,
+                "cgstTotal": 76.02,
+                "sgstTotal": 76.02,
+                "igstTotal": 0.0,
+                "cessTotal": 0.0,
+                "roundOff": -0.04,
+                "rows": [
+                    {"description": "Medimix 20gm Mrp 5/-", "hsnSac": "34011110", "quantity": 6.0, "rate": 100.0, "taxable": 600.0, "gstRate": 5.0, "cgst": 15.0, "sgst": 15.0, "igst": 0.0, "cess": 0.0, "lineTotal": 630.0},
+                    {"description": "NR Black Mrp 20/-", "hsnSac": "33059040", "quantity": 10.0, "rate": 67.80, "taxable": 678.0, "gstRate": 18.0, "cgst": 61.02, "sgst": 61.02, "igst": 0.0, "cess": 0.0, "lineTotal": 800.04},
+                ],
+            }
+            raw_hdr_disagree = (
+                "BAIRAVA ENTERPRISES\n"
+                "GSTIN: 29BURPR6552A1Z6\n"
+                "Buyer (Bill to)\n"
+                "Balaji Trading, Co-M.P.C\n"
+                "GSTIN: 29ABZPB5530G1ZE\n"
+                "Invoice No: 5868\n"
+                "Total: 1430.00\n"
+                "Indian Rupees One Thousand Four Hundred Thirty Only\n"
+            )
+            import gst_math
+
+            real_base_audit = gst_math.audit_invoice_math(
+                json.loads(json.dumps(base_canon)),
+                raw_text=raw_hdr_disagree,
+                known_client_gstin=CLIENT_GSTIN,
+                direction_hint="Purchase",
+            )
+            self.assertTrue(real_base_audit["fully_balanced"])
+            self.assertTrue(real_base_audit["needs_ai_crosscheck"])
+
+            wo_confirm = {
+                "engineUsed": "LightOnOCR-2-1B-P2",
+                "preprocessedImages": [str(img_p)],
+                "qrInfo": {},
+                "canonical": json.loads(json.dumps(base_canon)),
+                "audit": real_base_audit,
+                "rawOcrText": raw_hdr_disagree,
+                "agentPipelineTrace": {},
+            }
+            res_c = hybrid_merger.apply_targeted_region_reocr_to_worker_payload(
+                wo_confirm,
+                llama_server=td_p / "llama-server.exe",
+                qwen_model=td_p / "Qwen3VL-4B.gguf",
+                qwen_mmproj=None,
+                work_dir=td_p,
+                client_gstin=CLIENT_GSTIN,
+                direction="Purchase",
+                server_session=_ConfirmHeaderSession(),
+            )
+            self.assertFalse(res_c["improved"])
+            self.assertTrue(res_c.get("confirmed"))
+            self.assertFalse(wo_confirm["audit"]["needs_ai_crosscheck"])
+            s2 = wo_confirm["audit"]["two_stage_verification"]
+            self.assertTrue(s2["stage2AiCrossChecked"])
+            self.assertTrue(s2["agreed"])
+            self.assertEqual(s2["stage2Method"], "targeted_region_reocr_confirmed")
+            self.assertEqual(wo_confirm["agentPipelineTrace"]["twoStageVerification"], s2)
+
+            class _MismatchHeaderSession:
+                def chat_image_stream(self, *_args, **_kwargs):
+                    return {
+                        "text": json.dumps({
+                            "sellerName": "BAIRAVA ENTERPRISES",
+                            "sellerGstin": "29BURPR6552A1Z6",
+                            "buyerName": "Balaji Trading, Co-M.P.C",
+                            "buyerGstin": "29ABZPB5530G1ZE",
+                            "invoiceNumber": "7777",
+                            "invoiceDate": "2026-08-29",
+                        })
+                    }
+
+            wo_disagree = json.loads(json.dumps(wo_confirm))
+            wo_disagree["canonical"]["invoiceNumber"] = "5866"
+            wo_disagree["audit"]["needs_ai_crosscheck"] = True
+            wo_disagree["audit"].pop("two_stage_verification", None)
+            res_d = hybrid_merger.apply_targeted_region_reocr_to_worker_payload(
+                wo_disagree,
+                llama_server=td_p / "llama-server.exe",
+                qwen_model=td_p / "Qwen3VL-4B.gguf",
+                qwen_mmproj=None,
+                work_dir=td_p,
+                client_gstin=CLIENT_GSTIN,
+                direction="Purchase",
+                server_session=_MismatchHeaderSession(),
+            )
+            self.assertFalse(res_d.get("confirmed"))
+            self.assertTrue(wo_disagree["audit"]["needs_ai_crosscheck"])
 
 
 if __name__ == "__main__":
