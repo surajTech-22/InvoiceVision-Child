@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.15")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.16")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4670,7 +4670,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.15")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.16")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4820,6 +4820,46 @@ Net Amount Payable 7515.00"""
                 self.assertIsNotNone(queued_pkts[0]["document_index"])
             finally:
                 mgr_sync.shutdown()
+
+    def test_v21016_llama_server_session_exposes_cpu_inference_methods(self) -> None:
+        import ast
+
+        import sys
+        sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
+        import gpu_worker_server
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.16")
+
+        src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
+        tree = ast.parse(src)
+        for top in tree.body:
+            if isinstance(top, ast.FunctionDef):
+                nested_self = [
+                    c.name
+                    for c in top.body
+                    if isinstance(c, ast.FunctionDef) and c.args.args and c.args.args[0].arg == "self"
+                ]
+                self.assertEqual(
+                    nested_self,
+                    [],
+                    f"Top-level function {top.name} must never trap class methods: {nested_self}",
+                )
+
+        required_methods = (
+            "__enter__",
+            "__exit__",
+            "is_alive",
+            "_detect_repetition_loop",
+            "chat_image_stream",
+            "chat_image",
+            "chat_text",
+        )
+        for name in required_methods:
+            self.assertTrue(
+                callable(getattr(hybrid_merger.LlamaServerSession, name, None)),
+                f"LlamaServerSession missing CPU inference method: {name}",
+            )
+        self.assertTrue(callable(hybrid_merger.strip_repetitive_terms_loop))
+        self.assertEqual(hybrid_merger.strip_repetitive_terms_loop("short text"), "short text")
 
 
 if __name__ == "__main__":

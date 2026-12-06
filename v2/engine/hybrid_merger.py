@@ -471,6 +471,31 @@ class RemoteLlamaSession:
         return re.sub(r"<think>.*?</think>", "", raw_reply, flags=re.DOTALL).strip()
 
 
+def strip_repetitive_terms_loop(text: str) -> str:
+    """Trim runaway numbered Terms & Conditions or repeated trailing lines from cached OCR/Qwen text."""
+    s = str(text or "")
+    if not s or len(s) < 600:
+        return s
+    lines = s.splitlines()
+    norm_seen: Dict[str, int] = {}
+    out_lines: List[str] = []
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped:
+            out_lines.append(ln)
+            continue
+        core = re.sub(r"<[^>]+>", " ", stripped)
+        core = re.sub(r"^\s*(?:<td>)?\s*\d{1,3}\s*[.):\-]\s*", "", core, flags=re.IGNORECASE)
+        core = re.sub(r"\s+", " ", core).strip().lower()
+        if len(core) >= 8 and not re.search(r"\b\d+[.,]\d{2}\b", core):
+            cnt = norm_seen.get(core, 0) + 1
+            norm_seen[core] = cnt
+            if cnt > 4:
+                continue
+        out_lines.append(ln)
+    return "\n".join(out_lines)
+
+
 class LlamaServerSession:
     def __init__(
         self,
@@ -626,31 +651,6 @@ class LlamaServerSession:
                 if idx != -1:
                     return idx
         return None
-
-
-def strip_repetitive_terms_loop(text: str) -> str:
-    """Trim runaway numbered Terms & Conditions or repeated trailing lines from cached OCR/Qwen text."""
-    s = str(text or "")
-    if not s or len(s) < 600:
-        return s
-    lines = s.splitlines()
-    norm_seen: Dict[str, int] = {}
-    out_lines: List[str] = []
-    for ln in lines:
-        stripped = ln.strip()
-        if not stripped:
-            out_lines.append(ln)
-            continue
-        core = re.sub(r"<[^>]+>", " ", stripped)
-        core = re.sub(r"^\s*(?:<td>)?\s*\d{1,3}\s*[.):\-]\s*", "", core, flags=re.IGNORECASE)
-        core = re.sub(r"\s+", " ", core).strip().lower()
-        if len(core) >= 8 and not re.search(r"\b\d+[.,]\d{2}\b", core):
-            cnt = norm_seen.get(core, 0) + 1
-            norm_seen[core] = cnt
-            if cnt > 4:
-                continue
-        out_lines.append(ln)
-    return "\n".join(out_lines)
 
     def chat_image_stream(
         self,

@@ -29,7 +29,7 @@
                     <DockPanel LastChildFill="True" VerticalAlignment="Center" Margin="0,0,10,0">
                         <TextBlock DockPanel.Dock="Left" Text="InvoiceVision Child" FontSize="17" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                         <Border DockPanel.Dock="Left" Background="#DBEAFE" CornerRadius="4" Padding="6,2" Margin="8,0,0,0" VerticalAlignment="Center">
-                            <TextBlock x:Name="VersionBadgeText" Text="v2.10.15 · LightOn 1B + GLM + Qwen3-VL-4B" FontSize="11" FontWeight="SemiBold" Foreground="#1E40AF"/>
+                            <TextBlock x:Name="VersionBadgeText" Text="v2.10.16 · LightOn 1B + GLM + Qwen3-VL-4B" FontSize="11" FontWeight="SemiBold" Foreground="#1E40AF"/>
                         </Border>
                         <TextBlock x:Name="ClientContextBadge" Text="" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="10,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
                     </DockPanel>
