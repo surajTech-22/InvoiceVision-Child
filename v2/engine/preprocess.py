@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -21,6 +22,58 @@ _PADDLEX_DISABLED = False
 _PADDLEX_DISABLE_REASON = ""
 
 
+class _PaddleXAffineWorker:
+    """Serialize all PaddleX/Paddle Inference loading and prediction onto one persistent daemon thread."""
+
+    def __init__(self) -> None:
+        self._q: "queue.Queue[Tuple[Callable[..., object], Tuple[object, ...], Dict[str, object], threading.Event, Dict[str, object]]]" = queue.Queue()
+        self._thread_id: Optional[int] = None
+        self._thread: Optional[threading.Thread] = None
+        self._start_lock = threading.Lock()
+
+    def _worker_loop(self) -> None:
+        self._thread_id = threading.get_ident()
+        while True:
+            fn, args, kwargs, done_evt, box = self._q.get()
+            try:
+                box["val"] = fn(*args, **kwargs)
+            except BaseException as ex:
+                box["err"] = ex
+            finally:
+                done_evt.set()
+
+    def _ensure_started(self) -> None:
+        with self._start_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            t = threading.Thread(target=self._worker_loop, daemon=True, name="PaddleXAffine")
+            t.start()
+            self._thread = t
+
+    @property
+    def thread_id(self) -> Optional[int]:
+        return self._thread_id
+
+    def run(self, fn: Callable[..., object], *args: object, **kwargs: object) -> object:
+        if self._thread_id is not None and threading.get_ident() == self._thread_id:
+            return fn(*args, **kwargs)
+        self._ensure_started()
+        done_evt = threading.Event()
+        box: Dict[str, object] = {}
+        self._q.put((fn, args, kwargs, done_evt, box))
+        done_evt.wait()
+        if "err" in box:
+            raise box["err"]  # type: ignore[misc]
+        return box.get("val")
+
+
+_PDX_AFFINE_WORKER = _PaddleXAffineWorker()
+
+
+def _run_on_paddlex_thread(fn: Callable[..., object], *args: object, **kwargs: object) -> object:
+    return _PDX_AFFINE_WORKER.run(fn, *args, **kwargs)
+
+
 def configure_isolated_paddlex(cache_root: Path) -> None:
     cache_root = Path(cache_root)
     cache_home = cache_root / "home"
@@ -33,6 +86,8 @@ def configure_isolated_paddlex(cache_root: Path) -> None:
     os.environ["XDG_CACHE_HOME"] = str(cache_xdg)
     os.environ["PADDLE_PDX_CACHE_HOME"] = str(cache_paddlex)
     os.environ["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
+    os.environ["FLAGS_use_mkldnn"] = "0"
+    os.environ["PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT"] = "False"
 
 
 def load_exif_bgr(path: str) -> np.ndarray:
@@ -238,6 +293,8 @@ def _probe_paddlex_safe(paddlex_cache_dir: Optional[Path], timeout_s: Optional[f
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"] = "True"
+        env["FLAGS_use_mkldnn"] = "0"
+        env["PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT"] = "False"
         env["AAH_IVC_SKIP_PADDLEX_PROBE"] = "1"
         env["AAH_IVC_ENGINE_DIR"] = str(Path(__file__).resolve().parent)
         env["AAH_IVC_PROBE_CACHE_DIR"] = str(eff_cache) if eff_cache is not None else ""
@@ -304,10 +361,30 @@ def _probe_paddlex_safe(paddlex_cache_dir: Optional[Path], timeout_s: Optional[f
             return False
 
 
-def _get_paddlex_models(paddlex_cache_dir: Optional[Path]) -> Tuple[object, object]:
-    """Load PP-LCNet_x1_0_doc_ori and UVDoc once per process so warm daemon skips reload overhead."""
+def _build_paddle_pp_option(cpu_threads: int = 4) -> Optional[object]:
+    try:
+        from paddlex.inference.utils.pp_option import PaddlePredictorOption
+
+        return PaddlePredictorOption(run_mode="paddle", cpu_threads=cpu_threads)
+    except Exception:
+        return None
+
+
+def _create_paddlex_model(create_fn: Callable[..., object], model_name: str, pp_opt: Optional[object]) -> object:
+    if pp_opt is not None:
+        try:
+            return create_fn(model_name, pp_option=pp_opt)
+        except TypeError:
+            pass
+    return create_fn(model_name)
+
+
+def _get_paddlex_models_on_thread(paddlex_cache_dir: Optional[Path]) -> Tuple[object, object]:
+    """Load PP-LCNet_x1_0_doc_ori and UVDoc once on the immortal PaddleXAffine thread."""
     if os.environ.get("AAH_IVC_SKIP_PADDLEX") == "1":
         raise RuntimeError("PaddleX disabled via AAH_IVC_SKIP_PADDLEX")
+    os.environ["FLAGS_use_mkldnn"] = "0"
+    os.environ["PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT"] = "False"
     eff_cache = _resolve_official_models_base(paddlex_cache_dir) or paddlex_cache_dir
     cache_key = str(eff_cache or os.environ.get("PADDLE_PDX_CACHE_HOME") or "default")
     with _PDX_MODEL_LOCK:
@@ -320,10 +397,39 @@ def _get_paddlex_models(paddlex_cache_dir: Optional[Path]) -> Tuple[object, obje
         _install_offline_model_hub_stubs(eff_cache)
         from paddlex import create_model
 
-        ori_model = create_model("PP-LCNet_x1_0_doc_ori")
-        unwarp_model = create_model("UVDoc")
+        pp_opt = _build_paddle_pp_option(cpu_threads=4)
+        ori_model = _create_paddlex_model(create_model, "PP-LCNet_x1_0_doc_ori", pp_opt)
+        unwarp_model = _create_paddlex_model(create_model, "UVDoc", pp_opt)
         _PDX_MODELS[cache_key] = (ori_model, unwarp_model)
         return ori_model, unwarp_model
+
+
+def _get_paddlex_models(paddlex_cache_dir: Optional[Path]) -> Tuple[object, object]:
+    """Load PP-LCNet_x1_0_doc_ori and UVDoc once per process on the single PaddleXAffine thread."""
+    if os.environ.get("AAH_IVC_SKIP_PADDLEX") == "1":
+        raise RuntimeError("PaddleX disabled via AAH_IVC_SKIP_PADDLEX")
+    return _run_on_paddlex_thread(_get_paddlex_models_on_thread, paddlex_cache_dir)  # type: ignore[return-value]
+
+
+def prewarm_paddlex_models(paddlex_cache_dir: Optional[Path]) -> bool:
+    """Safely prewarm PaddleX orientation & UVDoc models on the persistent PaddleXAffine thread."""
+    if os.environ.get("AAH_IVC_SKIP_PADDLEX") == "1":
+        return False
+    paddlex_cache_dir = Path(paddlex_cache_dir) if paddlex_cache_dir is not None else None
+    if not _probe_paddlex_safe(paddlex_cache_dir):
+        return False
+    _get_paddlex_models(paddlex_cache_dir)
+    return True
+
+
+def _predict_paddlex(model: object, image_path: Path) -> List[object]:
+    """Execute PaddleX model prediction strictly on the persistent PaddleXAffine thread."""
+
+    def _run() -> List[object]:
+        with _PDX_PREDICT_LOCK:
+            return list(model.predict(str(image_path)))  # type: ignore[attr-defined]
+
+    return _run_on_paddlex_thread(_run)  # type: ignore[return-value]
 
 
 def orient_image_upright(img_path: Path, dst_path: Path, paddlex_cache_dir: Optional[Path] = None) -> Path:
@@ -342,8 +448,7 @@ def orient_image_upright(img_path: Path, dst_path: Path, paddlex_cache_dir: Opti
             "180": cv2.ROTATE_180,
             "270": cv2.ROTATE_90_CLOCKWISE,
         }
-        with _PDX_PREDICT_LOCK:
-            ori_res = list(ori_model.predict(str(img_path)))
+        ori_res = _predict_paddlex(ori_model, img_path)
         ori_label = str((ori_res[0].get("label_names") or ["0"])[0]) if ori_res else "0"
         rot_code = rot_map.get(ori_label)
         if rot_code is None:
@@ -445,8 +550,7 @@ def _preprocess_single_page(
         progress_cb(f"Preprocessing page {idx}/{total} (orientation, crop, UVDoc dewarp)...")
     img_p0 = load_exif_bgr(str(page_path))
 
-    with _PDX_PREDICT_LOCK:
-        ori_res = list(ori_model.predict(str(page_path)))
+    ori_res = _predict_paddlex(ori_model, page_path)
     ori_label = "0"
     ori_score = 0.0
     if ori_res:
@@ -466,8 +570,7 @@ def _preprocess_single_page(
     p1_path = p2_dir / f"{page_path.stem}_p1.png"
     cv2.imwrite(str(p1_path), img_p1_capped)
 
-    with _PDX_PREDICT_LOCK:
-        unwarp_res = list(unwarp_model.predict(str(p1_path)))
+    unwarp_res = _predict_paddlex(unwarp_model, p1_path)
     if unwarp_res and "doctr_img" in unwarp_res[0] and isinstance(unwarp_res[0]["doctr_img"], np.ndarray):
         img_uv_bgr = cv2.cvtColor(unwarp_res[0]["doctr_img"], cv2.COLOR_RGB2BGR)
     else:

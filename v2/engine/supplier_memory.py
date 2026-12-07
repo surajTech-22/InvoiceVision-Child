@@ -15,8 +15,10 @@ import json
 import re
 import sqlite3
 import sys
+import threading
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -62,81 +64,100 @@ def _is_valid_gst_rate(rate: float) -> bool:
     return any(abs(rate - r) <= 0.01 for r in VALID_GST_RATES)
 
 
+_MEMORY_SCHEMA_LOCK = threading.RLock()
+_MEMORY_SCHEMA_READY: set[str] = set()
+
+
 def _connect(db_path: str) -> sqlite3.Connection:
     p = Path(db_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), timeout=5.0)
+    conn = sqlite3.connect(str(p), timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA busy_timeout=15000;")
     return conn
+
+
+@contextmanager
+def _connect_tx(db_path: str) -> Iterator[sqlite3.Connection]:
+    """Open a WAL SQLite connection, manage transaction commit/rollback, and always close handle."""
+    with closing(_connect(db_path)) as conn:
+        with conn:
+            yield conn
 
 
 def ensure_memory_db(db_path: str) -> None:
     if not db_path:
         return
-    with _connect(db_path) as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS supplier_profiles (
-                gstin TEXT PRIMARY KEY,
-                canonical_name TEXT NOT NULL DEFAULT '',
-                aliases_json TEXT NOT NULL DEFAULT '[]',
-                preferred_direction TEXT NOT NULL DEFAULT '',
-                preferred_recognition_mode TEXT NOT NULL DEFAULT '',
-                tax_inclusive_hint INTEGER NOT NULL DEFAULT 0,
-                confirmed_count INTEGER NOT NULL DEFAULT 0,
-                last_confirmed_utc TEXT NOT NULL DEFAULT '',
-                best_example_json TEXT NOT NULL DEFAULT '{}',
-                seller_address TEXT NOT NULL DEFAULT '',
-                seller_pan TEXT NOT NULL DEFAULT '',
-                tax_basis TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS supplier_hsn_rates (
-                gstin TEXT NOT NULL,
-                hsn_code TEXT NOT NULL,
-                gst_rate REAL NOT NULL,
-                sample_description TEXT NOT NULL DEFAULT '',
-                hit_count INTEGER NOT NULL DEFAULT 1,
-                updated_utc TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY (gstin, hsn_code)
-            );
-            CREATE TABLE IF NOT EXISTS supplier_corrections (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                gstin TEXT NOT NULL,
-                invoice_number TEXT NOT NULL DEFAULT '',
-                field_diffs_json TEXT NOT NULL DEFAULT '{}',
-                learned_utc TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS agent_memory (
-                agent_name TEXT NOT NULL,
-                gstin TEXT NOT NULL,
-                rules_json TEXT NOT NULL DEFAULT '{}',
-                hit_count INTEGER NOT NULL DEFAULT 1,
-                updated_utc TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY (agent_name, gstin)
-            );
-            """
-        )
-        try:
-            for col_def in (
-                "ALTER TABLE supplier_profiles ADD COLUMN seller_address TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE supplier_profiles ADD COLUMN seller_pan TEXT NOT NULL DEFAULT ''",
-                "ALTER TABLE supplier_profiles ADD COLUMN tax_basis TEXT NOT NULL DEFAULT ''",
-            ):
-                try:
-                    conn.execute(col_def)
-                except Exception:
-                    pass
-            conn.commit()
-        except Exception:
-            pass
-        try:
-            from ai_self_learning import ensure_self_learning_schema
+    key = str(Path(db_path).resolve()).lower()
+    with _MEMORY_SCHEMA_LOCK:
+        p = Path(db_path)
+        if key in _MEMORY_SCHEMA_READY and p.is_file() and p.stat().st_size > 0:
+            return
+        _MEMORY_SCHEMA_READY.discard(key)
+        with _connect_tx(db_path) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS supplier_profiles (
+                    gstin TEXT PRIMARY KEY,
+                    canonical_name TEXT NOT NULL DEFAULT '',
+                    aliases_json TEXT NOT NULL DEFAULT '[]',
+                    preferred_direction TEXT NOT NULL DEFAULT '',
+                    preferred_recognition_mode TEXT NOT NULL DEFAULT '',
+                    tax_inclusive_hint INTEGER NOT NULL DEFAULT 0,
+                    confirmed_count INTEGER NOT NULL DEFAULT 0,
+                    last_confirmed_utc TEXT NOT NULL DEFAULT '',
+                    best_example_json TEXT NOT NULL DEFAULT '{}',
+                    seller_address TEXT NOT NULL DEFAULT '',
+                    seller_pan TEXT NOT NULL DEFAULT '',
+                    tax_basis TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS supplier_hsn_rates (
+                    gstin TEXT NOT NULL,
+                    hsn_code TEXT NOT NULL,
+                    gst_rate REAL NOT NULL,
+                    sample_description TEXT NOT NULL DEFAULT '',
+                    hit_count INTEGER NOT NULL DEFAULT 1,
+                    updated_utc TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (gstin, hsn_code)
+                );
+                CREATE TABLE IF NOT EXISTS supplier_corrections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    gstin TEXT NOT NULL,
+                    invoice_number TEXT NOT NULL DEFAULT '',
+                    field_diffs_json TEXT NOT NULL DEFAULT '{}',
+                    learned_utc TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS agent_memory (
+                    agent_name TEXT NOT NULL,
+                    gstin TEXT NOT NULL,
+                    rules_json TEXT NOT NULL DEFAULT '{}',
+                    hit_count INTEGER NOT NULL DEFAULT 1,
+                    updated_utc TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (agent_name, gstin)
+                );
+                """
+            )
+            try:
+                for col_def in (
+                    "ALTER TABLE supplier_profiles ADD COLUMN seller_address TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE supplier_profiles ADD COLUMN seller_pan TEXT NOT NULL DEFAULT ''",
+                    "ALTER TABLE supplier_profiles ADD COLUMN tax_basis TEXT NOT NULL DEFAULT ''",
+                ):
+                    try:
+                        conn.execute(col_def)
+                    except Exception:
+                        pass
+                conn.commit()
+            except Exception:
+                pass
+            try:
+                from ai_self_learning import ensure_self_learning_schema
 
-            ensure_self_learning_schema(conn)
-        except Exception:
-            pass
+                ensure_self_learning_schema(conn, db_path=db_path, load_vec=True)
+            except Exception:
+                pass
+        _MEMORY_SCHEMA_READY.add(key)
 
 
 def load_agent_memory(db_path: str, agent_name: str, gstin: str) -> Dict[str, Any]:
@@ -144,7 +165,7 @@ def load_agent_memory(db_path: str, agent_name: str, gstin: str) -> Dict[str, An
     if not db_path or not agent_name or not g or not Path(db_path).is_file():
         return {}
     ensure_memory_db(db_path)
-    with _connect(db_path) as conn:
+    with _connect_tx(db_path) as conn:
         row = conn.execute(
             "SELECT rules_json FROM agent_memory WHERE agent_name = ? AND gstin = ?",
             (agent_name, g),
@@ -164,7 +185,7 @@ def load_all_agent_memories(db_path: str, gstin: str) -> Dict[str, Dict[str, Any
         return {}
     ensure_memory_db(db_path)
     out: Dict[str, Dict[str, Any]] = {}
-    with _connect(db_path) as conn:
+    with _connect_tx(db_path) as conn:
         rows = conn.execute(
             "SELECT agent_name, rules_json, hit_count FROM agent_memory WHERE gstin = ?",
             (g,),
@@ -189,7 +210,7 @@ def save_agent_memory(db_path: str, agent_name: str, gstin: str, rules: Dict[str
     clean_rules = {k: v for k, v in rules.items() if not str(k).startswith("_") and v is not None}
     if not clean_rules:
         return False
-    with _connect(db_path) as conn:
+    with _connect_tx(db_path) as conn:
         existing = conn.execute(
             "SELECT rules_json, hit_count FROM agent_memory WHERE agent_name = ? AND gstin = ?",
             (agent_name, g),
@@ -321,7 +342,7 @@ def resolve_gstin_from_memory(
     if client_norm and g_raw == client_norm:
         return "", "", "client_gstin_excluded"
 
-    with _connect(db_path) as conn:
+    with _connect_tx(db_path) as conn:
         suppliers = _collect_memory_suppliers(conn, client_norm=client_norm)
         if not suppliers:
             return "", "", ""
@@ -392,7 +413,7 @@ def lookup_supplier_profile(db_path: str, seller_gstin: str, seller_name: str = 
     client_norm = normalize_gstin(client_gstin)
     if client_norm and norm_gstin == client_norm:
         return None
-    with _connect(db_path) as conn:
+    with _connect_tx(db_path) as conn:
         if is_valid_gstin(norm_gstin):
             row = conn.execute(
                 "SELECT * FROM supplier_profiles WHERE gstin = ?",
@@ -475,7 +496,7 @@ def record_supplier_learning(
         if not clean_basis and example_canonical.get("taxBasis"):
             clean_basis = str(example_canonical.get("taxBasis") or "").strip()
 
-    with _connect(db_path) as conn:
+    with _connect_tx(db_path) as conn:
         existing = conn.execute("SELECT * FROM supplier_profiles WHERE gstin = ?", (norm_gstin,)).fetchone()
         aliases: List[str] = []
         prev_count = 0
@@ -1249,7 +1270,7 @@ def get_memory_stats(db_path: str) -> Dict[str, Any]:
     if not db_path or not Path(db_path).is_file():
         return {"exists": False, "profiles": 0, "hsnRates": 0, "corrections": 0, "layoutRules": 0, "layoutExamples": 0}
     ensure_memory_db(db_path)
-    with _connect(db_path) as conn:
+    with _connect_tx(db_path) as conn:
         p = int(conn.execute("SELECT COUNT(*) FROM supplier_profiles").fetchone()[0])
         h = int(conn.execute("SELECT COUNT(*) FROM supplier_hsn_rates").fetchone()[0])
         c = int(conn.execute("SELECT COUNT(*) FROM supplier_corrections").fetchone()[0])
@@ -1269,7 +1290,7 @@ def get_memory_stats(db_path: str) -> Dict[str, Any]:
         try:
             from ai_self_learning import ensure_self_learning_schema
 
-            ensure_self_learning_schema(conn)
+            ensure_self_learning_schema(conn, db_path=db_path, load_vec=False)
             lr = int(conn.execute("SELECT COUNT(*) FROM supplier_layout_rules").fetchone()[0])
             le = int(conn.execute("SELECT COUNT(*) FROM layout_memory_examples").fetchone()[0])
         except Exception:

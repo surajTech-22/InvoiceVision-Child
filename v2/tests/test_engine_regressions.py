@@ -5084,6 +5084,195 @@ Net Amount Payable 7515.00"""
             self.assertFalse(res_d.get("confirmed"))
             self.assertTrue(wo_disagree["audit"]["needs_ai_crosscheck"])
 
+    def test_paddlex_affine_single_persistent_thread(self) -> None:
+        import os
+        import threading
+        import types
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        import numpy as np
+        from PIL import Image
+        import preprocess
+
+        created_tids: list[int] = []
+        predict_tids: list[int] = []
+
+        class _FakeModel:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def predict(self, _path: str):
+                predict_tids.append(threading.get_ident())
+                if self.name == "UVDoc":
+                    return [{"doctr_img": np.full((64, 64, 3), 255, dtype=np.uint8)}]
+                return [{"label_names": ["0"], "scores": [0.99]}]
+
+        fake_paddlex = types.ModuleType("paddlex")
+
+        def _fake_create_model(name: str, **_kwargs: object) -> _FakeModel:
+            created_tids.append(threading.get_ident())
+            return _FakeModel(name)
+
+        fake_paddlex.create_model = _fake_create_model
+
+        saved_models = dict(preprocess._PDX_MODELS)
+        saved_probe = (
+            preprocess._PADDLEX_PROBE_DONE,
+            preprocess._PADDLEX_DISABLED,
+            preprocess._PADDLEX_DISABLE_REASON,
+        )
+        saved_paddlex_mod = sys.modules.get("paddlex")
+        saved_env = {
+            k: os.environ.get(k)
+            for k in (
+                "AAH_IVC_SKIP_PADDLEX",
+                "FLAGS_use_mkldnn",
+                "PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT",
+                "PADDLE_PDX_CACHE_HOME",
+            )
+        }
+        try:
+            preprocess._PDX_MODELS.clear()
+            os.environ.pop("AAH_IVC_SKIP_PADDLEX", None)
+            sys.modules["paddlex"] = fake_paddlex
+
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                pdx_cache = td_p / "paddlex"
+                imgs: list[Path] = []
+                for idx in range(4):
+                    img_p = td_p / f"doc_{idx}.png"
+                    Image.new("RGB", (240, 320), (245, 245, 245)).save(img_p)
+                    imgs.append(img_p)
+
+                with mock.patch.object(preprocess, "_probe_paddlex_safe", return_value=True):
+                    prewarm_tids: list[int] = []
+
+                    def _bg_prewarm() -> None:
+                        prewarm_tids.append(threading.get_ident())
+                        preprocess.prewarm_paddlex_models(pdx_cache)
+
+                    t = threading.Thread(target=_bg_prewarm, name="test-ephemeral-prewarm")
+                    t.start()
+                    t.join(timeout=10.0)
+                    self.assertFalse(t.is_alive())
+                    self.assertEqual(os.environ.get("FLAGS_use_mkldnn"), "0")
+                    self.assertEqual(os.environ.get("PADDLE_PDX_ENABLE_MKLDNN_BYDEFAULT"), "False")
+
+                    ori_model, unwarp_model = preprocess._get_paddlex_models(pdx_cache)
+                    worker_tids: list[int] = []
+
+                    def _run_worker(i: int) -> None:
+                        worker_tids.append(threading.get_ident())
+                        preprocess.orient_image_upright(
+                            imgs[i], td_p / f"rot_{i}.png", paddlex_cache_dir=pdx_cache
+                        )
+                        p2_dir = td_p / f"p2_{i}"
+                        p2_dir.mkdir(parents=True, exist_ok=True)
+                        preprocess._preprocess_single_page(
+                            i + 1, 4, imgs[i], p2_dir, 1024, ori_model, unwarp_model
+                        )
+
+                    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="PdxCaller") as pool:
+                        list(pool.map(_run_worker, range(4)))
+
+                    all_paddlex_tids = set(created_tids + predict_tids)
+                    self.assertEqual(len(created_tids), 2)
+                    self.assertEqual(len(predict_tids), 12)
+                    self.assertEqual(len(all_paddlex_tids), 1, f"Expected 1 affine thread, got {all_paddlex_tids}")
+                    self.assertNotIn(prewarm_tids[0], all_paddlex_tids)
+                    for wt in worker_tids:
+                        self.assertNotIn(wt, all_paddlex_tids)
+        finally:
+            preprocess._PDX_MODELS.clear()
+            preprocess._PDX_MODELS.update(saved_models)
+            (
+                preprocess._PADDLEX_PROBE_DONE,
+                preprocess._PADDLEX_DISABLED,
+                preprocess._PADDLEX_DISABLE_REASON,
+            ) = saved_probe
+            if saved_paddlex_mod is None:
+                sys.modules.pop("paddlex", None)
+            else:
+                sys.modules["paddlex"] = saved_paddlex_mod
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_sqlite_vec_and_supplier_memory_concurrent_threads(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        import ai_self_learning
+
+        supplier_gstins = [
+            "29AFQPC6468R1ZC",
+            "29AAAFR9433Q1ZF",
+            "29AEIPK0028E1ZT",
+            "29AACFN2384G1Z6",
+        ]
+        sample_html = """
+        <table>
+          <tr><th>Sl No</th><th>Description of Goods</th><th>HSN/SAC</th><th>Qty</th><th>Rate</th><th>Amount</th></tr>
+          <tr><td>1</td><td>Item A</td><td>17011490</td><td>10</td><td>100</td><td>1000</td></tr>
+        </table>
+        """
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "concurrent_supplier_memory.db")
+
+            def _worker(idx: int) -> None:
+                sg = supplier_gstins[idx % len(supplier_gstins)]
+                supplier_memory.ensure_memory_db(db_path)
+                supplier_memory.save_agent_memory(db_path, "supplier_identity", sg, {"sellerName": f"SUPPLIER {idx % 4}"})
+                _ = supplier_memory.load_agent_memory(db_path, "supplier_identity", sg)
+                supplier_memory.record_supplier_learning(
+                    db_path=db_path,
+                    gstin=sg,
+                    canonical_name=f"SUPPLIER {idx % 4} TRADERS",
+                    preferred_direction="Purchase",
+                    preferred_recognition_mode="Item Invoice",
+                    hsn_rates=[{"hsnSac": "17011490", "gstRate": 5.0, "description": "Sugar"}],
+                    invoice_number=f"INV-{idx:03d}",
+                    client_gstin=CLIENT_GSTIN,
+                )
+                ai_self_learning.save_layout_rule(
+                    db_path=db_path,
+                    raw_text=sample_html,
+                    supplier_gstin=sg,
+                    supplier_name=f"SUPPLIER {idx % 4} TRADERS",
+                    rule_dict={"columnAliases": {"description of goods": "desc"}},
+                    invoice_number=f"INV-{idx:03d}",
+                    client_gstin=CLIENT_GSTIN,
+                )
+                res = ai_self_learning.lookup_layout_rules(
+                    db_path=db_path,
+                    raw_text=sample_html,
+                    supplier_gstin=sg,
+                    supplier_name=f"SUPPLIER {idx % 4} TRADERS",
+                    client_gstin=CLIENT_GSTIN,
+                )
+                self.assertTrue(res["matched"])
+                ex = ai_self_learning.retrieve_similar_layout_examples(
+                    db_path=db_path,
+                    raw_text=sample_html,
+                    supplier_gstin=sg,
+                    client_gstin=CLIENT_GSTIN,
+                    top_k=2,
+                )
+                self.assertTrue(len(ex) >= 1)
+
+            with ThreadPoolExecutor(max_workers=12, thread_name_prefix="SqliteStress") as pool:
+                list(pool.map(_worker, range(24)))
+
+            stats = supplier_memory.get_memory_stats(db_path)
+            self.assertGreaterEqual(stats["profiles"], 1)
+            self.assertGreaterEqual(stats["layoutRules"], 1)
+            self.assertGreaterEqual(stats["layoutExamples"], 1)
+            Path(db_path).unlink()
+            self.assertFalse(Path(db_path).exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

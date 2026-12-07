@@ -2144,14 +2144,10 @@ def serve_warm_daemon(
                 and not manager._stopped
                 and os.environ.get("AAH_IVC_SKIP_PADDLEX") != "1"
             ):
-                from preprocess import _get_paddlex_models, _probe_paddlex_safe
+                from preprocess import prewarm_paddlex_models
 
-                if (
-                    _probe_paddlex_safe(manager.paddlex_cache)
-                    and not stop_event.is_set()
-                    and not manager._stopped
-                ):
-                    _get_paddlex_models(manager.paddlex_cache)
+                if not stop_event.is_set() and not manager._stopped:
+                    prewarm_paddlex_models(manager.paddlex_cache)
         except Exception:
             pass
 

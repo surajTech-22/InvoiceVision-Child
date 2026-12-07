@@ -21,6 +21,8 @@ import math
 import re
 import sqlite3
 import struct
+import threading
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -33,6 +35,8 @@ except Exception:
 EMBED_DIM = 384
 
 _CLEAN_GSTIN_RE = re.compile(r"[^A-Z0-9]")
+_SQLITE_VEC_LOCK = threading.RLock()
+_SCHEMA_READY_PATHS: set[str] = set()
 
 
 def _utc_now() -> str:
@@ -245,108 +249,152 @@ def cosine_similarity(a: List[float], b: List[float]) -> float:
     return dot / (na * nb)
 
 
-def ensure_self_learning_schema(conn: sqlite3.Connection) -> bool:
+def _norm_db_key(db_path: Optional[str]) -> Optional[str]:
+    if not db_path:
+        return None
+    return str(Path(db_path).resolve()).lower()
+
+
+def _is_schema_ready(db_path: Optional[str]) -> bool:
+    key = _norm_db_key(db_path)
+    if not key or not db_path:
+        return False
+    if key not in _SCHEMA_READY_PATHS:
+        return False
+    p = Path(db_path)
+    if not p.is_file() or p.stat().st_size <= 0:
+        _SCHEMA_READY_PATHS.discard(key)
+        return False
+    return True
+
+
+def ensure_self_learning_schema(
+    conn: sqlite3.Connection,
+    *,
+    db_path: Optional[str] = None,
+    load_vec: bool = True,
+) -> bool:
     """Create self-learning layout/vector/FTS5 tables safely. Returns True if sqlite-vec loaded."""
-    vec_ready = False
-    if sqlite_vec is not None:
-        try:
-            conn.enable_load_extension(True)
-            sqlite_vec.load(conn)
-            vec_ready = True
-        except Exception:
-            vec_ready = False
+    with _SQLITE_VEC_LOCK:
+        vec_ready = False
+        if load_vec and sqlite_vec is not None:
+            try:
+                conn.enable_load_extension(True)
+                sqlite_vec.load(conn)
+                vec_ready = True
+            except Exception:
+                vec_ready = False
+            finally:
+                try:
+                    conn.enable_load_extension(False)
+                except Exception:
+                    pass
 
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS supplier_layout_rules (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            supplier_gstin TEXT NOT NULL DEFAULT '',
-            supplier_name_norm TEXT NOT NULL DEFAULT '',
-            layout_hash TEXT NOT NULL DEFAULT '',
-            header_signature TEXT NOT NULL DEFAULT '',
-            rule_json TEXT NOT NULL,
-            source TEXT NOT NULL DEFAULT 'user_confirmed',
-            confidence REAL NOT NULL DEFAULT 0.85,
-            hit_count INTEGER NOT NULL DEFAULT 1,
-            success_count INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            UNIQUE(supplier_gstin, layout_hash)
-        );
-        CREATE INDEX IF NOT EXISTS idx_slr_hash ON supplier_layout_rules(layout_hash);
-        CREATE INDEX IF NOT EXISTS idx_slr_gstin ON supplier_layout_rules(supplier_gstin);
+        if _is_schema_ready(db_path):
+            return vec_ready
 
-        CREATE TABLE IF NOT EXISTS layout_memory_examples (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            supplier_gstin TEXT NOT NULL DEFAULT '',
-            supplier_name TEXT NOT NULL DEFAULT '',
-            layout_hash TEXT NOT NULL DEFAULT '',
-            header_signature TEXT NOT NULL DEFAULT '',
-            invoice_number TEXT NOT NULL DEFAULT '',
-            ocr_excerpt TEXT NOT NULL DEFAULT '',
-            resolved_summary_json TEXT NOT NULL DEFAULT '{}',
-            rule_json TEXT NOT NULL DEFAULT '{}',
-            embedding BLOB,
-            quality_score REAL NOT NULL DEFAULT 1.0,
-            created_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_lme_hash ON layout_memory_examples(layout_hash);
-        CREATE INDEX IF NOT EXISTS idx_lme_gstin ON layout_memory_examples(supplier_gstin);
-
-        CREATE TABLE IF NOT EXISTS learned_region_labels (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            scope TEXT NOT NULL DEFAULT 'global',
-            supplier_gstin TEXT NOT NULL DEFAULT '',
-            agent_name TEXT NOT NULL,
-            field_role TEXT NOT NULL DEFAULT '',
-            label_text TEXT NOT NULL,
-            label_norm TEXT NOT NULL,
-            user_hint TEXT NOT NULL DEFAULT '',
-            discount_mode TEXT NOT NULL DEFAULT '',
-            hit_count INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            UNIQUE(scope, supplier_gstin, agent_name, field_role, label_norm)
-        );
-        CREATE INDEX IF NOT EXISTS idx_learned_region_labels_lookup
-            ON learned_region_labels(scope, supplier_gstin, agent_name);
-        """
-    )
-    try:
-        conn.execute(
+        conn.executescript(
             """
-            CREATE VIRTUAL TABLE IF NOT EXISTS layout_examples_fts USING fts5(
-                example_id UNINDEXED,
-                supplier_gstin,
-                supplier_name,
-                header_signature,
-                ocr_excerpt
-            )
+            CREATE TABLE IF NOT EXISTS supplier_layout_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                supplier_gstin TEXT NOT NULL DEFAULT '',
+                supplier_name_norm TEXT NOT NULL DEFAULT '',
+                layout_hash TEXT NOT NULL DEFAULT '',
+                header_signature TEXT NOT NULL DEFAULT '',
+                rule_json TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'user_confirmed',
+                confidence REAL NOT NULL DEFAULT 0.85,
+                hit_count INTEGER NOT NULL DEFAULT 1,
+                success_count INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(supplier_gstin, layout_hash)
+            );
+            CREATE INDEX IF NOT EXISTS idx_slr_hash ON supplier_layout_rules(layout_hash);
+            CREATE INDEX IF NOT EXISTS idx_slr_gstin ON supplier_layout_rules(supplier_gstin);
+
+            CREATE TABLE IF NOT EXISTS layout_memory_examples (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                supplier_gstin TEXT NOT NULL DEFAULT '',
+                supplier_name TEXT NOT NULL DEFAULT '',
+                layout_hash TEXT NOT NULL DEFAULT '',
+                header_signature TEXT NOT NULL DEFAULT '',
+                invoice_number TEXT NOT NULL DEFAULT '',
+                ocr_excerpt TEXT NOT NULL DEFAULT '',
+                resolved_summary_json TEXT NOT NULL DEFAULT '{}',
+                rule_json TEXT NOT NULL DEFAULT '{}',
+                embedding BLOB,
+                quality_score REAL NOT NULL DEFAULT 1.0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_lme_hash ON layout_memory_examples(layout_hash);
+            CREATE INDEX IF NOT EXISTS idx_lme_gstin ON layout_memory_examples(supplier_gstin);
+
+            CREATE TABLE IF NOT EXISTS learned_region_labels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope TEXT NOT NULL DEFAULT 'global',
+                supplier_gstin TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL,
+                field_role TEXT NOT NULL DEFAULT '',
+                label_text TEXT NOT NULL,
+                label_norm TEXT NOT NULL,
+                user_hint TEXT NOT NULL DEFAULT '',
+                discount_mode TEXT NOT NULL DEFAULT '',
+                hit_count INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(scope, supplier_gstin, agent_name, field_role, label_norm)
+            );
+            CREATE INDEX IF NOT EXISTS idx_learned_region_labels_lookup
+                ON learned_region_labels(scope, supplier_gstin, agent_name);
             """
         )
-    except Exception:
-        pass
-
-    if vec_ready:
         try:
             conn.execute(
-                f"CREATE VIRTUAL TABLE IF NOT EXISTS layout_examples_vec USING vec0(embedding float[{EMBED_DIM}])"
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS layout_examples_fts USING fts5(
+                    example_id UNINDEXED,
+                    supplier_gstin,
+                    supplier_name,
+                    header_signature,
+                    ocr_excerpt
+                )
+                """
             )
         except Exception:
-            vec_ready = False
-    conn.commit()
-    return vec_ready
+            pass
+
+        if vec_ready:
+            try:
+                conn.execute(
+                    f"CREATE VIRTUAL TABLE IF NOT EXISTS layout_examples_vec USING vec0(embedding float[{EMBED_DIM}])"
+                )
+            except Exception:
+                vec_ready = False
+        conn.commit()
+        key = _norm_db_key(db_path)
+        if key:
+            _SCHEMA_READY_PATHS.add(key)
+        return vec_ready
 
 
-def _open_db(db_path: str) -> Optional[Tuple[sqlite3.Connection, bool]]:
+def _open_db(db_path: str, *, need_vec: bool = False) -> Optional[Tuple[sqlite3.Connection, bool]]:
     if not db_path:
         return None
     p = Path(db_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p), timeout=5.0)
+    conn = sqlite3.connect(str(p), timeout=15.0)
     conn.row_factory = sqlite3.Row
-    vec_ready = ensure_self_learning_schema(conn)
-    return conn, vec_ready
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        with _SQLITE_VEC_LOCK:
+            load_vec = need_vec or not _is_schema_ready(str(p))
+            vec_ready = ensure_self_learning_schema(conn, db_path=str(p), load_vec=load_vec)
+        return conn, vec_ready
+    except Exception:
+        conn.close()
+        raise
 
 
 def _merge_rules(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
@@ -854,7 +902,7 @@ def retrieve_similar_layout_examples(
     """Retrieve closest historical invoice layouts using sqlite-vec + FTS5/cosine fallback."""
     if not db_path or not Path(db_path).exists():
         return []
-    opened = _open_db(db_path)
+    opened = _open_db(db_path, need_vec=True)
     if not opened:
         return []
     conn, vec_ready = opened
@@ -868,16 +916,17 @@ def retrieve_similar_layout_examples(
 
         if vec_ready:
             try:
-                knn_rows = conn.execute(
-                    """
-                    SELECT e.*, v.distance
-                    FROM layout_examples_vec v
-                    JOIN layout_memory_examples e ON e.id = v.rowid
-                    WHERE v.embedding MATCH ? AND k = ?
-                    ORDER BY v.distance ASC
-                    """,
-                    (pack_f32(q_vec), max(1, int(top_k) * 2)),
-                ).fetchall()
+                with _SQLITE_VEC_LOCK:
+                    knn_rows = conn.execute(
+                        """
+                        SELECT e.*, v.distance
+                        FROM layout_examples_vec v
+                        JOIN layout_memory_examples e ON e.id = v.rowid
+                        WHERE v.embedding MATCH ? AND k = ?
+                        ORDER BY v.distance ASC
+                        """,
+                        (pack_f32(q_vec), max(1, int(top_k) * 2)),
+                    ).fetchall()
                 for row in knn_rows:
                     if cg and _norm_gstin(row["supplier_gstin"]) == cg:
                         continue
@@ -1133,9 +1182,13 @@ def lookup_layout_rules(
             except Exception:
                 corrections = []
 
-        learned_labels = load_learned_region_labels(db_path, supplier_gstin=sg)
-
+    except Exception:
+        return empty
+    finally:
         conn.close()
+
+    try:
+        learned_labels = load_learned_region_labels(db_path, supplier_gstin=sg)
         similar = retrieve_similar_layout_examples(db_path, raw_text, sg, cg, top_k=2)
 
         # If no direct rule matched, borrow safe generic rules from high-similarity (>=0.82) layout exemplar
@@ -1193,10 +1246,6 @@ def lookup_layout_rules(
             "similarExamples": similar,
         }
     except Exception:
-        try:
-            conn.close()
-        except Exception:
-            pass
         return empty
 
 
@@ -1227,11 +1276,13 @@ def save_layout_rule(
     sname_norm = _norm_name(supplier_name)
     now = _utc_now()
 
-    opened = _open_db(db_path)
-    if not opened:
-        return {"saved": False, "reason": "open_failed"}
-    conn, vec_ready = opened
-    try:
+    with ExitStack() as stack:
+        stack.enter_context(_SQLITE_VEC_LOCK)
+        opened = _open_db(db_path, need_vec=True)
+        if not opened:
+            return {"saved": False, "reason": "open_failed"}
+        conn, vec_ready = opened
+        stack.callback(conn.close)
         saved_rule = False
         if rule_dict:
             existing = conn.execute(
@@ -1349,8 +1400,6 @@ def save_layout_rule(
 
         conn.commit()
         return {"saved": True, "savedRule": saved_rule, "layoutHash": lhash, "exampleId": ex_id}
-    finally:
-        conn.close()
 
 
 def synthesize_and_save_layout_rule(
