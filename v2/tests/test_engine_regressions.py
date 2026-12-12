@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.17")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.19")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4670,7 +4670,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.17")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.19")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4827,7 +4827,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.17")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.19")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5272,6 +5272,191 @@ Net Amount Payable 7515.00"""
             self.assertGreaterEqual(stats["layoutExamples"], 1)
             Path(db_path).unlink()
             self.assertFalse(Path(db_path).exists())
+
+    def test_gpu_worker_unified_bank_ocr_role_and_openai_routes(self) -> None:
+        import argparse
+        import json
+        import sys
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        gpu_dir = str(Path(__file__).resolve().parent.parent / "gpu_worker")
+        if gpu_dir not in sys.path:
+            sys.path.insert(0, gpu_dir)
+        import gpu_worker_server as gws
+
+        self.assertEqual(gws.WORKER_VERSION, "2.10.19")
+        self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
+        self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
+        self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
+        self.assertEqual(gws._normalize_role_name("qwen"), "qwen")
+        self.assertEqual(gws._vram_group_for_role("bank_ocr"), "bank_ocr")
+        self.assertEqual(gws._vram_group_for_role("ocr"), "small")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            bank_m = td_p / "PaddleOCR-VL-1.6-GGUF.gguf"
+            bank_mm = td_p / "PaddleOCR-VL-1.6-GGUF-mmproj.gguf"
+            lighton_m = td_p / "LightOnOCR-2-1B-Q8_0.gguf"
+            lighton_m.write_bytes(b"0" * 16)
+            args = argparse.Namespace(
+                llama_server=str(td_p / "llama-server.exe"),
+                lighton_model=str(lighton_m),
+                lighton_mmproj=str(td_p / "mmproj-lighton.gguf"),
+                qwen_model=str(td_p / "qwen.gguf"),
+                qwen_mmproj=str(td_p / "mmproj-qwen.gguf"),
+                table_helper_model=str(td_p / "glm.gguf"),
+                table_helper_mmproj=str(td_p / "mmproj-glm.gguf"),
+                bank_ocr_model=str(bank_m),
+                bank_ocr_mmproj=str(bank_mm),
+                ocr_ctx=8192,
+                qwen_ctx=8192,
+                table_helper_ctx=8192,
+                bank_ocr_ctx=16384,
+                ocr_ngl=99,
+                qwen_ngl=99,
+                table_helper_ngl=99,
+                bank_ocr_ngl=99,
+                threads=4,
+                log_dir=str(td_p / "logs"),
+                auto_download_table_helper=False,
+                auto_download_bank_ocr=False,
+            )
+            sup = gws.SingleSlotGpuSupervisor(args)
+            self.assertFalse(sup.bank_ocr_ready())
+
+            # Fake backend llama-server to verify request proxying and role routing
+            captured = []
+
+            class FakeLlama(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *a):
+                    return
+
+                def do_POST(self):
+                    ln = int(self.headers.get("Content-Length") or "0")
+                    body = json.loads(self.rfile.read(ln).decode("utf-8"))
+                    captured.append((self.path, body))
+                    out = json.dumps({"choices": [{"message": {"content": "BANK_OK"}}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+            fake_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeLlama)
+            fake_port = fake_srv.server_address[1]
+            threading.Thread(target=fake_srv.serve_forever, daemon=True).start()
+
+            ensured_roles = []
+            stopped_roles = []
+
+            class _AliveProc:
+                pid = 4242
+                def poll(self):
+                    return None
+                def terminate(self):
+                    pass
+                def wait(self, timeout=None):
+                    return 0
+
+            def _fake_start(norm_role, *, coresident):
+                ensured_roles.append((norm_role, coresident))
+                sup.loaded_slots[norm_role] = {
+                    "role": norm_role,
+                    "port": fake_port,
+                    "proc": _AliveProc(),
+                    "job": None,
+                    "log_file": None,
+                    "last_used": 0.0,
+                    "coresident": coresident,
+                }
+                sup._sync_legacy_active_locked(preferred_role=norm_role)
+                return fake_port
+
+            orig_stop = sup._stop_slot_locked
+            def _tracked_stop(role):
+                stopped_roles.append(role)
+                return orig_stop(role)
+
+            sup._start_slot_locked = _fake_start  # type: ignore[method-assign]
+            sup._stop_slot_locked = _tracked_stop  # type: ignore[method-assign]
+
+            # Switching ocr -> bank_ocr -> ocr must cleanly unload exclusive bank_ocr slot
+            sup.ensure_role("ocr")
+            sup.ensure_role("bank_ocr")
+            self.assertIn("ocr", stopped_roles)
+            self.assertEqual(list(sup.loaded_slots.keys()), ["bank_ocr"])
+            sup.ensure_role("ocr")
+            self.assertIn("bank_ocr", stopped_roles)
+            self.assertEqual(list(sup.loaded_slots.keys()), ["ocr"])
+
+            # Verify HTTP endpoints: auth (Bearer + X-API-Key), /health, /bank-ocr/v1/models, /bank-ocr/v1/chat/completions
+            sched = gws._GpuRoleScheduler()
+            handler_cls = gws.create_handler_class(sup, sched, api_key="secret123")
+            worker_srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            wport = worker_srv.server_address[1]
+            threading.Thread(target=worker_srv.serve_forever, daemon=True).start()
+            try:
+                base = f"http://127.0.0.1:{wport}"
+                # Unauthorized rejected
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/health", timeout=3)
+                self.assertEqual(ctx.exception.code, 401)
+
+                # /health with Bearer auth
+                req = urllib.request.Request(f"{base}/health", headers={"Authorization": "Bearer secret123"})
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(health["ok"])
+                self.assertEqual(health["workerVersion"], "2.10.19")
+                self.assertFalse(health["bankOcrModelReady"])
+                self.assertIn("bank_ocr", health["supportedRoles"])
+
+                # /bank-ocr/v1/models returns 503 when model files missing
+                req = urllib.request.Request(f"{base}/bank-ocr/v1/models", headers={"Authorization": "Bearer secret123"})
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=3)
+                self.assertEqual(ctx.exception.code, 503)
+
+                # Simulate ready Bank OCR GGUF files (mock bank_ocr_ready)
+                sup.bank_ocr_ready = lambda: True  # type: ignore[method-assign]
+                req = urllib.request.Request(f"{base}/bank-ocr/v1/models", headers={"Authorization": "Bearer secret123"})
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    models = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(models["object"], "list")
+                self.assertEqual(models["data"][0]["id"], "PaddleOCR-VL-1.6-GGUF")
+
+                # POST /bank-ocr/v1/chat/completions routes directly to bank_ocr role
+                payload = json.dumps({"model": "PaddleOCR-VL-1.6-GGUF", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{base}/bank-ocr/v1/chat/completions",
+                    data=payload,
+                    headers={"Authorization": "Bearer secret123", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(res["choices"][0]["message"]["content"], "BANK_OK")
+                self.assertEqual(list(sup.loaded_slots.keys()), ["bank_ocr"])
+                self.assertTrue(len(captured) == 1 and captured[0][0] == "/v1/chat/completions")
+                self.assertNotIn("model_role", captured[0][1])
+
+                # Check _role_cmd for bank_ocr builds valid PaddleOCR-VL command
+                bank_m.write_bytes(b"1" * 16)
+                bank_mm.write_bytes(b"2" * 16)
+                cmd, mpath = sup._role_cmd("bank_ocr", 55555)
+                self.assertEqual(mpath, bank_m)
+                self.assertIn("--mmproj", cmd)
+                self.assertIn("-ngl", cmd)
+                self.assertIn("99", cmd)
+                self.assertNotIn("--repeat-penalty", cmd)
+            finally:
+                worker_srv.shutdown()
+                worker_srv.server_close()
+                fake_srv.shutdown()
+                fake_srv.server_close()
 
 
 if __name__ == "__main__":

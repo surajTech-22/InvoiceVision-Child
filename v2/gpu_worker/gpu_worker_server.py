@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Lightweight GPU LAN server for InvoiceVision-Child.
+"""Lightweight GPU LAN server for InvoiceVision-Child and AAH Bank OCR.
 
 Designed for 6 GB VRAM / 8 GB RAM laptops (e.g. RTX 3050 Laptop GPU):
 - Keeps small 1B/OCR models ("ocr" LightOnOCR-2-1B + "table_helper" GLM-OCR-Q8_0)
   warm simultaneously (Dual-Small-Slot co-residency, ~2.76 GB weights total) with
   automatic single-slot fallback if co-loading hits VRAM limits.
-- Terminates active small models and waits for free VRAM before loading large "qwen" (Qwen3-VL-4B).
+- Terminates active models before loading exclusive roles: "qwen" (Qwen3-VL-4B)
+  or "bank_ocr" (PaddleOCR-VL-1.6-GGUF for AAH Bank Statement OCR).
 - Auto-unloads idle GPU processes so the laptop reclaims full VRAM/RAM.
-- Proxies /v1/chat/completions (streaming SSE and standard JSON).
+- Proxies /v1/chat/completions, /bank-ocr/v1/chat/completions (OpenAI-compatible
+  for PaddleX llama-cpp-server backend), /v1/models, /bank-ocr/v1/models, /warmup,
+  and /health.
 """
 from __future__ import annotations
 
@@ -32,10 +35,12 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-WORKER_VERSION = "2.10.18"
+WORKER_VERSION = "2.10.19"
 SMALL_CO_RESIDENT_ROLES = ("ocr", "table_helper")
 GLM_OCR_MODEL_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf"
 GLM_OCR_MMPROJ_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf"
+PADDLE_BANK_OCR_MODEL_URL = "https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/PaddleOCR-VL-1.6-GGUF.gguf"
+PADDLE_BANK_OCR_MMPROJ_URL = "https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/PaddleOCR-VL-1.6-GGUF-mmproj.gguf"
 
 
 def _probe_machine_specs() -> Dict[str, Any]:
@@ -174,11 +179,25 @@ class SingleSlotGpuSupervisor:
         self.machine_specs: Dict[str, Any] = _probe_machine_specs()
         self.table_helper_downloading: bool = False
         self.table_helper_download_error: str = ""
+        self.bank_ocr_downloading: bool = False
+        self.bank_ocr_download_error: str = ""
 
     def table_helper_ready(self) -> bool:
         try:
             m = Path(self.args.table_helper_model)
             mm = Path(self.args.table_helper_mmproj)
+            return m.is_file() and m.stat().st_size >= 10_000_000 and mm.is_file() and mm.stat().st_size >= 10_000_000
+        except Exception:
+            return False
+
+    def bank_ocr_ready(self) -> bool:
+        try:
+            bm = str(getattr(self.args, "bank_ocr_model", "") or "")
+            bmm = str(getattr(self.args, "bank_ocr_mmproj", "") or "")
+            if not bm or not bmm:
+                return False
+            m = Path(bm)
+            mm = Path(bmm)
             return m.is_file() and m.stat().st_size >= 10_000_000 and mm.is_file() and mm.stat().st_size >= 10_000_000
         except Exception:
             return False
@@ -258,6 +277,34 @@ class SingleSlotGpuSupervisor:
 
         threading.Thread(target=_bg, daemon=True, name="table-helper-dl").start()
 
+    def start_bank_ocr_download_bg(self, stop_ev: threading.Event) -> None:
+        if not getattr(self.args, "auto_download_bank_ocr", True) or self.bank_ocr_ready():
+            return
+
+        def _bg() -> None:
+            self.bank_ocr_downloading = True
+            self.bank_ocr_download_error = ""
+            try:
+                for target_str, url in (
+                    (self.args.bank_ocr_model, PADDLE_BANK_OCR_MODEL_URL),
+                    (self.args.bank_ocr_mmproj, PADDLE_BANK_OCR_MMPROJ_URL),
+                ):
+                    if stop_ev.is_set():
+                        return
+                    target = Path(target_str)
+                    if target.is_file() and target.stat().st_size >= 10_000_000:
+                        continue
+                    print(f"[GPU Worker] Downloading Bank OCR asset {target.name}...", flush=True)
+                    self._download_file_atomic(url, target, stop_ev)
+                    print(f"[GPU Worker] Bank OCR asset ready: {target.name}", flush=True)
+            except Exception as ex:
+                self.bank_ocr_download_error = str(ex)
+                print(f"[GPU Worker] Bank OCR background download deferred/failed: {ex}", flush=True)
+            finally:
+                self.bank_ocr_downloading = False
+
+        threading.Thread(target=_bg, daemon=True, name="bank-ocr-dl").start()
+
     def _sync_legacy_active_locked(self, preferred_role: str = "") -> None:
         with self.state_lock:
             alive_slots = {
@@ -321,6 +368,28 @@ class SingleSlotGpuSupervisor:
             self.active_log_file = None
 
     def _role_cmd(self, role: str, port: int, *, coresident: bool = False) -> tuple[list[str], Path]:
+        if role == "bank_ocr":
+            model = Path(self.args.bank_ocr_model)
+            mmproj = Path(self.args.bank_ocr_mmproj)
+            ctx_val = int(self.args.bank_ocr_ctx)
+            ngl = str(self.args.bank_ocr_ngl)
+            if not model.is_file():
+                raise FileNotFoundError(f"Model file missing for role=bank_ocr: {model}")
+            cmd = [
+                str(Path(self.args.llama_server)),
+                "-m", str(model),
+                "--host", "127.0.0.1",
+                "--port", str(port),
+                "-ngl", ngl,
+                "-t", str(self.args.threads),
+                "-np", "1",
+                "-c", str(ctx_val),
+                "--temp", "0",
+                "--no-warmup",
+            ]
+            if mmproj.is_file():
+                cmd.extend(["--mmproj", str(mmproj)])
+            return cmd, model
         if role == "qwen":
             model = Path(self.args.qwen_model)
             mmproj = Path(self.args.qwen_mmproj)
@@ -420,13 +489,7 @@ class SingleSlotGpuSupervisor:
         raise TimeoutError(f"GPU llama-server health timeout for role={norm_role}")
 
     def ensure_role(self, role: str) -> int:
-        r_low = str(role or "").strip().lower()
-        if r_low in ("qwen", "vision", "text"):
-            norm_role = "qwen"
-        elif r_low in ("table_helper", "table-helper", "table", "glm_ocr", "glm-ocr"):
-            norm_role = "table_helper"
-        else:
-            norm_role = "ocr"
+        norm_role = _normalize_role_name(role)
         with self.lock:
             with self.state_lock:
                 now = time.monotonic()
@@ -455,9 +518,12 @@ class SingleSlotGpuSupervisor:
                     self._stop_slot_locked(dead_r)
 
                 if norm_role in SMALL_CO_RESIDENT_ROLES and self.co_residency_enabled:
-                    # Unload large 'qwen' if loaded, keep the sibling small model warm
-                    if "qwen" in self.loaded_slots:
-                        self._stop_slot_locked("qwen")
+                    # Unload any exclusive slot ('qwen', 'bank_ocr', etc.), keep sibling small model warm
+                    for exclusive_r in [
+                        r for r in list(self.loaded_slots.keys())
+                        if r not in SMALL_CO_RESIDENT_ROLES
+                    ]:
+                        self._stop_slot_locked(exclusive_r)
                     has_sibling = any(
                         r in self.loaded_slots and r != norm_role
                         for r in SMALL_CO_RESIDENT_ROLES
@@ -523,6 +589,11 @@ class SingleSlotGpuSupervisor:
                 "tableHelperDownloading": bool(self.table_helper_downloading),
                 "tableHelperModel": Path(self.args.table_helper_model).name,
                 "tableHelperDownloadError": str(self.table_helper_download_error or ""),
+                "bankOcrModelReady": self.bank_ocr_ready(),
+                "bankOcrDownloading": bool(self.bank_ocr_downloading),
+                "bankOcrModel": Path(str(getattr(self.args, "bank_ocr_model", "") or "PaddleOCR-VL-1.6-GGUF.gguf")).name,
+                "bankOcrDownloadError": str(self.bank_ocr_download_error or ""),
+                "supportedRoles": ["ocr", "table_helper", "qwen", "bank_ocr"],
                 "llamaServerFound": Path(self.args.llama_server).is_file(),
                 "schedulerMode": "role_grouped",
             }
@@ -554,6 +625,26 @@ def resolve_defaults() -> Dict[str, Path]:
             models_dir = md
     base_rt = Path(r"C:\AccountingAutomationHub\InvoiceVisionChild\Runtime")
     md_eff = models_dir or (base_rt / "models")
+    bank_model = md_eff / "paddleocr-vl-1.6" / "PaddleOCR-VL-1.6-GGUF.gguf"
+    bank_mmproj = md_eff / "paddleocr-vl-1.6" / "PaddleOCR-VL-1.6-GGUF-mmproj.gguf"
+    if not (bank_model.is_file() and bank_mmproj.is_file()):
+        protected_root = Path(r"C:\ProgramData\AAH-BankOCR-Protected\versions")
+        if protected_root.is_dir():
+            for ver_dir in sorted(protected_root.iterdir(), reverse=True):
+                cand_m = ver_dir / "_llama_models" / "PaddleOCR-VL-1.6-GGUF.gguf"
+                cand_mm = ver_dir / "_llama_models" / "PaddleOCR-VL-1.6-GGUF-mmproj.gguf"
+                try:
+                    if (
+                        cand_m.is_file()
+                        and cand_m.stat().st_size >= 10_000_000
+                        and cand_mm.is_file()
+                        and cand_mm.stat().st_size >= 10_000_000
+                    ):
+                        bank_model = cand_m
+                        bank_mmproj = cand_mm
+                        break
+                except Exception:
+                    continue
     return {
         "llama_server": llama_srv or (base_rt / "llama_bin" / "llama-server.exe"),
         "lighton_model": md_eff / "lightonocr-2-1b" / "LightOnOCR-2-1B-Q8_0.gguf",
@@ -562,12 +653,18 @@ def resolve_defaults() -> Dict[str, Path]:
         "qwen_mmproj": md_eff / "qwen3-vl-4b" / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
         "table_helper_model": md_eff / "glm-ocr" / "GLM-OCR-Q8_0.gguf",
         "table_helper_mmproj": md_eff / "glm-ocr" / "mmproj-GLM-OCR-Q8_0.gguf",
+        "bank_ocr_model": bank_model,
+        "bank_ocr_mmproj": bank_mmproj,
         "log_dir": Path(os.environ.get("LOCALAPPDATA") or script_dir) / "InvoiceVisionChild" / "GpuWorkerLogs",
     }
 
 
 def _normalize_role_name(role: str) -> str:
     r_low = str(role or "").strip().lower()
+    if r_low in ("bank_ocr", "bank-ocr", "bank", "paddleocr", "paddleocr-vl", "paddleocr-vl-1.6", "paddleocr-vl-1.6-gguf"):
+        return "bank_ocr"
+    if "paddleocr" in r_low or r_low.startswith("bank_ocr") or r_low.startswith("bank-ocr"):
+        return "bank_ocr"
     if r_low in ("qwen", "vision", "text"):
         return "qwen"
     if r_low in ("table_helper", "table-helper", "table", "glm_ocr", "glm-ocr"):
@@ -576,34 +673,48 @@ def _normalize_role_name(role: str) -> str:
 
 
 def _vram_group_for_role(role: str) -> str:
-    return "qwen" if _normalize_role_name(role) == "qwen" else "small"
+    norm = _normalize_role_name(role)
+    if norm == "qwen":
+        return "qwen"
+    if norm == "bank_ocr":
+        return "bank_ocr"
+    return "small"
 
 
 class _GpuRoleScheduler:
     """Groups co-resident 'small' requests (ocr + table_helper) together to eliminate 6GB VRAM swap thrashing,
-    while capping consecutive group streaks so 'qwen' requests never starve."""
+    while cycling fairly across exclusive groups ('qwen', 'bank_ocr') so no role starves."""
+
+    _GROUPS = ("small", "qwen", "bank_ocr")
 
     def __init__(self, initial_group: str = "small", max_group_streak: int = 6) -> None:
         self._cond = threading.Condition()
         self._busy = False
-        self._current_group = initial_group if initial_group in ("small", "qwen") else "small"
+        self._current_group = initial_group if initial_group in self._GROUPS else "small"
         self._active_group = ""
         self._waiters: Dict[str, deque[threading.Event]] = {
-            "small": deque(),
-            "qwen": deque(),
+            g: deque() for g in self._GROUPS
         }
         self._group_streak = 0
         self._max_group_streak = max(1, int(max_group_streak))
+
+    def _next_other_with_waiters(self, cur: str) -> str:
+        idx = self._GROUPS.index(cur)
+        for offset in range(1, len(self._GROUPS)):
+            cand = self._GROUPS[(idx + offset) % len(self._GROUPS)]
+            if self._waiters[cand]:
+                return cand
+        return ""
 
     def _wake_next_locked(self) -> None:
         if self._busy:
             return
         cur = self._current_group
-        other = "qwen" if cur == "small" else "small"
+        other = self._next_other_with_waiters(cur)
         chosen = ""
-        if self._waiters[cur] and (not self._waiters[other] or self._group_streak < self._max_group_streak):
+        if self._waiters[cur] and (not other or self._group_streak < self._max_group_streak):
             chosen = cur
-        elif self._waiters[other]:
+        elif other:
             chosen = other
             self._current_group = other
             self._group_streak = 0
@@ -643,53 +754,11 @@ class _GpuRoleScheduler:
             self.release()
 
 
-def main() -> int:
-    d = resolve_defaults()
-    p = argparse.ArgumentParser(description="InvoiceVision-Child LAN Single-Slot GPU Worker")
-    p.add_argument("--host", default="0.0.0.0")
-    p.add_argument("--port", type=int, default=8081)
-    p.add_argument("--api-key", default=os.environ.get("AAH_GPU_WORKER_KEY", ""))
-    p.add_argument("--llama-server", default=str(d["llama_server"]))
-    p.add_argument("--lighton-model", default=str(d["lighton_model"]))
-    p.add_argument("--lighton-mmproj", default=str(d["lighton_mmproj"]))
-    p.add_argument("--qwen-model", default=str(d["qwen_model"]))
-    p.add_argument("--qwen-mmproj", default=str(d["qwen_mmproj"]))
-    p.add_argument("--table-helper-model", default=str(d["table_helper_model"]))
-    p.add_argument("--table-helper-mmproj", default=str(d["table_helper_mmproj"]))
-    p.add_argument("--ocr-ctx", type=int, default=12288)
-    p.add_argument("--qwen-ctx", type=int, default=8192)
-    p.add_argument("--table-helper-ctx", type=int, default=12288)
-    p.add_argument("--ocr-ngl", type=int, default=99)
-    p.add_argument("--qwen-ngl", type=int, default=99)
-    p.add_argument("--table-helper-ngl", type=int, default=99)
-    p.add_argument("--auto-download-table-helper", dest="auto_download_table_helper", action="store_true", default=True)
-    p.add_argument("--no-auto-download-table-helper", dest="auto_download_table_helper", action="store_false")
-    p.add_argument("--threads", type=int, default=8)
-    p.add_argument("--idle-unload-sec", type=float, default=300.0)
-    p.add_argument("--log-dir", default=str(d["log_dir"]))
-    args = p.parse_args()
-
-    log_dir = Path(args.log_dir)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    stdio_log_file = None
-    if sys.stdout is None or sys.stderr is None:
-        stdio_log_file = open(log_dir / "gpu_worker_server.log", "a", encoding="utf-8", errors="replace", buffering=1)
-        if sys.stdout is None:
-            sys.stdout = stdio_log_file
-        if sys.stderr is None:
-            sys.stderr = stdio_log_file
-
-    sup = SingleSlotGpuSupervisor(args)
-    api_key = str(args.api_key or "").strip()
-    stop_ev = threading.Event()
-    scheduler = _GpuRoleScheduler(initial_group="small", max_group_streak=6)
-
-    def _idle_reaper() -> None:
-        while not stop_ev.wait(10.0):
-            sup.maybe_unload_idle(args.idle_unload_sec)
-
-    threading.Thread(target=_idle_reaper, daemon=True).start()
-
+def create_handler_class(
+    sup: SingleSlotGpuSupervisor,
+    scheduler: _GpuRoleScheduler,
+    api_key: str,
+):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *msg_args: Any) -> None:
             return
@@ -700,21 +769,55 @@ def main() -> int:
             got = str(self.headers.get("X-API-Key") or "").strip()
             if got == api_key:
                 return True
+            auth = str(self.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer ") and auth[7:].strip() == api_key:
+                return True
             self.send_response(401)
             self.end_headers()
             self.wfile.write(b'{"ok":false,"error":"unauthorized"}')
             return False
 
+        def _send_json(self, status_code: int, payload: Dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self) -> None:
-            if self.path.split("?")[0] == "/health":
+            path_only = self.path.split("?", 1)[0]
+            if path_only == "/health":
                 if not self._check_auth():
                     return
-                body = json.dumps(sup.status_snapshot()).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(200, sup.status_snapshot())
+                return
+            if path_only in ("/bank-ocr/v1/models", "/v1/bank-ocr/models"):
+                if not self._check_auth():
+                    return
+                if not sup.bank_ocr_ready():
+                    err = "bank_ocr_model_downloading" if sup.bank_ocr_downloading else "bank_ocr_model_missing"
+                    self._send_json(503, {"ok": False, "error": err})
+                    return
+                model_id = Path(sup.args.bank_ocr_model).stem or "PaddleOCR-VL-1.6-GGUF"
+                self._send_json(200, {
+                    "object": "list",
+                    "data": [{"id": model_id, "object": "model", "owned_by": "aah-gpu-worker"}],
+                })
+                return
+            if path_only == "/v1/models":
+                if not self._check_auth():
+                    return
+                items = []
+                if sup.bank_ocr_ready():
+                    items.append({"id": Path(sup.args.bank_ocr_model).stem or "PaddleOCR-VL-1.6-GGUF", "object": "model", "owned_by": "aah-gpu-worker", "role": "bank_ocr"})
+                if Path(sup.args.lighton_model).is_file():
+                    items.append({"id": Path(sup.args.lighton_model).stem, "object": "model", "owned_by": "aah-gpu-worker", "role": "ocr"})
+                if sup.table_helper_ready():
+                    items.append({"id": Path(sup.args.table_helper_model).stem, "object": "model", "owned_by": "aah-gpu-worker", "role": "table_helper"})
+                if Path(sup.args.qwen_model).is_file():
+                    items.append({"id": Path(sup.args.qwen_model).stem, "object": "model", "owned_by": "aah-gpu-worker", "role": "qwen"})
+                self._send_json(200, {"object": "list", "data": items})
                 return
             self.send_response(404)
             self.end_headers()
@@ -732,6 +835,9 @@ def main() -> int:
                 except Exception:
                     role = "ocr"
                 norm_r = _normalize_role_name(role)
+                if norm_r == "bank_ocr" and not sup.bank_ocr_ready():
+                    self._send_json(503, {"ok": False, "role": norm_r, "downloading": bool(sup.bank_ocr_downloading), "error": "bank_ocr_model_not_ready"})
+                    return
                 with sup.state_lock:
                     existing = sup.loaded_slots.get(norm_r)
                     already = bool(
@@ -746,8 +852,7 @@ def main() -> int:
                         existing["last_used"] = now
                         sup.last_used = now
                 if already:
-                    body = json.dumps({"ok": True, "alreadyLoaded": True, "role": norm_r}).encode("utf-8")
-                    self.send_response(200)
+                    self._send_json(200, {"ok": True, "alreadyLoaded": True, "role": norm_r})
                 else:
                     if not in_progress:
                         def _bg_warm(r_name: str = norm_r) -> None:
@@ -758,14 +863,10 @@ def main() -> int:
                                 print(f"[GPU Worker] Warmup '{r_name}' skipped/failed: {wex}", flush=True)
 
                         threading.Thread(target=_bg_warm, daemon=True, name=f"warmup-{norm_r}").start()
-                    body = json.dumps({"ok": True, "warming": True, "role": norm_r}).encode("utf-8")
-                    self.send_response(202)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                    self._send_json(202, {"ok": True, "warming": True, "role": norm_r})
                 return
-            if path_only != "/v1/chat/completions":
+            is_bank_ocr_route = path_only in ("/bank-ocr/v1/chat/completions", "/v1/bank-ocr/chat/completions")
+            if not is_bank_ocr_route and path_only != "/v1/chat/completions":
                 self.send_response(404)
                 self.end_headers()
                 return
@@ -776,12 +877,20 @@ def main() -> int:
                 length = int(self.headers.get("Content-Length") or "0")
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 req_json = json.loads(raw.decode("utf-8"))
-                role = str(req_json.pop("model_role", "ocr") or "ocr")
-                with scheduler.slot(role):
+                explicit_role = req_json.pop("model_role", None)
+                if is_bank_ocr_route:
+                    role = "bank_ocr"
+                elif explicit_role:
+                    role = str(explicit_role)
+                else:
+                    model_hint = str(req_json.get("model") or "").strip().lower()
+                    role = "bank_ocr" if ("paddleocr" in model_hint or "bank_ocr" in model_hint or "bank-ocr" in model_hint) else "ocr"
+                norm_r = _normalize_role_name(role)
+                with scheduler.slot(norm_r):
                     with sup.state_lock:
                         sup.busy_requests += 1
                     try:
-                        port = sup.ensure_role(role)
+                        port = sup.ensure_role(norm_r)
                         is_stream = bool(req_json.get("stream"))
                         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
                         try:
@@ -823,11 +932,6 @@ def main() -> int:
                             sup.busy_requests = max(0, sup.busy_requests - 1)
                             now = time.monotonic()
                             sup.last_used = now
-                            r_low = role.strip().lower()
-                            norm_r = (
-                                "qwen" if r_low in ("qwen", "vision", "text")
-                                else ("table_helper" if r_low in ("table_helper", "table-helper", "table", "glm_ocr", "glm-ocr") else "ocr")
-                            )
                             if norm_r in sup.loaded_slots:
                                 sup.loaded_slots[norm_r]["last_used"] = now
             except Exception as ex:
@@ -835,14 +939,66 @@ def main() -> int:
                     print(f"[GPU Worker] Client stream closed mid-response: {ex}", flush=True)
                     return
                 try:
-                    err_b = json.dumps({"ok": False, "error": str(ex)}).encode("utf-8")
-                    self.send_response(500)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(err_b)))
-                    self.end_headers()
-                    self.wfile.write(err_b)
+                    self._send_json(500, {"ok": False, "error": str(ex)})
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
+
+    return Handler
+
+
+def main() -> int:
+    d = resolve_defaults()
+    p = argparse.ArgumentParser(description="InvoiceVision-Child + AAH Bank OCR LAN Single-Slot GPU Worker")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=8081)
+    p.add_argument("--api-key", default=os.environ.get("AAH_GPU_WORKER_KEY", ""))
+    p.add_argument("--llama-server", default=str(d["llama_server"]))
+    p.add_argument("--lighton-model", default=str(d["lighton_model"]))
+    p.add_argument("--lighton-mmproj", default=str(d["lighton_mmproj"]))
+    p.add_argument("--qwen-model", default=str(d["qwen_model"]))
+    p.add_argument("--qwen-mmproj", default=str(d["qwen_mmproj"]))
+    p.add_argument("--table-helper-model", default=str(d["table_helper_model"]))
+    p.add_argument("--table-helper-mmproj", default=str(d["table_helper_mmproj"]))
+    p.add_argument("--bank-ocr-model", default=str(d["bank_ocr_model"]))
+    p.add_argument("--bank-ocr-mmproj", default=str(d["bank_ocr_mmproj"]))
+    p.add_argument("--ocr-ctx", type=int, default=12288)
+    p.add_argument("--qwen-ctx", type=int, default=8192)
+    p.add_argument("--table-helper-ctx", type=int, default=12288)
+    p.add_argument("--bank-ocr-ctx", type=int, default=16384)
+    p.add_argument("--ocr-ngl", type=int, default=99)
+    p.add_argument("--qwen-ngl", type=int, default=99)
+    p.add_argument("--table-helper-ngl", type=int, default=99)
+    p.add_argument("--bank-ocr-ngl", type=int, default=99)
+    p.add_argument("--auto-download-table-helper", dest="auto_download_table_helper", action="store_true", default=True)
+    p.add_argument("--no-auto-download-table-helper", dest="auto_download_table_helper", action="store_false")
+    p.add_argument("--auto-download-bank-ocr", dest="auto_download_bank_ocr", action="store_true", default=True)
+    p.add_argument("--no-auto-download-bank-ocr", dest="auto_download_bank_ocr", action="store_false")
+    p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--idle-unload-sec", type=float, default=300.0)
+    p.add_argument("--log-dir", default=str(d["log_dir"]))
+    args = p.parse_args()
+
+    log_dir = Path(args.log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stdio_log_file = None
+    if sys.stdout is None or sys.stderr is None:
+        stdio_log_file = open(log_dir / "gpu_worker_server.log", "a", encoding="utf-8", errors="replace", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = stdio_log_file
+        if sys.stderr is None:
+            sys.stderr = stdio_log_file
+
+    sup = SingleSlotGpuSupervisor(args)
+    api_key = str(args.api_key or "").strip()
+    stop_ev = threading.Event()
+    scheduler = _GpuRoleScheduler(initial_group="small", max_group_streak=6)
+
+    def _idle_reaper() -> None:
+        while not stop_ev.wait(10.0):
+            sup.maybe_unload_idle(args.idle_unload_sec)
+
+    threading.Thread(target=_idle_reaper, daemon=True).start()
+    Handler = create_handler_class(sup, scheduler, api_key)
 
     try:
         srv = ThreadingHTTPServer((args.host, int(args.port)), Handler)
@@ -861,11 +1017,13 @@ def main() -> int:
         except Exception:
             pass
         raise
-    print(f"[GPU Worker] Listening on http://{args.host}:{args.port} (single-GPU-slot mode, idle unload={args.idle_unload_sec}s)", flush=True)
+    print(f"[GPU Worker] Listening on http://{args.host}:{args.port} (unified InvoiceVision + BankOCR GPU mode, idle unload={args.idle_unload_sec}s)", flush=True)
     print(f"[GPU Worker] OCR model  : {args.lighton_model}", flush=True)
     print(f"[GPU Worker] Qwen model : {args.qwen_model}", flush=True)
     print(f"[GPU Worker] TableHelper: {args.table_helper_model}", flush=True)
+    print(f"[GPU Worker] Bank OCR   : {args.bank_ocr_model}", flush=True)
     sup.start_table_helper_download_bg(stop_ev)
+    sup.start_bank_ocr_download_bg(stop_ev)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

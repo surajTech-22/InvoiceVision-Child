@@ -91,7 +91,7 @@ if (-not (Test-Path $LlamaServer)) {
 }
 Write-Host "CUDA llama-server.exe ready: $LlamaServer" -ForegroundColor Green
 
-# 3. Verify Models (LightOnOCR-2-1B + Qwen3-VL-4B + GLM-OCR Table Helper)
+# 3. Verify Models (LightOnOCR-2-1B + Qwen3-VL-4B + GLM-OCR Table Helper + PaddleOCR-VL-1.6 Bank OCR)
 $ModelsRoot = Join-Path $RuntimeRoot "models"
 $RequiredModels = @(
     @{ Rel = "lightonocr-2-1b\LightOnOCR-2-1B-Q8_0.gguf"; Url = "https://huggingface.co/mradermacher/LightOnOCR-2-1B-GGUF/resolve/main/LightOnOCR-2-1B.Q8_0.gguf" },
@@ -99,7 +99,9 @@ $RequiredModels = @(
     @{ Rel = "qwen3-vl-4b\Qwen3VL-4B-Instruct-Q4_K_M.gguf"; Url = "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/Qwen3VL-4B-Instruct-Q4_K_M.gguf" },
     @{ Rel = "qwen3-vl-4b\mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"; Url = "https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf" },
     @{ Rel = "glm-ocr\GLM-OCR-Q8_0.gguf"; Url = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf" },
-    @{ Rel = "glm-ocr\mmproj-GLM-OCR-Q8_0.gguf"; Url = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf" }
+    @{ Rel = "glm-ocr\mmproj-GLM-OCR-Q8_0.gguf"; Url = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf" },
+    @{ Rel = "paddleocr-vl-1.6\PaddleOCR-VL-1.6-GGUF.gguf"; Url = "https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/PaddleOCR-VL-1.6-GGUF.gguf" },
+    @{ Rel = "paddleocr-vl-1.6\PaddleOCR-VL-1.6-GGUF-mmproj.gguf"; Url = "https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/PaddleOCR-VL-1.6-GGUF-mmproj.gguf" }
 )
 $Missing = @()
 foreach ($m in $RequiredModels) {
