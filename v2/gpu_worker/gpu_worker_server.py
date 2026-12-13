@@ -35,7 +35,25 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-WORKER_VERSION = "2.10.19"
+WORKER_VERSION = "2.10.20"
+
+
+def _resolve_bank_ocr_parallel_slots(vram_gb: float, requested: int = 0) -> int:
+    """Resolve concurrent continuous-batching decode slots (-np) for PaddleOCR-VL-1.6-GGUF."""
+    if int(requested or 0) > 0:
+        return max(1, min(16, int(requested)))
+    vram = float(vram_gb or 0.0)
+    if vram >= 15.0:
+        return 8
+    if vram >= 11.0:
+        return 6
+    if vram >= 7.5:
+        return 4
+    if vram >= 5.5:
+        return 3
+    if vram >= 3.5:
+        return 2
+    return 1
 SMALL_CO_RESIDENT_ROLES = ("ocr", "table_helper")
 GLM_OCR_MODEL_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf"
 GLM_OCR_MMPROJ_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf"
@@ -177,10 +195,23 @@ class SingleSlotGpuSupervisor:
         self.log_dir = Path(args.log_dir).resolve()
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.machine_specs: Dict[str, Any] = _probe_machine_specs()
+        self.bank_ocr_parallel_slots: int = _resolve_bank_ocr_parallel_slots(
+            float(self.machine_specs.get("vramGb") or 0.0),
+            int(getattr(self.args, "bank_ocr_parallel", 0) or 0),
+        )
         self.table_helper_downloading: bool = False
         self.table_helper_download_error: str = ""
         self.bank_ocr_downloading: bool = False
         self.bank_ocr_download_error: str = ""
+
+    def _resolve_bank_ocr_ctx(self, slots: Optional[int] = None) -> int:
+        eff_slots = max(1, int(slots if slots is not None else self.bank_ocr_parallel_slots))
+        req_ctx = int(getattr(self.args, "bank_ocr_ctx", 0) or 0)
+        if req_ctx <= 0:
+            return max(16384, eff_slots * 8192)
+        if eff_slots > 1:
+            return max(req_ctx, eff_slots * 8192)
+        return req_ctx
 
     def table_helper_ready(self) -> bool:
         try:
@@ -371,7 +402,8 @@ class SingleSlotGpuSupervisor:
         if role == "bank_ocr":
             model = Path(self.args.bank_ocr_model)
             mmproj = Path(self.args.bank_ocr_mmproj)
-            ctx_val = int(self.args.bank_ocr_ctx)
+            slots = max(1, int(self.bank_ocr_parallel_slots))
+            ctx_val = self._resolve_bank_ocr_ctx(slots)
             ngl = str(self.args.bank_ocr_ngl)
             if not model.is_file():
                 raise FileNotFoundError(f"Model file missing for role=bank_ocr: {model}")
@@ -382,9 +414,12 @@ class SingleSlotGpuSupervisor:
                 "--port", str(port),
                 "-ngl", ngl,
                 "-t", str(self.args.threads),
-                "-np", "1",
+                "-np", str(slots),
                 "-c", str(ctx_val),
                 "--temp", "0",
+                "-fa", "on",
+                "-ctk", "q8_0",
+                "-ctv", "q8_0",
                 "--no-warmup",
             ]
             if mmproj.is_file():
@@ -543,7 +578,19 @@ class SingleSlotGpuSupervisor:
                         return self._start_slot_locked(norm_role, coresident=False)
                 else:
                     self._stop_current_locked()
-                    return self._start_slot_locked(norm_role, coresident=False)
+                    try:
+                        return self._start_slot_locked(norm_role, coresident=False)
+                    except Exception as ex:
+                        if norm_role == "bank_ocr" and int(self.bank_ocr_parallel_slots) > 1:
+                            print(
+                                f"[GPU Worker] Multi-slot bank_ocr start (-np {self.bank_ocr_parallel_slots}) failed ({ex}); "
+                                "falling back to -np 1.",
+                                flush=True,
+                            )
+                            self.bank_ocr_parallel_slots = 1
+                            self._stop_current_locked()
+                            return self._start_slot_locked(norm_role, coresident=False)
+                        raise
             finally:
                 with self.state_lock:
                     self.swapping = False
@@ -593,6 +640,8 @@ class SingleSlotGpuSupervisor:
                 "bankOcrDownloading": bool(self.bank_ocr_downloading),
                 "bankOcrModel": Path(str(getattr(self.args, "bank_ocr_model", "") or "PaddleOCR-VL-1.6-GGUF.gguf")).name,
                 "bankOcrDownloadError": str(self.bank_ocr_download_error or ""),
+                "bankOcrParallelSlots": int(self.bank_ocr_parallel_slots),
+                "bankOcrContextTokens": int(self._resolve_bank_ocr_ctx()),
                 "supportedRoles": ["ocr", "table_helper", "qwen", "bank_ocr"],
                 "llamaServerFound": Path(self.args.llama_server).is_file(),
                 "schedulerMode": "role_grouped",
@@ -683,20 +732,35 @@ def _vram_group_for_role(role: str) -> str:
 
 class _GpuRoleScheduler:
     """Groups co-resident 'small' requests (ocr + table_helper) together to eliminate 6GB VRAM swap thrashing,
-    while cycling fairly across exclusive groups ('qwen', 'bank_ocr') so no role starves."""
+    allows up to `bank_ocr_parallel` concurrent in-flight requests when 'bank_ocr' owns the GPU,
+    and cycles fairly across exclusive groups ('qwen', 'bank_ocr') so no role starves."""
 
     _GROUPS = ("small", "qwen", "bank_ocr")
 
-    def __init__(self, initial_group: str = "small", max_group_streak: int = 6) -> None:
+    def __init__(
+        self,
+        initial_group: str = "small",
+        max_group_streak: int = 6,
+        bank_ocr_parallel: int = 1,
+    ) -> None:
         self._cond = threading.Condition()
-        self._busy = False
+        self._active_count = 0
         self._current_group = initial_group if initial_group in self._GROUPS else "small"
         self._active_group = ""
         self._waiters: Dict[str, deque[threading.Event]] = {
             g: deque() for g in self._GROUPS
         }
+        self._group_concurrency: Dict[str, int] = {
+            "small": 1,
+            "qwen": 1,
+            "bank_ocr": max(1, min(16, int(bank_ocr_parallel or 1))),
+        }
         self._group_streak = 0
         self._max_group_streak = max(1, int(max_group_streak))
+
+    @property
+    def _busy(self) -> bool:
+        return self._active_count > 0
 
     def _next_other_with_waiters(self, cur: str) -> str:
         idx = self._GROUPS.index(cur)
@@ -707,24 +771,46 @@ class _GpuRoleScheduler:
         return ""
 
     def _wake_next_locked(self) -> None:
-        if self._busy:
-            return
-        cur = self._current_group
-        other = self._next_other_with_waiters(cur)
-        chosen = ""
-        if self._waiters[cur] and (not other or self._group_streak < self._max_group_streak):
-            chosen = cur
-        elif other:
-            chosen = other
-            self._current_group = other
-            self._group_streak = 0
-        elif self._waiters[cur]:
-            chosen = cur
-            self._group_streak = 0
-        if chosen:
-            ev = self._waiters[chosen].popleft()
-            self._busy = True
+        if self._active_count == 0:
+            cur = self._current_group
+            other = self._next_other_with_waiters(cur)
+            chosen = ""
+            streak_cap = (
+                max(self._max_group_streak, self._group_concurrency.get(cur, 1) * 4)
+                if cur == "bank_ocr"
+                else self._max_group_streak
+            )
+            if self._waiters[cur] and (not other or self._group_streak < streak_cap):
+                chosen = cur
+            elif other:
+                chosen = other
+                self._current_group = other
+                self._group_streak = 0
+            elif self._waiters[cur]:
+                chosen = cur
+                self._group_streak = 0
+            if not chosen:
+                self._active_group = ""
+                return
             self._active_group = chosen
+
+        grp = self._active_group
+        if not grp:
+            return
+        max_conc = self._group_concurrency.get(grp, 1)
+        other = self._next_other_with_waiters(grp)
+        streak_cap = (
+            max(self._max_group_streak, max_conc * 4)
+            if grp == "bank_ocr"
+            else self._max_group_streak
+        )
+        while (
+            self._active_count < max_conc
+            and self._waiters[grp]
+            and (not other or self._group_streak < streak_cap)
+        ):
+            ev = self._waiters[grp].popleft()
+            self._active_count += 1
             self._group_streak += 1
             ev.set()
 
@@ -738,8 +824,9 @@ class _GpuRoleScheduler:
 
     def release(self) -> None:
         with self._cond:
-            self._busy = False
-            self._active_group = ""
+            self._active_count = max(0, self._active_count - 1)
+            if self._active_count == 0:
+                self._active_group = ""
             self._wake_next_locked()
 
     def __enter__(self) -> "_GpuRoleScheduler":
@@ -964,7 +1051,8 @@ def main() -> int:
     p.add_argument("--ocr-ctx", type=int, default=12288)
     p.add_argument("--qwen-ctx", type=int, default=8192)
     p.add_argument("--table-helper-ctx", type=int, default=12288)
-    p.add_argument("--bank-ocr-ctx", type=int, default=16384)
+    p.add_argument("--bank-ocr-ctx", type=int, default=0)
+    p.add_argument("--bank-ocr-parallel", type=int, default=0)
     p.add_argument("--ocr-ngl", type=int, default=99)
     p.add_argument("--qwen-ngl", type=int, default=99)
     p.add_argument("--table-helper-ngl", type=int, default=99)
@@ -991,7 +1079,11 @@ def main() -> int:
     sup = SingleSlotGpuSupervisor(args)
     api_key = str(args.api_key or "").strip()
     stop_ev = threading.Event()
-    scheduler = _GpuRoleScheduler(initial_group="small", max_group_streak=6)
+    scheduler = _GpuRoleScheduler(
+        initial_group="small",
+        max_group_streak=6,
+        bank_ocr_parallel=sup.bank_ocr_parallel_slots,
+    )
 
     def _idle_reaper() -> None:
         while not stop_ev.wait(10.0):
@@ -1021,7 +1113,7 @@ def main() -> int:
     print(f"[GPU Worker] OCR model  : {args.lighton_model}", flush=True)
     print(f"[GPU Worker] Qwen model : {args.qwen_model}", flush=True)
     print(f"[GPU Worker] TableHelper: {args.table_helper_model}", flush=True)
-    print(f"[GPU Worker] Bank OCR   : {args.bank_ocr_model}", flush=True)
+    print(f"[GPU Worker] Bank OCR   : {args.bank_ocr_model} (parallelSlots={sup.bank_ocr_parallel_slots}, ctx={sup._resolve_bank_ocr_ctx()})", flush=True)
     sup.start_table_helper_download_bg(stop_ev)
     sup.start_bank_ocr_download_bg(stop_ev)
     try:
