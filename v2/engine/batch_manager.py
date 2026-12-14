@@ -152,22 +152,26 @@ class ManagerAgent:
         self.ocr_cache_dir = self.cache_dir / "ocr_cache"
         self.ocr_cache_dir.mkdir(parents=True, exist_ok=True)
         self.threads = max(2, int(threads))
-        # Always run one full-bandwidth OCR slot (-np 1) sequentially instead of 2-slot CPU contention.
+        # Local CPU stays single-slot (-np 1); remote LAN GPU auto-scales via /health ocrParallelSlots.
         self.llama_parallel = 1
+        self._last_ocr_parallel_slots = 1
 
         self.bus = PeerBus()
         self.tracker = InvoiceStageTracker(progress_cb=progress_cb)
-        self._prep_job_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="PrepJob")
+        self._prep_job_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="PrepJob")
         self._prep_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="PrepQRChild")
-        self._ocr_job_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="OCRJob")
-        self._table_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="TableAnalyzer")
+        self._ocr_job_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="OCRJob")
+        self._table_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="TableAnalyzer")
         self._cache_ocr_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="CacheOCRJob")
-        self._ocr_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="VisualOCRChild")
+        self._ocr_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="VisualOCRChild")
         self.pool = ThreadPoolExecutor(max_workers=max(2, subagent_workers), thread_name_prefix="SubAgent")
         self._audit_pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="AuditChild")
-        self._handoff_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="FinalHandoff")
+        self._handoff_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="FinalHandoff")
         self._ocr_slot_sem = threading.Semaphore(1)
         self._table_slot_sem = threading.Semaphore(1)
+        self._remote_ocr_lock = threading.Lock()
+        self._remote_ocr_cond = threading.Condition(self._remote_ocr_lock)
+        self._remote_ocr_active = 0
         self._infer_lock = threading.Lock()
         self._infer_cond = threading.Condition(self._infer_lock)
         self._active_ocr_slots = 0
@@ -263,10 +267,22 @@ class ManagerAgent:
                 self.llama_boot_count += 1
             return self._ocr_session
 
+    @staticmethod
+    def _is_remote_session(srv: Any) -> bool:
+        if isinstance(RemoteLlamaSession, type) and isinstance(srv, RemoteLlamaSession):
+            return True
+        return bool(getattr(srv, "_is_remote_gpu_session", False))
+
     def _ensure_ocr_session(self, log_dir: Path) -> Any:
         rcfg = get_remote_gpu_config(self.cache_dir)
         if rcfg:
-            return RemoteLlamaSession(str(rcfg["url"]), role="ocr", api_key=str(rcfg.get("apiKey") or ""))
+            sess = RemoteLlamaSession(str(rcfg["url"]), role="ocr", api_key=str(rcfg.get("apiKey") or ""))
+            try:
+                sess._is_remote_gpu_session = True  # type: ignore[attr-defined]
+                sess._remote_ocr_slots = self._resolve_remote_ocr_slots(rcfg)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            return sess
         return self._ensure_local_ocr_session(log_dir)
 
     def _close_ocr_session(self) -> None:
@@ -338,7 +354,12 @@ class ManagerAgent:
     ) -> Any:
         rcfg = get_remote_gpu_config(self.cache_dir)
         if rcfg:
-            return RemoteLlamaSession(str(rcfg["url"]), role="qwen", api_key=str(rcfg.get("apiKey") or ""))
+            sess = RemoteLlamaSession(str(rcfg["url"]), role="qwen", api_key=str(rcfg.get("apiKey") or ""))
+            try:
+                sess._is_remote_gpu_session = True  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            return sess
         return self._ensure_local_text_session(text_model, log_dir, mmproj_path=mmproj_path)
 
     def _run_text_or_remote(
@@ -349,33 +370,33 @@ class ManagerAgent:
         *,
         mmproj_path: Optional[Path] = None,
     ) -> Any:
-        """Execute fn under exclusive Qwen gate using RemoteLlamaSession (or local CPU only if remote is unreachable)."""
-        with self.exclusive_qwen_gate():
-            srv = self._ensure_text_session(text_model, log_dir, mmproj_path=mmproj_path)
+        """Execute fn on remote GPU (scheduled server-side by _GpuRoleScheduler) or under exclusive local CPU Qwen gate."""
+        srv = self._ensure_text_session(text_model, log_dir, mmproj_path=mmproj_path)
+        if self._is_remote_session(srv):
             try:
                 return fn(srv)
             except Exception as ex:
-                if not (isinstance(srv, RemoteLlamaSession) and _should_fallback_to_local_cpu(ex, self.cache_dir)):
+                if not _should_fallback_to_local_cpu(ex, self.cache_dir):
                     raise
+            with self.exclusive_qwen_gate():
                 srv_local = self._ensure_local_text_session(text_model, log_dir, mmproj_path=mmproj_path)
                 return fn(srv_local)
+        with self.exclusive_qwen_gate():
+            return fn(srv)
 
     def _run_table_helper_or_remote(
         self,
         log_dir: Path,
         fn: Callable[[Any], Any],
     ) -> Any:
-        """Execute GLM-OCR table analyzer via Dual-Small-Slot co-residency when GPU supports it, else exclusive gate."""
+        """Execute GLM-OCR table analyzer via remote GPU scheduler or local exclusive gate."""
         rcfg = get_remote_gpu_config(self.cache_dir)
         if rcfg:
             health = rcfg.get("health") or {}
             if not bool(health.get("tableHelperReady")):
                 return {"improved": False, "skipped": True, "reason": "remote_table_helper_not_ready"}
-            coresident = bool(health.get("coResidencyEnabled", True))
-            gate = self._table_helper_inference_slot() if coresident else self.exclusive_qwen_gate()
-            with gate:
-                srv = RemoteLlamaSession(str(rcfg["url"]), role="table_helper", api_key=str(rcfg.get("apiKey") or ""))
-                return fn(srv)
+            srv = RemoteLlamaSession(str(rcfg["url"]), role="table_helper", api_key=str(rcfg.get("apiKey") or ""))
+            return fn(srv)
         th_m, th_mm = resolve_table_helper_model_paths(self.llama_server)
         if th_m is None or th_mm is None:
             return {"improved": False, "skipped": True, "reason": "local_table_helper_missing"}
@@ -459,6 +480,31 @@ class ManagerAgent:
         with self._active_lock:
             self._pending_count = max(0, self._pending_count - 1)
             self._all_done_cond.notify_all()
+
+    @staticmethod
+    def _resolve_remote_ocr_slots(rcfg: Optional[Dict[str, Any]]) -> int:
+        if not rcfg:
+            return 1
+        health = rcfg.get("health") or {}
+        try:
+            slots = int(health.get("ocrParallelSlots") or 1)
+        except Exception:
+            slots = 1
+        return max(1, min(8, slots))
+
+    @contextmanager
+    def _remote_ocr_inference_slot(self, max_slots: int = 1):
+        eff = max(1, min(8, int(max_slots or 1)))
+        with self._remote_ocr_cond:
+            while self._remote_ocr_active >= eff:
+                self._remote_ocr_cond.wait(timeout=0.5)
+            self._remote_ocr_active += 1
+        try:
+            yield
+        finally:
+            with self._remote_ocr_cond:
+                self._remote_ocr_active = max(0, self._remote_ocr_active - 1)
+                self._remote_ocr_cond.notify_all()
 
     @contextmanager
     def _lighton_inference_slot(self):
@@ -644,14 +690,23 @@ class ManagerAgent:
             self.tracker.record_child_agent(invoice_id, "VISUAL_OCR", f"visual_ocr_cache_p{idx}", (time.perf_counter() - t0) * 1000.0)
             return {"idx": idx, "text": cached["text"], "finish_reason": f"cache:{cached.get('finish_reason', 'stop')}", "truncated": False, "cached": True}
 
-        with self._lighton_inference_slot():
-            srv = self._ensure_ocr_session(log_dir)
+        srv = self._ensure_ocr_session(log_dir)
+        if self._is_remote_session(srv):
+            remote_slots = max(1, min(8, int(getattr(srv, "_remote_ocr_slots", 1) or 1)))
+            self._last_ocr_parallel_slots = remote_slots
             try:
-                res = srv.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
+                with self._remote_ocr_inference_slot(remote_slots):
+                    res = srv.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
             except Exception as ex:
-                if not (isinstance(srv, RemoteLlamaSession) and _should_fallback_to_local_cpu(ex, self.cache_dir)):
+                if not _should_fallback_to_local_cpu(ex, self.cache_dir):
                     raise
-                srv = self._ensure_local_ocr_session(log_dir)
+                self._last_ocr_parallel_slots = self.llama_parallel
+                with self._lighton_inference_slot():
+                    srv_local = self._ensure_local_ocr_session(log_dir)
+                    res = srv_local.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
+        else:
+            self._last_ocr_parallel_slots = self.llama_parallel
+            with self._lighton_inference_slot():
                 res = srv.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
         txt = str(res.get("text") or "")
         fr = str(res.get("finish_reason") or "")
@@ -692,19 +747,30 @@ class ManagerAgent:
             else crop_vertical_band(src_img, band_path, top_ratio=top_ratio, bottom_ratio=bottom_ratio)
         )
         eff_prompt = prompt or "Extract the tax breakdown table, CGST, SGST, IGST, round off, grand total, and amount in words from this invoice bottom section."
-        with self._lighton_inference_slot():
-            srv = self._ensure_ocr_session(work_dir / "logs")
+        srv = self._ensure_ocr_session(work_dir / "logs")
+        if self._is_remote_session(srv):
+            remote_slots = max(1, min(8, int(getattr(srv, "_remote_ocr_slots", 1) or 1)))
             try:
-                res = srv.chat_image_stream(
-                    img_to_data_url(str(cropped)),
-                    eff_prompt,
-                    max_tokens=max_tokens,
-                    timeout_s=180,
-                )
+                with self._remote_ocr_inference_slot(remote_slots):
+                    res = srv.chat_image_stream(
+                        img_to_data_url(str(cropped)),
+                        eff_prompt,
+                        max_tokens=max_tokens,
+                        timeout_s=180,
+                    )
             except Exception as ex:
-                if not (isinstance(srv, RemoteLlamaSession) and _should_fallback_to_local_cpu(ex, self.cache_dir)):
+                if not _should_fallback_to_local_cpu(ex, self.cache_dir):
                     raise
-                srv = self._ensure_local_ocr_session(work_dir / "logs")
+                with self._lighton_inference_slot():
+                    srv_local = self._ensure_local_ocr_session(work_dir / "logs")
+                    res = srv_local.chat_image_stream(
+                        img_to_data_url(str(cropped)),
+                        eff_prompt,
+                        max_tokens=max_tokens,
+                        timeout_s=180,
+                    )
+        else:
+            with self._lighton_inference_slot():
                 res = srv.chat_image_stream(
                     img_to_data_url(str(cropped)),
                     eff_prompt,
@@ -1586,7 +1652,7 @@ class ManagerAgent:
                 "auditAgentCount": len(audit_children),
                 "auditChildAgents": audit_children,
                 "stageChildAgents": snap.get("stageChildAgents", {}),
-                "llamaParallelSlots": self.llama_parallel,
+                "llamaParallelSlots": self._last_ocr_parallel_slots,
                 "passCount": ctx.pass_no,
                 "cacheHit": bool(pkt.get("cache_hit")),
                 "tableAnalyzerRan": bool(pkt.get("table_analyzer_ran")),

@@ -35,7 +35,25 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-WORKER_VERSION = "2.10.20"
+WORKER_VERSION = "2.10.21"
+
+
+def _resolve_ocr_parallel_slots(vram_gb: float, requested: int = 0) -> int:
+    """Resolve concurrent continuous-batching decode slots (-np) for LightOnOCR-2-1B."""
+    if int(requested or 0) > 0:
+        return max(1, min(16, int(requested)))
+    vram = float(vram_gb or 0.0)
+    if vram >= 15.0:
+        return 6
+    if vram >= 11.0:
+        return 5
+    if vram >= 7.5:
+        return 4
+    if vram >= 5.5:
+        return 3
+    if vram >= 3.5:
+        return 2
+    return 1
 
 
 def _resolve_bank_ocr_parallel_slots(vram_gb: float, requested: int = 0) -> int:
@@ -181,7 +199,9 @@ class SingleSlotGpuSupervisor:
         self.args = args
         self.lock = threading.Lock()
         self.state_lock = threading.Lock()
+        self.role_cond = threading.Condition(self.state_lock)
         self.loaded_slots: Dict[str, Dict[str, Any]] = {}
+        self.role_in_flight: Dict[str, int] = {}
         self.co_residency_enabled: bool = True
         self.active_role: str = ""
         self.active_port: int = 0
@@ -192,9 +212,14 @@ class SingleSlotGpuSupervisor:
         self.busy_requests: int = 0
         self.swapping: bool = False
         self.target_role: str = ""
+        self.scheduler: Optional["_GpuRoleScheduler"] = None
         self.log_dir = Path(args.log_dir).resolve()
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.machine_specs: Dict[str, Any] = _probe_machine_specs()
+        self.ocr_parallel_slots: int = _resolve_ocr_parallel_slots(
+            float(self.machine_specs.get("vramGb") or 0.0),
+            int(getattr(self.args, "ocr_parallel", 0) or 0),
+        )
         self.bank_ocr_parallel_slots: int = _resolve_bank_ocr_parallel_slots(
             float(self.machine_specs.get("vramGb") or 0.0),
             int(getattr(self.args, "bank_ocr_parallel", 0) or 0),
@@ -203,6 +228,32 @@ class SingleSlotGpuSupervisor:
         self.table_helper_download_error: str = ""
         self.bank_ocr_downloading: bool = False
         self.bank_ocr_download_error: str = ""
+
+    def _resolve_ocr_ctx(self, slots: Optional[int] = None, *, coresident: bool = False) -> int:
+        eff_slots = max(1, int(slots if slots is not None else self.ocr_parallel_slots))
+        req_ctx = int(getattr(self.args, "ocr_ctx", 0) or 0)
+        if eff_slots <= 1:
+            base = req_ctx if req_ctx > 0 else 12288
+            return min(base, 8192) if coresident else base
+        vram = float(self.machine_specs.get("vramGb") or 0.0)
+        per_slot = 4096 if (coresident and 0.0 < vram <= 6.5) else 6144
+        target = eff_slots * per_slot
+        if coresident:
+            return target
+        return max(req_ctx, target) if req_ctx > 0 else target
+
+    def _resolve_qwen_ctx(self) -> int:
+        req_ctx = int(getattr(self.args, "qwen_ctx", 0) or 0)
+        if req_ctx > 0:
+            return req_ctx
+        vram = float(self.machine_specs.get("vramGb") or 0.0)
+        if 0.0 < vram <= 6.5:
+            return 5120
+        return 8192
+
+    def _should_use_no_mmap(self) -> bool:
+        ram = float(self.machine_specs.get("ramGb") or 0.0)
+        return 0.0 < ram <= 10.0
 
     def _resolve_bank_ocr_ctx(self, slots: Optional[int] = None) -> int:
         eff_slots = max(1, int(slots if slots is not None else self.bank_ocr_parallel_slots))
@@ -428,12 +479,14 @@ class SingleSlotGpuSupervisor:
         if role == "qwen":
             model = Path(self.args.qwen_model)
             mmproj = Path(self.args.qwen_mmproj)
-            ctx_val = int(self.args.qwen_ctx)
+            slots = 1
+            ctx_val = self._resolve_qwen_ctx()
             rp = "1.05"
             ngl = str(self.args.qwen_ngl)
         elif role == "table_helper":
             model = Path(self.args.table_helper_model)
             mmproj = Path(self.args.table_helper_mmproj)
+            slots = 1
             ctx_val = int(self.args.table_helper_ctx)
             if coresident:
                 ctx_val = min(ctx_val, 8192)
@@ -442,9 +495,8 @@ class SingleSlotGpuSupervisor:
         else:
             model = Path(self.args.lighton_model)
             mmproj = Path(self.args.lighton_mmproj)
-            ctx_val = int(self.args.ocr_ctx)
-            if coresident:
-                ctx_val = min(ctx_val, 8192)
+            slots = max(1, int(self.ocr_parallel_slots))
+            ctx_val = self._resolve_ocr_ctx(slots, coresident=coresident)
             rp = "1.12"
             ngl = str(self.args.ocr_ngl)
         ctx = str(ctx_val)
@@ -457,7 +509,7 @@ class SingleSlotGpuSupervisor:
             "--port", str(port),
             "-ngl", ngl,
             "-t", str(self.args.threads),
-            "-np", "1",
+            "-np", str(slots),
             "-c", ctx,
             "--temp", "0",
             "--repeat-penalty", rp,
@@ -466,6 +518,8 @@ class SingleSlotGpuSupervisor:
             "-ctv", "q8_0",
             "--no-warmup",
         ]
+        if role == "qwen" and self._should_use_no_mmap():
+            cmd.append("--no-mmap")
         if role in ("qwen", "table_helper"):
             cmd.extend(["--cache-reuse", "256"])
         if mmproj.is_file():
@@ -566,13 +620,34 @@ class SingleSlotGpuSupervisor:
                     try:
                         return self._start_slot_locked(norm_role, coresident=has_sibling)
                     except Exception as co_ex:
+                        if norm_role == "ocr" and int(self.ocr_parallel_slots) > 1:
+                            print(
+                                f"[GPU Worker] Multi-slot ocr start (-np {self.ocr_parallel_slots}) failed ({co_ex}); "
+                                "falling back to -np 1.",
+                                flush=True,
+                            )
+                            self.ocr_parallel_slots = 1
+                            if self.scheduler is not None:
+                                self.scheduler.set_group_concurrency("small", 1)
+                            self._stop_slot_locked("ocr")
+                            try:
+                                return self._start_slot_locked("ocr", coresident=has_sibling)
+                            except Exception as single_ex:
+                                co_ex = single_ex
                         if not has_sibling:
-                            raise
+                            raise co_ex
                         print(
                             f"[GPU Worker] Co-resident start of '{norm_role}' failed ({co_ex}); "
                             "falling back to single-slot mode.",
                             flush=True,
                         )
+                        # Wait for any sibling 'small' request in-flight before unloading sibling slot
+                        drain_deadline = time.monotonic() + 60.0
+                        with self.state_lock:
+                            while any(
+                                cnt > 0 for r, cnt in self.role_in_flight.items() if r != norm_role
+                            ) and time.monotonic() < drain_deadline:
+                                self.role_cond.wait(timeout=0.5)
                         self.co_residency_enabled = False
                         self._stop_current_locked()
                         return self._start_slot_locked(norm_role, coresident=False)
@@ -581,6 +656,17 @@ class SingleSlotGpuSupervisor:
                     try:
                         return self._start_slot_locked(norm_role, coresident=False)
                     except Exception as ex:
+                        if norm_role == "ocr" and int(self.ocr_parallel_slots) > 1:
+                            print(
+                                f"[GPU Worker] Multi-slot ocr start (-np {self.ocr_parallel_slots}) failed ({ex}); "
+                                "falling back to -np 1.",
+                                flush=True,
+                            )
+                            self.ocr_parallel_slots = 1
+                            if self.scheduler is not None:
+                                self.scheduler.set_group_concurrency("small", 1)
+                            self._stop_current_locked()
+                            return self._start_slot_locked(norm_role, coresident=False)
                         if norm_role == "bank_ocr" and int(self.bank_ocr_parallel_slots) > 1:
                             print(
                                 f"[GPU Worker] Multi-slot bank_ocr start (-np {self.bank_ocr_parallel_slots}) failed ({ex}); "
@@ -588,6 +674,8 @@ class SingleSlotGpuSupervisor:
                                 flush=True,
                             )
                             self.bank_ocr_parallel_slots = 1
+                            if self.scheduler is not None:
+                                self.scheduler.set_group_concurrency("bank_ocr", 1)
                             self._stop_current_locked()
                             return self._start_slot_locked(norm_role, coresident=False)
                         raise
@@ -631,7 +719,10 @@ class SingleSlotGpuSupervisor:
                 "swapping": self.swapping,
                 "targetRole": self.target_role if self.swapping else "",
                 "ocrModelReady": Path(self.args.lighton_model).is_file(),
+                "ocrParallelSlots": int(self.ocr_parallel_slots),
+                "ocrContextTokens": int(self._resolve_ocr_ctx()),
                 "qwenModelReady": Path(self.args.qwen_model).is_file() and Path(self.args.qwen_mmproj).is_file(),
+                "qwenContextTokens": int(self._resolve_qwen_ctx()),
                 "tableHelperReady": self.table_helper_ready(),
                 "tableHelperDownloading": bool(self.table_helper_downloading),
                 "tableHelperModel": Path(self.args.table_helper_model).name,
@@ -742,6 +833,7 @@ class _GpuRoleScheduler:
         initial_group: str = "small",
         max_group_streak: int = 6,
         bank_ocr_parallel: int = 1,
+        ocr_parallel: int = 1,
     ) -> None:
         self._cond = threading.Condition()
         self._active_count = 0
@@ -751,12 +843,19 @@ class _GpuRoleScheduler:
             g: deque() for g in self._GROUPS
         }
         self._group_concurrency: Dict[str, int] = {
-            "small": 1,
+            "small": max(1, min(16, int(ocr_parallel or 1))),
             "qwen": 1,
             "bank_ocr": max(1, min(16, int(bank_ocr_parallel or 1))),
         }
         self._group_streak = 0
         self._max_group_streak = max(1, int(max_group_streak))
+
+    def set_group_concurrency(self, group: str, limit: int) -> None:
+        if group not in self._group_concurrency:
+            return
+        with self._cond:
+            self._group_concurrency[group] = max(1, min(16, int(limit or 1)))
+            self._wake_next_locked()
 
     @property
     def _busy(self) -> bool:
@@ -775,9 +874,10 @@ class _GpuRoleScheduler:
             cur = self._current_group
             other = self._next_other_with_waiters(cur)
             chosen = ""
+            cur_conc = self._group_concurrency.get(cur, 1)
             streak_cap = (
-                max(self._max_group_streak, self._group_concurrency.get(cur, 1) * 4)
-                if cur == "bank_ocr"
+                max(self._max_group_streak, cur_conc * 4)
+                if cur in ("bank_ocr", "small") and cur_conc > 1
                 else self._max_group_streak
             )
             if self._waiters[cur] and (not other or self._group_streak < streak_cap):
@@ -801,7 +901,7 @@ class _GpuRoleScheduler:
         other = self._next_other_with_waiters(grp)
         streak_cap = (
             max(self._max_group_streak, max_conc * 4)
-            if grp == "bank_ocr"
+            if grp in ("bank_ocr", "small") and max_conc > 1
             else self._max_group_streak
         )
         while (
@@ -976,6 +1076,7 @@ def create_handler_class(
                 with scheduler.slot(norm_r):
                     with sup.state_lock:
                         sup.busy_requests += 1
+                        sup.role_in_flight[norm_r] = sup.role_in_flight.get(norm_r, 0) + 1
                     try:
                         port = sup.ensure_role(norm_r)
                         is_stream = bool(req_json.get("stream"))
@@ -1017,10 +1118,12 @@ def create_handler_class(
                     finally:
                         with sup.state_lock:
                             sup.busy_requests = max(0, sup.busy_requests - 1)
+                            sup.role_in_flight[norm_r] = max(0, sup.role_in_flight.get(norm_r, 0) - 1)
                             now = time.monotonic()
                             sup.last_used = now
                             if norm_r in sup.loaded_slots:
                                 sup.loaded_slots[norm_r]["last_used"] = now
+                            sup.role_cond.notify_all()
             except Exception as ex:
                 if headers_sent:
                     print(f"[GPU Worker] Client stream closed mid-response: {ex}", flush=True)
@@ -1048,8 +1151,9 @@ def main() -> int:
     p.add_argument("--table-helper-mmproj", default=str(d["table_helper_mmproj"]))
     p.add_argument("--bank-ocr-model", default=str(d["bank_ocr_model"]))
     p.add_argument("--bank-ocr-mmproj", default=str(d["bank_ocr_mmproj"]))
-    p.add_argument("--ocr-ctx", type=int, default=12288)
-    p.add_argument("--qwen-ctx", type=int, default=8192)
+    p.add_argument("--ocr-ctx", type=int, default=0)
+    p.add_argument("--ocr-parallel", type=int, default=0)
+    p.add_argument("--qwen-ctx", type=int, default=0)
     p.add_argument("--table-helper-ctx", type=int, default=12288)
     p.add_argument("--bank-ocr-ctx", type=int, default=0)
     p.add_argument("--bank-ocr-parallel", type=int, default=0)
@@ -1083,7 +1187,9 @@ def main() -> int:
         initial_group="small",
         max_group_streak=6,
         bank_ocr_parallel=sup.bank_ocr_parallel_slots,
+        ocr_parallel=sup.ocr_parallel_slots,
     )
+    sup.scheduler = scheduler
 
     def _idle_reaper() -> None:
         while not stop_ev.wait(10.0):
@@ -1110,8 +1216,8 @@ def main() -> int:
             pass
         raise
     print(f"[GPU Worker] Listening on http://{args.host}:{args.port} (unified InvoiceVision + BankOCR GPU mode, idle unload={args.idle_unload_sec}s)", flush=True)
-    print(f"[GPU Worker] OCR model  : {args.lighton_model}", flush=True)
-    print(f"[GPU Worker] Qwen model : {args.qwen_model}", flush=True)
+    print(f"[GPU Worker] OCR model  : {args.lighton_model} (parallelSlots={sup.ocr_parallel_slots}, ctx={sup._resolve_ocr_ctx()})", flush=True)
+    print(f"[GPU Worker] Qwen model : {args.qwen_model} (ctx={sup._resolve_qwen_ctx()}, noMmap={sup._should_use_no_mmap()})", flush=True)
     print(f"[GPU Worker] TableHelper: {args.table_helper_model}", flush=True)
     print(f"[GPU Worker] Bank OCR   : {args.bank_ocr_model} (parallelSlots={sup.bank_ocr_parallel_slots}, ctx={sup._resolve_bank_ocr_ctx()})", flush=True)
     sup.start_table_helper_download_bg(stop_ev)

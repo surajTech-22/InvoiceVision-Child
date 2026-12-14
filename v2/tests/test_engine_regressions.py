@@ -1466,7 +1466,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.20")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.21")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4670,7 +4670,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.20")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.21")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4827,7 +4827,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.20")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.21")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5287,7 +5287,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.20")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.21")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5410,7 +5410,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.20")
+                self.assertEqual(health["workerVersion"], "2.10.21")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5598,6 +5598,192 @@ Net Amount Payable 7515.00"""
             self.assertEqual(port, 55557)
             self.assertEqual(seen_slots, [3, 1])
             self.assertEqual(sup.bank_ocr_parallel_slots, 1)
+
+    def test_v21021_invoice_ocr_multi_slot_parallel_qwen_ctx_and_batch_manager(self) -> None:
+        import argparse
+        import sys
+        import threading
+        import time
+        from unittest import mock
+
+        gpu_dir = str(Path(__file__).resolve().parent.parent / "gpu_worker")
+        if gpu_dir not in sys.path:
+            sys.path.insert(0, gpu_dir)
+        import gpu_worker_server as gws
+
+        self.assertEqual(gws.WORKER_VERSION, "2.10.21")
+        self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
+        self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
+        self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
+        self.assertEqual(gws._resolve_ocr_parallel_slots(12.0), 5)
+        self.assertEqual(gws._resolve_ocr_parallel_slots(16.0), 6)
+        self.assertEqual(gws._resolve_ocr_parallel_slots(6.0, requested=4), 4)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ocr_m = td_p / "LightOnOCR-2-1B-Q8_0.gguf"
+            ocr_mm = td_p / "mmproj-LightOnOCR-2-1B-f16.gguf"
+            qwen_m = td_p / "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+            qwen_mm = td_p / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"
+            for f in (ocr_m, ocr_mm, qwen_m, qwen_mm):
+                f.write_bytes(b"1" * 16)
+
+            args = argparse.Namespace(
+                llama_server=str(td_p / "llama-server.exe"),
+                lighton_model=str(ocr_m),
+                lighton_mmproj=str(ocr_mm),
+                qwen_model=str(qwen_m),
+                qwen_mmproj=str(qwen_mm),
+                table_helper_model=str(td_p / "glm.gguf"),
+                table_helper_mmproj=str(td_p / "mmproj-glm.gguf"),
+                bank_ocr_model=str(td_p / "bank.gguf"),
+                bank_ocr_mmproj=str(td_p / "bank-mm.gguf"),
+                ocr_ctx=0,
+                ocr_parallel=0,
+                qwen_ctx=0,
+                table_helper_ctx=12288,
+                bank_ocr_ctx=0,
+                bank_ocr_parallel=0,
+                ocr_ngl=99,
+                qwen_ngl=99,
+                table_helper_ngl=99,
+                bank_ocr_ngl=99,
+                threads=8,
+                log_dir=str(td_p / "logs"),
+                auto_download_table_helper=False,
+                auto_download_bank_ocr=False,
+            )
+
+            # 1. 6 GB VRAM / 7.3 GB RAM laptop: OCR -> -np 3 -c 18432, Qwen -> -c 5120 --no-mmap
+            with mock.patch.object(gws, "_probe_machine_specs", return_value={"vramGb": 6.0, "ramGb": 7.3, "gpuName": "RTX 3050 6GB"}):
+                sup = gws.SingleSlotGpuSupervisor(args)
+            self.assertEqual(sup.ocr_parallel_slots, 3)
+            ocr_cmd, _ = sup._role_cmd("ocr", 55601)
+            self.assertEqual(ocr_cmd[ocr_cmd.index("-np") + 1], "3")
+            self.assertEqual(ocr_cmd[ocr_cmd.index("-c") + 1], "18432")
+            self.assertIn("-fa", ocr_cmd)
+            self.assertIn("q8_0", ocr_cmd)
+
+            qwen_cmd, _ = sup._role_cmd("qwen", 55602)
+            self.assertEqual(qwen_cmd[qwen_cmd.index("-np") + 1], "1")
+            self.assertEqual(qwen_cmd[qwen_cmd.index("-c") + 1], "5120")
+            self.assertIn("--no-mmap", qwen_cmd)
+
+            snap = sup.status_snapshot()
+            self.assertEqual(snap["ocrParallelSlots"], 3)
+            self.assertEqual(snap["ocrContextTokens"], 18432)
+            self.assertEqual(snap["qwenContextTokens"], 5120)
+
+            # 2. 12 GB VRAM / 32 GB RAM desktop: OCR -> -np 5, Qwen -> -c 8192 without --no-mmap
+            with mock.patch.object(gws, "_probe_machine_specs", return_value={"vramGb": 12.0, "ramGb": 32.0, "gpuName": "RTX 4070 12GB"}):
+                sup12 = gws.SingleSlotGpuSupervisor(args)
+            self.assertEqual(sup12.ocr_parallel_slots, 5)
+            qwen_cmd12, _ = sup12._role_cmd("qwen", 55603)
+            self.assertEqual(qwen_cmd12[qwen_cmd12.index("-c") + 1], "8192")
+            self.assertNotIn("--no-mmap", qwen_cmd12)
+
+            # 3. _GpuRoleScheduler allows 3 concurrent 'ocr' slots while gating 4th & exclusive 'qwen'
+            sched = gws._GpuRoleScheduler(initial_group="small", max_group_streak=6, bank_ocr_parallel=3, ocr_parallel=3)
+            sup.scheduler = sched
+            barrier = threading.Barrier(3, timeout=3.0)
+            active_ocr = 0
+            peak_ocr = 0
+            violations = []
+            lk = threading.Lock()
+
+            def _ocr_worker(idx: int, use_barrier: bool) -> None:
+                nonlocal active_ocr, peak_ocr
+                with sched.slot("ocr"):
+                    with lk:
+                        if idx == 4 and active_ocr >= 3:
+                            violations.append("4th_ocr_exceeded_3_slots")
+                        active_ocr += 1
+                        peak_ocr = max(peak_ocr, active_ocr)
+                    if use_barrier:
+                        barrier.wait()
+                    else:
+                        time.sleep(0.02)
+                    with lk:
+                        active_ocr -= 1
+
+            ts = [threading.Thread(target=_ocr_worker, args=(i, True)) for i in (1, 2, 3)]
+            for t in ts:
+                t.start()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with lk:
+                    if active_ocr == 3:
+                        break
+                time.sleep(0.01)
+            self.assertEqual(peak_ocr, 3)
+
+            t4 = threading.Thread(target=_ocr_worker, args=(4, False))
+            qwen_ok = []
+            def _qwen_w() -> None:
+                with sched.slot("qwen"):
+                    with lk:
+                        if active_ocr > 0:
+                            violations.append("qwen_overlapped_ocr")
+                        qwen_ok.append(True)
+            tq = threading.Thread(target=_qwen_w)
+            t4.start()
+            tq.start()
+            for t in ts + [t4, tq]:
+                t.join(timeout=4.0)
+            self.assertEqual(violations, [])
+            self.assertEqual(qwen_ok, [True])
+
+            # 4. OOM fallback on ensure_role("ocr") drops ocr_parallel_slots 3 -> 1 and syncs scheduler
+            attempts = []
+            def _oom_once(norm_role, *, coresident):
+                attempts.append(sup.ocr_parallel_slots)
+                if len(attempts) == 1:
+                    raise RuntimeError("CUDA out of memory")
+                sup.loaded_slots[norm_role] = {
+                    "role": norm_role, "port": 55609, "proc": None, "job": None,
+                    "log_file": None, "last_used": 0.0, "coresident": coresident,
+                }
+                return 55609
+            sup._start_slot_locked = _oom_once  # type: ignore[method-assign]
+            got_port = sup.ensure_role("ocr")
+            self.assertEqual(got_port, 55609)
+            self.assertEqual(attempts, [3, 1])
+            self.assertEqual(sup.ocr_parallel_slots, 1)
+            self.assertEqual(sched._group_concurrency["small"], 1)
+
+            # 5. BatchManager remote OCR slot helper & concurrency
+            self.assertEqual(batch_manager.ManagerAgent._resolve_remote_ocr_slots(None), 1)
+            self.assertEqual(batch_manager.ManagerAgent._resolve_remote_ocr_slots({"health": {"ocrParallelSlots": 3}}), 3)
+            self.assertEqual(batch_manager.ManagerAgent._resolve_remote_ocr_slots({"health": {}}), 1)
+            mgr = batch_manager.ManagerAgent(
+                llama_server=td_p / "llama-server.exe",
+                lighton_model=ocr_m,
+                lighton_mmproj=ocr_mm,
+                paddlex_cache=td_p,
+                cache_dir=td_p / "cache",
+            )
+            try:
+                rb = threading.Barrier(3, timeout=3.0)
+                r_active = 0
+                r_peak = 0
+                rlk = threading.Lock()
+                def _remote_slot_fn() -> None:
+                    nonlocal r_active, r_peak
+                    with mgr._remote_ocr_inference_slot(3):
+                        with rlk:
+                            r_active += 1
+                            r_peak = max(r_peak, r_active)
+                        rb.wait()
+                        with rlk:
+                            r_active -= 1
+                rthreads = [threading.Thread(target=_remote_slot_fn) for _ in range(3)]
+                for t in rthreads:
+                    t.start()
+                for t in rthreads:
+                    t.join(timeout=4.0)
+                self.assertEqual(r_peak, 3)
+            finally:
+                mgr.shutdown()
 
 
 if __name__ == "__main__":
