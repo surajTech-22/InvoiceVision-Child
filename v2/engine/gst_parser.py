@@ -287,7 +287,7 @@ def normalize_date(raw: Optional[str]) -> str:
     if m:
         d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if y < 100:
-            y += 2000
+            y += 1900 if y >= 70 else 2000
         if 1 <= mo <= 12 and 1 <= d <= 31:
             return f"{y:04d}-{mo:02d}-{d:02d}"
     m = re.search(r"(\d{1,2})[-\s/]([A-Za-z]{3,9})[-\s/](\d{2,4})", s)
@@ -296,7 +296,7 @@ def normalize_date(raw: Optional[str]) -> str:
         mo = MONTHS.get(m.group(2).lower()[:4]) or MONTHS.get(m.group(2).lower()[:3])
         y = int(m.group(3))
         if y < 100:
-            y += 2000
+            y += 1900 if y >= 70 else 2000
         if mo:
             return f"{y:04d}-{mo}-{d:02d}"
     return s
@@ -2734,6 +2734,47 @@ def _extract_table_kv(
     return ""
 
 
+def _extract_br_paired_kv(
+    html_text: str,
+    label_re: re.Pattern,
+    value_filter,
+    *,
+    skip_line_re: Optional[re.Pattern] = None,
+) -> str:
+    """Extract aligned key/value pairs from sibling <td> cells that stack multiple labels/values with <br>."""
+    if not html_text or "<td" not in html_text.lower() or "<br" not in html_text.lower():
+        return ""
+    try:
+        soup = BeautifulSoup(html_text, "lxml")
+    except Exception:
+        return ""
+    for tr in soup.find_all("tr"):
+        tds = tr.find_all(["th", "td"])
+        if len(tds) < 2:
+            continue
+        cell_lines = [
+            [" ".join(_strip_md(part).split()) for part in td.get_text("\n", strip=True).splitlines() if _strip_md(part).strip()]
+            for td in tds
+        ]
+        for c_idx in range(len(cell_lines) - 1):
+            lbls = cell_lines[c_idx]
+            vals = cell_lines[c_idx + 1]
+            if len(lbls) < 2 or len(vals) < 1:
+                continue
+            for ln_idx, lbl in enumerate(lbls):
+                if len(lbl) > 40 or not label_re.search(lbl):
+                    continue
+                if skip_line_re is not None and skip_line_re.search(lbl):
+                    continue
+                if ln_idx < len(vals):
+                    cand = vals[ln_idx]
+                    if skip_line_re is not None and skip_line_re.search(cand):
+                        continue
+                    if value_filter(cand):
+                        return cand
+    return ""
+
+
 def _split_tables_for_text(txt: str) -> List[List[List[str]]]:
     t = _otsl_tables_to_matrices(txt)
     if not t:
@@ -3099,12 +3140,14 @@ def parse_document_text_to_canonical(
 
     def _is_valid_inv_no_candidate(val: str) -> bool:
         v = (val or "").strip(" :-|,. ")
-        if not v or len(v) < 2 or len(v) > 36:
+        if not v or len(v) < 2 or len(v) > 36 or "\n" in v or "\r" in v:
             return False
         if not re.search(r"\d", v):
             return False
         vl = v.lower()
         if vl in ("date", "dated", "no", "amt", "number", "na", "nil", "null", "none", "bill", "invoice"):
+            return False
+        if vl.startswith(("dated ", "date ", "dated:", "date:")):
             return False
         if re.fullmatch(r"\d+\.\d{1,2}", v):
             return False
@@ -3112,15 +3155,31 @@ def parse_document_text_to_canonical(
             return False
         return True
 
+    _inv_no_label_re = re.compile(
+        r"^(?:tax\s*invoice\s*no\.?|bill\s*no\.?|invoice\s*no\.?|inv\.?\s*no\.?|document\s*(?:no\.?|number)|voucher\s*no\.?)\s*[:#\-]?$",
+        re.IGNORECASE,
+    )
     inv_no = _extract_table_kv(
         page_tables_list[0] if len(page_texts) > 1 else tables,
-        re.compile(r"^(?:tax\s*invoice\s*no\.?|bill\s*no\.?|invoice\s*no\.?|inv\.?\s*no\.?|document\s*(?:no\.?|number)|voucher\s*no\.?)\s*[:#\-]?$", re.IGNORECASE),
+        _inv_no_label_re,
         _is_valid_inv_no_candidate,
     )
+    if not inv_no:
+        inv_no = _extract_br_paired_kv(
+            page_texts[0] if len(page_texts) > 1 else raw_text,
+            _inv_no_label_re,
+            _is_valid_inv_no_candidate,
+        )
     if not inv_no and len(page_texts) > 1:
         inv_no = _extract_table_kv(
             tables,
-            re.compile(r"^(?:tax\s*invoice\s*no\.?|bill\s*no\.?|invoice\s*no\.?|inv\.?\s*no\.?|document\s*(?:no\.?|number)|voucher\s*no\.?)\s*[:#\-]?$", re.IGNORECASE),
+            _inv_no_label_re,
+            _is_valid_inv_no_candidate,
+        )
+    if not inv_no and len(page_texts) > 1:
+        inv_no = _extract_br_paired_kv(
+            raw_text,
+            _inv_no_label_re,
             _is_valid_inv_no_candidate,
         )
 
@@ -3131,27 +3190,45 @@ def parse_document_text_to_canonical(
         re.IGNORECASE,
     )
     _date_tbl_scope = page_tables_list[0] if len(page_texts) > 1 else tables
+    _explicit_date_lbl_re = re.compile(r"^(?:bill\s*date|invoice\s*date|inv\.?\s*date|dated)\s*[:\-]?$", re.IGNORECASE)
+    _generic_date_lbl_re = re.compile(r"^date\s*[:\-]?$", re.IGNORECASE)
     inv_date = _extract_table_kv(
         _date_tbl_scope,
-        re.compile(r"^(?:bill\s*date|invoice\s*date|inv\.?\s*date|dated)\s*[:\-]?$", re.IGNORECASE),
+        _explicit_date_lbl_re,
         lambda v: len(normalize_date(v)) == 10,
         skip_table_re=_skip_date_tbl_re,
         skip_row_re=_skip_explicit_date_row_re,
     )
     if not inv_date:
+        inv_date = _extract_br_paired_kv(
+            page_texts[0] if len(page_texts) > 1 else raw_text,
+            _explicit_date_lbl_re,
+            lambda v: len(normalize_date(v)) == 10,
+            skip_line_re=_skip_explicit_date_row_re,
+        )
+    if not inv_date:
         inv_date = _extract_table_kv(
             _date_tbl_scope,
-            re.compile(r"^date\s*[:\-]?$", re.IGNORECASE),
+            _generic_date_lbl_re,
             lambda v: len(normalize_date(v)) == 10,
             skip_table_re=_skip_date_tbl_re,
             skip_row_re=_skip_generic_date_row_re,
         )
+    if not inv_date:
+        inv_date = _extract_br_paired_kv(
+            page_texts[0] if len(page_texts) > 1 else raw_text,
+            _generic_date_lbl_re,
+            lambda v: len(normalize_date(v)) == 10,
+            skip_line_re=_skip_generic_date_row_re,
+        )
+    if inv_date and len(inv_date) > 10:
+        inv_date = normalize_date(inv_date)
 
     search_scopes = [header_scope_text] + ([plain_joined] if plain_joined != header_scope_text else [])
     if not inv_no:
         for src_txt in search_scopes:
             m_comb = re.search(
-                r"\bInv(?:oice)?\s*(?:No\.?)?\s*/\s*(?:Invoice\s*)?Date\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-/.]{2,32})\s*/\s*([0-9]{1,2}[./-][A-Za-z0-9]{2,9}[./-][0-9]{2,4})\b",
+                r"\bInv(?:oice)?\s*(?:No\.?)?\s*/\s*(?:Invoice\s*)?Date\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-/.]{2,32})\s*/\s*([0-9]{1,2}[./-][A-Za-z0-9]{1,9}[./-][0-9]{2,4})\b",
                 src_txt,
                 re.IGNORECASE,
             )
@@ -3210,13 +3287,15 @@ def parse_document_text_to_canonical(
             for ln in (txt or "").splitlines():
                 if re.search(r"\b(?:gst\s+notification|notification\s+no\.?|circular\s+no\.?|central\s+tax\s+dated|it\s+act\s+2000|food\s+safety\s+and\s+standards)\b", ln, re.IGNORECASE):
                     continue
+                # Strip Tally FY banner dates like "(from 1-Apr-26)" so they are never misread as Invoice Date
+                ln = re.sub(r"\(\s*from\s+\d{1,2}[-\s/.](?:[A-Za-z]{3,9}|\d{1,2})[-\s/.]\d{2,4}\s*\)", "", ln, flags=re.IGNORECASE)
                 if strict_generic and not re.search(r"\b(?:bill\s*date|invoice\s*date|inv\.?\s*date)\b", ln, re.IGNORECASE):
                     if re.search(r"\b(?:credit\s*note|cr\.?\s*note|expiry|exp\.?|mfg|p\.?o\.?|po\s*date|order\s*date|delivery|lr\b|e-?way|ack\s*date|irn|due\s*date)\b", ln, re.IGNORECASE):
                         continue
                 kept.append(ln)
             return "\n".join(kept)
 
-        dt_tok = r"([0-9]{1,2}[./-][A-Za-z0-9]{2,9}[./-][0-9]{2,4})"
+        dt_tok = r"([0-9]{1,2}[./-][A-Za-z0-9]{1,9}[./-][0-9]{2,4})"
         for pat, strict_g in [
             (rf"\b(?:Bill\s*Date|Invoice\s*Date|Inv\.?\s*Date|Dated)(?=$|[\s:#\-|\n])(?:\s*[:\-]+\s*|\s*\n\s*|\s+){dt_tok}", False),
             (rf"\bDate(?=$|[\s:#\-|\n])(?:\s*[:\-]+\s*|\s*\n\s*|\s+){dt_tok}", True),

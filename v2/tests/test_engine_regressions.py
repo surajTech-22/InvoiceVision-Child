@@ -680,7 +680,8 @@ class EngineRegressionTests(unittest.TestCase):
             db_path = Path(td) / "mem.db"
             fake_model = Path(td) / "Qwen3-1.7B-Q4_K_M.gguf"
             fake_model.write_bytes(b"gguf")
-            with mock.patch.object(hybrid_merger, "LlamaServerSession", _FakeLlamaSession):
+            with mock.patch.object(hybrid_merger, "LlamaServerSession", _FakeLlamaSession), \
+                 mock.patch.object(hybrid_merger, "get_remote_gpu_config", return_value=None):
                 out = hybrid_merger.apply_two_stage_cross_verify_to_worker_payload(
                     poisoned_payload,
                     llama_server=Path(td) / "llama-server.exe",
@@ -1466,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.21")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.22")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4670,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.21")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.22")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4827,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.21")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.22")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5287,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.21")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.22")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5410,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.21")
+                self.assertEqual(health["workerVersion"], "2.10.22")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5611,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.21")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.22")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -5654,7 +5655,7 @@ Net Amount Payable 7515.00"""
                 auto_download_bank_ocr=False,
             )
 
-            # 1. 6 GB VRAM / 7.3 GB RAM laptop: OCR -> -np 3 -c 18432, Qwen -> -c 5120 --no-mmap
+            # 1. 6 GB VRAM / 7.3 GB RAM laptop: OCR -> -np 3 -c 18432, Qwen -> -c 5120 -lm none
             with mock.patch.object(gws, "_probe_machine_specs", return_value={"vramGb": 6.0, "ramGb": 7.3, "gpuName": "RTX 3050 6GB"}):
                 sup = gws.SingleSlotGpuSupervisor(args)
             self.assertEqual(sup.ocr_parallel_slots, 3)
@@ -5667,19 +5668,21 @@ Net Amount Payable 7515.00"""
             qwen_cmd, _ = sup._role_cmd("qwen", 55602)
             self.assertEqual(qwen_cmd[qwen_cmd.index("-np") + 1], "1")
             self.assertEqual(qwen_cmd[qwen_cmd.index("-c") + 1], "5120")
-            self.assertIn("--no-mmap", qwen_cmd)
+            self.assertIn("-lm", qwen_cmd)
+            self.assertEqual(qwen_cmd[qwen_cmd.index("-lm") + 1], "none")
 
             snap = sup.status_snapshot()
             self.assertEqual(snap["ocrParallelSlots"], 3)
             self.assertEqual(snap["ocrContextTokens"], 18432)
             self.assertEqual(snap["qwenContextTokens"], 5120)
 
-            # 2. 12 GB VRAM / 32 GB RAM desktop: OCR -> -np 5, Qwen -> -c 8192 without --no-mmap
+            # 2. 12 GB VRAM / 32 GB RAM desktop: OCR -> -np 5, Qwen -> -c 8192 without -lm none
             with mock.patch.object(gws, "_probe_machine_specs", return_value={"vramGb": 12.0, "ramGb": 32.0, "gpuName": "RTX 4070 12GB"}):
                 sup12 = gws.SingleSlotGpuSupervisor(args)
             self.assertEqual(sup12.ocr_parallel_slots, 5)
             qwen_cmd12, _ = sup12._role_cmd("qwen", 55603)
             self.assertEqual(qwen_cmd12[qwen_cmd12.index("-c") + 1], "8192")
+            self.assertNotIn("-lm", qwen_cmd12)
             self.assertNotIn("--no-mmap", qwen_cmd12)
 
             # 3. _GpuRoleScheduler allows 3 concurrent 'ocr' slots while gating 4th & exclusive 'qwen'
@@ -5784,6 +5787,242 @@ Net Amount Payable 7515.00"""
                 self.assertEqual(r_peak, 3)
             finally:
                 mgr.shutdown()
+
+    def test_v21022_region_reocr_gpu_flag_qr_dates_br_and_boxes(self) -> None:
+        import argparse
+        import json
+        from unittest import mock
+        import requests
+        from PIL import Image
+        import region_locator
+
+        gpu_dir = Path(__file__).resolve().parents[1] / "gpu_worker"
+        if str(gpu_dir) not in sys.path:
+            sys.path.insert(0, str(gpu_dir))
+        import gpu_worker_server as gws  # noqa: E402
+
+        # 1. _detect_no_mmap_args picks -lm none, legacy --no-mmap, or [] from --help
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            bin_new = td_p / "llama-new.exe"
+            bin_old = td_p / "llama-old.exe"
+            bin_none = td_p / "llama-none.exe"
+            for b in (bin_new, bin_old, bin_none):
+                b.write_bytes(b"stub")
+            gws._NO_MMAP_FLAG_CACHE.clear()
+            with mock.patch.object(gws.subprocess, "check_output", return_value=b"  -lm, --load-mode [none|mmap]\n"):
+                self.assertEqual(gws._detect_no_mmap_args(str(bin_new)), ["-lm", "none"])
+            with mock.patch.object(gws.subprocess, "check_output", return_value=b"  --no-mmap  do not memory-map model\n"):
+                self.assertEqual(gws._detect_no_mmap_args(str(bin_old)), ["--no-mmap"])
+            with mock.patch.object(gws.subprocess, "check_output", return_value=b"  --ctx-size N\n"):
+                self.assertEqual(gws._detect_no_mmap_args(str(bin_none)), [])
+
+            # ensure_role("qwen") retries cleanly when llama-server rejects load-mode flag
+            ocr_m = td_p / "ocr.gguf"
+            ocr_mm = td_p / "ocr-mm.gguf"
+            qwen_m = td_p / "qwen.gguf"
+            qwen_mm = td_p / "qwen-mm.gguf"
+            for f in (ocr_m, ocr_mm, qwen_m, qwen_mm):
+                f.write_bytes(b"1" * 16)
+            args = argparse.Namespace(
+                llama_server=str(bin_new),
+                lighton_model=str(ocr_m), lighton_mmproj=str(ocr_mm),
+                qwen_model=str(qwen_m), qwen_mmproj=str(qwen_mm),
+                table_helper_model=str(td_p / "glm.gguf"), table_helper_mmproj=str(td_p / "mm-glm.gguf"),
+                bank_ocr_model=str(td_p / "bank.gguf"), bank_ocr_mmproj=str(td_p / "mm-bank.gguf"),
+                ocr_ctx=0, ocr_parallel=0, qwen_ctx=0, table_helper_ctx=12288,
+                bank_ocr_ctx=0, bank_ocr_parallel=0,
+                ocr_ngl=99, qwen_ngl=99, table_helper_ngl=99, bank_ocr_ngl=99,
+                threads=8, log_dir=str(td_p / "logs"),
+                auto_download_table_helper=False, auto_download_bank_ocr=False,
+            )
+            with mock.patch.object(gws, "_probe_machine_specs", return_value={"vramGb": 6.0, "ramGb": 7.3, "gpuName": "RTX 3050 6GB"}):
+                sup = gws.SingleSlotGpuSupervisor(args)
+            seen_flags = []
+            def _fail_first_flag(norm_role, *, coresident):
+                seen_flags.append(sup._resolve_no_mmap_args())
+                if len(seen_flags) == 1:
+                    raise RuntimeError("GPU llama-server exited early (1): error: invalid argument: --no-mmap")
+                sup.loaded_slots[norm_role] = {
+                    "role": norm_role, "port": 55622, "proc": None, "job": None,
+                    "log_file": None, "last_used": 0.0, "coresident": coresident,
+                }
+                return 55622
+            sup._start_slot_locked = _fail_first_flag  # type: ignore[method-assign]
+            self.assertEqual(sup.ensure_role("qwen"), 55622)
+            self.assertEqual(seen_flags, [["-lm", "none"], []])
+            self.assertTrue(sup._disable_no_mmap_flag)
+
+        # 2. Indian DD/MM/YYYY date guard fixes US swaps while preserving exact printed DD/MM
+        self.assertEqual(
+            hybrid_merger._guard_indian_ddmm_date("2026-05-08", "Bill Date: 5/8/2026"),
+            "2026-08-05",
+        )
+        self.assertEqual(
+            hybrid_merger._guard_indian_ddmm_date("2026-05-08", "Invoice Date: 05-08-2026"),
+            "2026-08-05",
+        )
+        # Exact printed DD/MM must NEVER be flipped even if an English month string also appears
+        self.assertEqual(
+            hybrid_merger._guard_indian_ddmm_date("2026-10-06", "Tue Oct 6 2026\nBill Date: 06/10/2026"),
+            "2026-10-06",
+        )
+
+        # 3. gst_parser: single-digit month, Tally FY banner strip, 2-digit 1998 year, newline inv reject, <br>-stacked BILL NO
+        self.assertEqual(gst_parser.normalize_date("7/8/98"), "1998-08-07")
+        self.assertEqual(gst_parser.normalize_date("5/8/2026"), "2026-08-05")
+        balaya_html = """
+        <table>
+          <tr><td>BALAYA ENTERPRISES<br>GSTIN: 29AFQPC6468R1ZC</td><td>Invoice No.</td><td>Dated<br>4679</td></tr>
+          <tr><td>Buyer: BALAJI TRADING CO<br>GSTIN: 29ABZPB5530G1ZE</td><td>Bill No</td><td>4679</td></tr>
+        </table>
+        Grand Total 500.00
+        """
+        can_bal = gst_parser.parse_document_text_to_canonical(balaya_html, known_client_gstin=CLIENT_GSTIN)
+        self.assertNotIn("\n", can_bal["invoiceNumber"])
+        self.assertFalse(can_bal["invoiceNumber"].lower().startswith("dated"))
+
+        single_digit_raw = (
+            "Balaji Trading Co. (from 1-Apr-26)\n"
+            "Supplier: Sri Balaji Foods\nGSTIN: 29AFQPC6468R1ZC\n"
+            "Buyer: Balaji Trading Co.\nGSTIN: 29ABZPB5530G1ZE\n"
+            "Invoice No: INV-508\nBill Date: 5/8/2026\n"
+            "Grand Total: 1000.00\n"
+        )
+        can_sd = gst_parser.parse_document_text_to_canonical(single_digit_raw, known_client_gstin=CLIENT_GSTIN)
+        self.assertEqual(can_sd["invoiceDate"], "2026-08-05")
+
+        br_html_scan84 = """
+        <table>
+          <tr><td rowspan="2">SRI VENKATESHWARA AGENCIES<br>GSTIN: 29AFQPC6468R1ZC</td>
+              <td>BILL NO<br>DATE<br>PAYMENT</td>
+              <td>INV 7267<br>14-08-2026/15:18<br>Credit</td></tr>
+          <tr><td colspan="2">TO: BALAJI TRADING CO<br>GSTIN: 29ABZPB5530G1ZE</td></tr>
+        </table>
+        <table>
+          <tr><th>Sl</th><th>Item</th><th>HSN</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST%</th><th>Amount</th></tr>
+          <tr><td>1</td><td>RICE BAG</td><td>10063090</td><td>10</td><td>1000.00</td><td>10000.00</td><td>5%</td><td>10500.00</td></tr>
+        </table>
+        Grand Total 10500.00
+        """
+        can_br = gst_parser.parse_document_text_to_canonical(br_html_scan84, known_client_gstin=CLIENT_GSTIN)
+        self.assertEqual(can_br["invoiceNumber"], "INV 7267")
+        self.assertEqual(can_br["invoiceDate"], "2026-08-14")
+
+        # 4. run_user_region_reocr: QR region calls decode_qr_from_image with str path + remote HTTP 500 falls back cleanly
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            img_path = td_p / "page0.png"
+            Image.new("RGB", (600, 800), (255, 255, 255)).save(img_path)
+            base_wo = {
+                "preprocessedImages": [str(img_path)],
+                "rawOcrText": "Bill Date: 5/8/2026",
+                "canonical": {
+                    "seller": {"name": "", "gstin": ""},
+                    "buyer": {"name": "", "gstin": CLIENT_GSTIN},
+                    "invoiceNumber": "",
+                    "invoiceDate": "",
+                    "invoiceTotal": 0.0,
+                    "rows": [],
+                },
+                "audit": {},
+            }
+
+            class _FailingRemoteSession:
+                def chat_image_stream(self, *a, **kw):
+                    raise requests.HTTPError("500 Server Error: invalid argument: --no-mmap")
+
+            qr_calls = []
+            valid_irn = "a" * 60 + "1234"
+            def _fake_qr(path_arg):
+                self.assertIsInstance(path_arg, str)
+                qr_calls.append(path_arg)
+                return {
+                    "einvoice_found": True,
+                    "einvoice": {
+                        "irn": valid_irn,
+                        "ackNo": "112633543824778",
+                        "ackDate": "05/08/2026",
+                        "totalValue": 1050.0,
+                    },
+                }
+
+            wo_qr = json.loads(json.dumps(base_wo))
+            with mock.patch("qr_decode.decode_qr_from_image", side_effect=_fake_qr):
+                out_qr = hybrid_merger.run_user_region_reocr(
+                    wo_qr,
+                    [{"agentName": "qr_cross_check", "pageIndex": 0, "x1": 0.1, "y1": 0.1, "x2": 0.5, "y2": 0.5}],
+                    llama_server=td_p / "missing-llama.exe",
+                    qwen_model=td_p / "missing-qwen.gguf",
+                    qwen_mmproj=None,
+                    work_dir=td_p / "work_qr",
+                    server_session=_FailingRemoteSession(),
+                )
+            self.assertTrue(out_qr["ok"])
+            self.assertEqual(len(qr_calls), 1)
+            self.assertTrue(wo_qr["qrInfo"]["detected"])
+            self.assertEqual(out_qr["canonical"]["irn"], valid_irn)
+            self.assertEqual(out_qr["canonical"]["ackDate"], "2026-08-05")
+
+            wo_hdr = json.loads(json.dumps(base_wo))
+            with mock.patch.object(hybrid_merger, "_rapidocr_boxes_fallback", return_value=("Invoice No: FB-99\nBill Date: 5/8/2026", [])):
+                out_hdr = hybrid_merger.run_user_region_reocr(
+                    wo_hdr,
+                    [{"agentName": "invoice_header", "pageIndex": 0, "x1": 0.05, "y1": 0.05, "x2": 0.9, "y2": 0.3}],
+                    llama_server=td_p / "missing-llama.exe",
+                    qwen_model=td_p / "missing-qwen.gguf",
+                    qwen_mmproj=None,
+                    work_dir=td_p / "work_hdr",
+                    server_session=_FailingRemoteSession(),
+                )
+            self.assertTrue(out_hdr["ok"])
+            self.assertTrue(any("fallback" in str(w).lower() and "500 server error" in str(w).lower() for w in out_hdr.get("reocrWarnings", [])))
+
+        # 5. region_locator: sparse/rejected scan gets real band_fallback boxes, while blank page stays hasRegion=False
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            img_path = td_p / "sparse.png"
+            Image.new("RGB", (1000, 1400), (255, 255, 255)).save(img_path)
+            fake_boxes = [
+                {"text": "SRI", "x1": 0.06, "y1": 0.06, "x2": 0.18, "y2": 0.09},
+                {"text": "VENKATESHWARA", "x1": 0.19, "y1": 0.06, "x2": 0.48, "y2": 0.09},
+                {"text": "BILL", "x1": 0.62, "y1": 0.07, "x2": 0.72, "y2": 0.10},
+                {"text": "TOTAL", "x1": 0.68, "y1": 0.82, "x2": 0.82, "y2": 0.86},
+                {"text": "10500.00", "x1": 0.83, "y1": 0.82, "x2": 0.94, "y2": 0.86},
+            ]
+            sparse_canon = {
+                "seller": {"name": "", "gstin": ""},
+                "buyer": {"name": "", "gstin": ""},
+                "invoiceNumber": "",
+                "invoiceDate": "",
+                "invoiceTotal": 0.0,
+                "rows": [],
+            }
+            sparse_audit = {
+                "fully_balanced": False,
+                "errors": ["Missing seller name", "Missing invoice number", "Missing invoice total"],
+                "warnings": [],
+            }
+            with mock.patch.object(region_locator, "_detect_word_boxes_with_orient", return_value=(1000, 1400, fake_boxes, "0")):
+                res_sparse = region_locator.locate_agent_regions(
+                    [str(img_path)],
+                    sparse_canon,
+                    audit=sparse_audit,
+                )
+            by_id = {a["agentName"]: a for a in res_sparse}
+            self.assertTrue(by_id["supplier_identity"]["hasRegion"])
+            self.assertEqual(by_id["supplier_identity"]["zoneMethod"], "band_fallback")
+            self.assertTrue(by_id["invoice_header"]["hasRegion"])
+            self.assertTrue(by_id["totals_words"]["hasRegion"])
+
+            with mock.patch.object(region_locator, "_detect_word_boxes_with_orient", return_value=(1000, 1400, [], "0")):
+                res_blank = region_locator.locate_agent_regions(
+                    [str(img_path)],
+                    sparse_canon,
+                    audit=sparse_audit,
+                )
+            self.assertEqual(len(res_blank), 10)
+            self.assertTrue(all(not a["hasRegion"] for a in res_blank))
 
 
 if __name__ == "__main__":

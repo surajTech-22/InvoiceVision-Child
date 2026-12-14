@@ -1,6 +1,8 @@
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Markup;
 using System.Windows.Threading;
 using InvoiceVisionChild.Contracts;
 using InvoiceVisionChild.Core;
@@ -43,6 +45,19 @@ public partial class App : WpfApp
 
         if (!string.IsNullOrWhiteSpace(opts.AnalyzeRequestPath))
             return RunHeadlessAnalyzeAsync(opts.AnalyzeRequestPath).GetAwaiter().GetResult();
+
+        try
+        {
+            var enIn = CultureInfo.GetCultureInfo("en-IN");
+            CultureInfo.DefaultThreadCurrentCulture = enIn;
+            CultureInfo.DefaultThreadCurrentUICulture = enIn;
+            Thread.CurrentThread.CurrentCulture = enIn;
+            Thread.CurrentThread.CurrentUICulture = enIn;
+            FrameworkElement.LanguageProperty.OverrideMetadata(
+                typeof(FrameworkElement),
+                new FrameworkPropertyMetadata(XmlLanguage.GetLanguage(enIn.IetfLanguageTag)));
+        }
+        catch { }
 
         var app = new App();
         app.InitializeComponent();

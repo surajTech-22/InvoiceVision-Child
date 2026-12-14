@@ -92,6 +92,10 @@ public partial class MainWindow : Window
         {
             TryLoadExistingResult(_launch.ResultPath);
         }
+        else if (!string.IsNullOrWhiteSpace(_launch.ScanId))
+        {
+            StatusFooterText.Text = "No extraction result / agent boxes yet for this scan — click Extract (Hybrid Auto) or Draw Box on the photo.";
+        }
 
         Loaded += MainWindow_Loaded;
         Closing += (_, _) => _runCts?.Cancel();
@@ -271,7 +275,7 @@ public partial class MainWindow : Window
             BuyerNameBox.Text = result.Buyer.Name;
             BuyerGstinBox.Text = result.Buyer.Gstin;
             InvoiceNoBox.Text = result.InvoiceNumber;
-            InvoiceDateBox.Text = result.InvoiceDate;
+            InvoiceDateBox.Text = FormatIndianDisplayDate(result.InvoiceDate);
             DocTypeBox.Text = result.DocumentType;
             PosBox.Text = result.PlaceOfSupply;
             TaxableTotalBox.Text = result.TaxableTotal.ToString("0.00", CultureInfo.InvariantCulture);
@@ -377,7 +381,7 @@ public partial class MainWindow : Window
         _currentResult.Buyer.Name = BuyerNameBox.Text.Trim();
         _currentResult.Buyer.Gstin = BuyerGstinBox.Text.Trim();
         _currentResult.InvoiceNumber = InvoiceNoBox.Text.Trim();
-        _currentResult.InvoiceDate = InvoiceDateBox.Text.Trim();
+        _currentResult.InvoiceDate = NormalizeIndianDateToIso(InvoiceDateBox.Text);
         _currentResult.DocumentType = DocTypeBox.Text.Trim();
         _currentResult.PlaceOfSupply = PosBox.Text.Trim();
         _currentResult.Direction = (DirectionBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? _currentResult.Direction;
@@ -395,6 +399,35 @@ public partial class MainWindow : Window
         RefreshComputedDisplays();
         RefreshAgentListAndSelection();
         RenderAgentOverlays();
+    }
+
+    private static readonly string[] IndianDateInputFormats =
+    [
+        "dd-MM-yyyy", "d-M-yyyy", "dd-M-yyyy", "d-MM-yyyy",
+        "dd/MM/yyyy", "d/M/yyyy", "dd/M/yyyy", "d/MM/yyyy",
+        "dd.MM.yyyy", "d.M.yyyy", "dd.M.yyyy", "d.MM.yyyy",
+        "yyyy-MM-dd", "yyyy/MM/dd",
+        "dd-MMM-yyyy", "d-MMM-yyyy", "dd MMM yyyy", "d MMM yyyy",
+        "dd-MMM-yy", "d-MMM-yy",
+        "dd-MM-yy", "d-M-yy", "dd/MM/yy", "d/M/yy", "dd.MM.yy", "d.M.yy"
+    ];
+
+    internal static string FormatIndianDisplayDate(string? raw)
+    {
+        var s = (raw ?? string.Empty).Trim();
+        if (s.Length == 0) return string.Empty;
+        if (DateTime.TryParseExact(s, IndianDateInputFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt))
+            return dt.ToString("dd-MM-yyyy", CultureInfo.InvariantCulture);
+        return s;
+    }
+
+    internal static string NormalizeIndianDateToIso(string? raw)
+    {
+        var s = (raw ?? string.Empty).Trim();
+        if (s.Length == 0) return string.Empty;
+        if (DateTime.TryParseExact(s, IndianDateInputFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt))
+            return dt.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        return s;
     }
 
     private static decimal ParseDec(string? s) =>
@@ -530,6 +563,7 @@ public partial class MainWindow : Window
         ApplyAutoRotationForCurrentPage();
         ShowSelectedPreview();
         ApplyZoomMode();
+        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     private void PageViewSelector_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -537,6 +571,7 @@ public partial class MainWindow : Window
         if (!IsLoaded) return;
         ShowSelectedPreview();
         ApplyZoomMode();
+        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
     private void RotateLeft_Click(object sender, RoutedEventArgs e)

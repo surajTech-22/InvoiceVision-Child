@@ -97,6 +97,7 @@ from supplier_memory import apply_supplier_memory, build_few_shot_prompt_hint
 
 QWEN_INVOICE_JSON_PROMPT = """Extract all fields from this Indian GST Tax Invoice accurately as a single valid JSON object ONLY (no markdown explanation).
 Use exact numbers printed on the bill (do not guess). If Taxable per line is omitted, capture gross/discount/cgst/sgst/lineTotal accurately.
+IMPORTANT DATE RULE: Indian GST invoices ALWAYS print dates in DD/MM/YYYY (day first, month second, e.g. 05/08/2026 or 5-8-2026 means 5 August 2026 -> "2026-08-05", NEVER US MM/DD/YYYY).
 Schema:
 {
   "seller": {"name": "...", "gstin": "15-char GSTIN"},
@@ -104,7 +105,7 @@ Schema:
   "documentType": "Tax Invoice",
   "placeOfSupply": "...",
   "invoiceNumber": "...",
-  "invoiceDate": "YYYY-MM-DD",
+  "invoiceDate": "YYYY-MM-DD (convert printed DD/MM/YYYY to YYYY-MM-DD without swapping day and month)",
   "taxableTotal": 0.0,
   "cgstTotal": 0.0,
   "sgstTotal": 0.0,
@@ -188,6 +189,37 @@ def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+_MONTH_SHORT_NAMES = {
+    1: "jan", 2: "feb", 3: "mar", 4: "apr", 5: "may", 6: "jun",
+    7: "jul", 8: "aug", 9: "sep", 10: "oct", 11: "nov", 12: "dec",
+}
+
+
+def _guard_indian_ddmm_date(cand_date: str, raw_text: str) -> str:
+    """Prevent LLM US MM/DD/YYYY day-month swaps against printed Indian DD/MM/YYYY dates."""
+    iso = normalize_date(str(cand_date or "").strip())
+    if not iso or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso) or not str(raw_text or "").strip():
+        return iso
+    y_s, m_s, d_s = iso.split("-")
+    y, mo, d = int(y_s), int(m_s), int(d_s)
+    if not (1 <= mo <= 12 and 1 <= d <= 12) or mo == d:
+        return iso
+    yr_pat = rf"(?:{y:04d}|{y % 100:02d})"
+    # Exact Indian DD/MM match for cand_iso (day=d, month=mo)
+    exact_num_re = re.compile(rf"(?<!\d)0?{d}[./-]0?{mo}[./-]{yr_pat}(?!\d)")
+    exact_mon = _MONTH_SHORT_NAMES[mo]
+    exact_txt_re = re.compile(rf"(?<!\d)0?{d}[-\s/]+{exact_mon}[a-z]*[-\s/]+{yr_pat}\b", re.IGNORECASE)
+    if exact_num_re.search(raw_text) or exact_txt_re.search(raw_text):
+        return iso
+    # Swapped check: raw_text explicitly prints DD=mo, MM=d (e.g. "05-08-2026" when LLM returned "2026-05-08")
+    swapped_num_re = re.compile(rf"(?<!\d)0?{mo}[./-]0?{d}[./-]{yr_pat}(?!\d)")
+    swapped_mon = _MONTH_SHORT_NAMES[d]
+    swapped_txt_re = re.compile(rf"(?<!\d)0?{mo}[-\s/]+{swapped_mon}[a-z]*[-\s/]+{yr_pat}\b", re.IGNORECASE)
+    if swapped_num_re.search(raw_text) or swapped_txt_re.search(raw_text):
+        return f"{y:04d}-{d:02d}-{mo:02d}"
+    return iso
 
 
 def img_to_data_url(image_path: str) -> str:
@@ -342,7 +374,29 @@ class RemoteLlamaSession:
                 timeout=(10, timeout_s),
                 stream=True,
             )
-        r.raise_for_status()
+        if r.status_code >= 400:
+            err_detail = ""
+            try:
+                body_txt = (r.text or "").strip()
+                if body_txt:
+                    try:
+                        parsed_err = json.loads(body_txt)
+                        if isinstance(parsed_err, dict):
+                            err_detail = str(parsed_err.get("error") or parsed_err.get("message") or body_txt).strip()
+                        else:
+                            err_detail = body_txt
+                    except Exception:
+                        err_detail = body_txt
+            except Exception:
+                err_detail = ""
+            finally:
+                r.close()
+            if len(err_detail) > 500:
+                err_detail = err_detail[:500]
+            msg = f"{r.status_code} Server Error: {r.reason or 'Error'} for url: {r.url}"
+            if err_detail:
+                msg = f"{msg} — {err_detail}"
+            raise requests.HTTPError(msg, response=r)
         ctype = str(r.headers.get("Content-Type") or "").lower()
         if "application/json" in ctype and "text/event-stream" not in ctype:
             try:
@@ -437,7 +491,29 @@ class RemoteLlamaSession:
         if r.status_code in (400, 422) and "response_format" in payload:
             payload.pop("response_format", None)
             r = requests.post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
-        r.raise_for_status()
+        if r.status_code >= 400:
+            err_detail = ""
+            try:
+                body_txt = (r.text or "").strip()
+                if body_txt:
+                    try:
+                        parsed_err = json.loads(body_txt)
+                        if isinstance(parsed_err, dict):
+                            err_detail = str(parsed_err.get("error") or parsed_err.get("message") or body_txt).strip()
+                        else:
+                            err_detail = body_txt
+                    except Exception:
+                        err_detail = body_txt
+            except Exception:
+                err_detail = ""
+            finally:
+                r.close()
+            if len(err_detail) > 500:
+                err_detail = err_detail[:500]
+            msg = f"{r.status_code} Server Error: {r.reason or 'Error'} for url: {r.url}"
+            if err_detail:
+                msg = f"{msg} — {err_detail}"
+            raise requests.HTTPError(msg, response=r)
         return str(r.json()["choices"][0]["message"]["content"] or "")
 
     def chat_text(
@@ -467,7 +543,29 @@ class RemoteLlamaSession:
         if r.status_code in (400, 422) and "response_format" in payload:
             payload.pop("response_format", None)
             r = requests.post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
-        r.raise_for_status()
+        if r.status_code >= 400:
+            err_detail = ""
+            try:
+                body_txt = (r.text or "").strip()
+                if body_txt:
+                    try:
+                        parsed_err = json.loads(body_txt)
+                        if isinstance(parsed_err, dict):
+                            err_detail = str(parsed_err.get("error") or parsed_err.get("message") or body_txt).strip()
+                        else:
+                            err_detail = body_txt
+                    except Exception:
+                        err_detail = body_txt
+            except Exception:
+                err_detail = ""
+            finally:
+                r.close()
+            if len(err_detail) > 500:
+                err_detail = err_detail[:500]
+            msg = f"{r.status_code} Server Error: {r.reason or 'Error'} for url: {r.url}"
+            if err_detail:
+                msg = f"{msg} — {err_detail}"
+            raise requests.HTTPError(msg, response=r)
         raw_reply = str(r.json()["choices"][0]["message"]["content"] or "")
         return re.sub(r"<think>.*?</think>", "", raw_reply, flags=re.DOTALL).strip()
 
@@ -692,7 +790,29 @@ class LlamaServerSession:
             r.close()
             payload.pop("response_format", None)
             r = _do_post(payload)
-        r.raise_for_status()
+        if r.status_code >= 400:
+            err_detail = ""
+            try:
+                body_txt = (r.text or "").strip()
+                if body_txt:
+                    try:
+                        parsed_err = json.loads(body_txt)
+                        if isinstance(parsed_err, dict):
+                            err_detail = str(parsed_err.get("error") or parsed_err.get("message") or body_txt).strip()
+                        else:
+                            err_detail = body_txt
+                    except Exception:
+                        err_detail = body_txt
+            except Exception:
+                err_detail = ""
+            finally:
+                r.close()
+            if len(err_detail) > 500:
+                err_detail = err_detail[:500]
+            msg = f"{r.status_code} Server Error: {r.reason or 'Error'} for url: {r.url}"
+            if err_detail:
+                msg = f"{msg} — {err_detail}"
+            raise requests.HTTPError(msg, response=r)
         r.encoding = "utf-8"
 
         chunks: List[str] = []
@@ -777,7 +897,29 @@ class LlamaServerSession:
         if r.status_code in (400, 422) and "response_format" in payload:
             payload.pop("response_format", None)
             r = requests.post(f"http://127.0.0.1:{self.port}/v1/chat/completions", json=payload, timeout=timeout_s)
-        r.raise_for_status()
+        if r.status_code >= 400:
+            err_detail = ""
+            try:
+                body_txt = (r.text or "").strip()
+                if body_txt:
+                    try:
+                        parsed_err = json.loads(body_txt)
+                        if isinstance(parsed_err, dict):
+                            err_detail = str(parsed_err.get("error") or parsed_err.get("message") or body_txt).strip()
+                        else:
+                            err_detail = body_txt
+                    except Exception:
+                        err_detail = body_txt
+            except Exception:
+                err_detail = ""
+            finally:
+                r.close()
+            if len(err_detail) > 500:
+                err_detail = err_detail[:500]
+            msg = f"{r.status_code} Server Error: {r.reason or 'Error'} for url: {r.url}"
+            if err_detail:
+                msg = f"{msg} — {err_detail}"
+            raise requests.HTTPError(msg, response=r)
         return r.json()["choices"][0]["message"]["content"]
 
     def chat_text(
@@ -806,7 +948,29 @@ class LlamaServerSession:
         if r.status_code in (400, 422) and "response_format" in payload:
             payload.pop("response_format", None)
             r = requests.post(f"http://127.0.0.1:{self.port}/v1/chat/completions", json=payload, timeout=timeout_s)
-        r.raise_for_status()
+        if r.status_code >= 400:
+            err_detail = ""
+            try:
+                body_txt = (r.text or "").strip()
+                if body_txt:
+                    try:
+                        parsed_err = json.loads(body_txt)
+                        if isinstance(parsed_err, dict):
+                            err_detail = str(parsed_err.get("error") or parsed_err.get("message") or body_txt).strip()
+                        else:
+                            err_detail = body_txt
+                    except Exception:
+                        err_detail = body_txt
+            except Exception:
+                err_detail = ""
+            finally:
+                r.close()
+            if len(err_detail) > 500:
+                err_detail = err_detail[:500]
+            msg = f"{r.status_code} Server Error: {r.reason or 'Error'} for url: {r.url}"
+            if err_detail:
+                msg = f"{msg} — {err_detail}"
+            raise requests.HTTPError(msg, response=r)
         raw_reply = str(r.json()["choices"][0]["message"]["content"] or "")
         return re.sub(r"<think>.*?</think>", "", raw_reply, flags=re.DOTALL).strip()
 
@@ -1116,6 +1280,9 @@ def escalate_with_qwen(
             memory_db=memory_db,
         )
 
+    if canon_qwen.get("invoiceDate") and combined_lighton:
+        canon_qwen["invoiceDate"] = _guard_indian_ddmm_date(str(canon_qwen["invoiceDate"]), combined_lighton)
+
     if canon_lighton is not None:
         base_audit_lo = canon_lighton.get("_audit") or audit_invoice_math(
             canon_lighton,
@@ -1133,7 +1300,7 @@ def escalate_with_qwen(
         ):
             final_canon = json.loads(json.dumps(canon_lighton))
             final_canon.pop("_source", None)
-            final_canon["invoiceDate"] = str(canon_qwen["invoiceDate"]).strip()
+            final_canon["invoiceDate"] = _guard_indian_ddmm_date(str(canon_qwen["invoiceDate"]).strip(), combined_lighton)
             if not str(final_canon.get("invoiceNumber") or "").strip() and canon_qwen.get("invoiceNumber"):
                 final_canon["invoiceNumber"] = canon_qwen["invoiceNumber"]
         else:
@@ -1702,7 +1869,7 @@ def cross_verify_with_text_ai(
             corrections.append(f"invoiceNumber: '{cur_inv_no or '<empty>'}' -> '{ai_inv_no}' (AI cross-check)")
             canon["invoiceNumber"] = ai_inv_no
 
-    ai_inv_dt = str(ai_obj.get("invoiceDate") or "").strip()
+    ai_inv_dt = _guard_indian_ddmm_date(str(ai_obj.get("invoiceDate") or "").strip(), raw_html)
     if ai_inv_dt and not str(canon.get("invoiceDate") or "").strip():
         canon["invoiceDate"] = ai_inv_dt
 
@@ -2567,7 +2734,8 @@ TARGETED_HEADER_PROMPT = (
     "Read ONLY the invoice header image carefully and return a JSON object with the exact "
     "Seller legal name, 15-character Seller GSTIN, Seller address, Seller 10-char PAN, "
     "Buyer legal name, Buyer GSTIN, Buyer address, Buyer PAN, Invoice Number, "
-    "Invoice Date (YYYY-MM-DD), and Place of Supply printed in this top section."
+    "Invoice Date (YYYY-MM-DD; Indian dates are ALWAYS DD/MM/YYYY day-first, e.g. 05/08/2026 = 2026-08-05, NEVER US MM/DD/YYYY), "
+    "and Place of Supply printed in this top section."
 )
 TARGETED_HEADER_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -2710,7 +2878,7 @@ def apply_targeted_region_reocr_to_worker_payload(
                 h_sname = clean_party_name_candidate(str(h_obj.get("sellerName") or ""))
                 h_bname = clean_party_name_candidate(str(h_obj.get("buyerName") or ""))
                 h_inv = str(h_obj.get("invoiceNumber") or "").strip()
-                h_dt = normalize_date(str(h_obj.get("invoiceDate") or ""))
+                h_dt = _guard_indian_ddmm_date(str(h_obj.get("invoiceDate") or ""), new_raw)
                 h_pos = str(h_obj.get("placeOfSupply") or "").strip()
 
                 base_inv_norm = re.sub(r"[^A-Z0-9]", "", str(base_canon.get("invoiceNumber") or "").upper())
@@ -3035,7 +3203,8 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
     ),
     "invoice_header": _with_detected_labels_schema(
         "Read ONLY this Invoice metadata region carefully and extract JSON with invoiceNumber, "
-        "invoiceDate (YYYY-MM-DD), placeOfSupply, documentType, and reverseCharge (boolean).",
+        "invoiceDate (YYYY-MM-DD; Indian dates are ALWAYS DD/MM/YYYY day-first, e.g. 05/08/2026 = 2026-08-05, NEVER US MM/DD/YYYY), "
+        "placeOfSupply, documentType, and reverseCharge (boolean).",
         {
             "type": "object",
             "required": ["invoiceNumber", "invoiceDate", "documentType", "detectedLabels"],
@@ -3180,7 +3349,7 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
     "qr_cross_check": _with_detected_labels_schema(
         "Read ONLY the NIC e-Invoice / IRN / Acknowledgement details printed in this cropped region carefully. "
         "Copy the exact 64-character hex IRN (digits 0-9 and letters a-f only, never invent characters), "
-        "the numeric Ack No. (10 to 20 digits), and Ack Date (normalized as YYYY-MM-DD). "
+        "the numeric Ack No. (10 to 20 digits), and Ack Date (YYYY-MM-DD; Indian dates are ALWAYS DD/MM/YYYY day-first, NEVER US MM/DD/YYYY). "
         "Leave any absent field empty.",
         {
             "type": "object",
@@ -3739,28 +3908,80 @@ def run_user_region_reocr(
 
     own_session: Optional[Any] = None
     sess = server_session
+    remote_fallback_used = False
+
+    def _start_local_qwen_session() -> Optional[Any]:
+        nonlocal own_session, sess
+        if not (qwen_model and Path(qwen_model).is_file() and llama_server and Path(llama_server).is_file()):
+            return None
+        log_dir = Path(work_dir) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        local_sess = LlamaServerSession(
+            str(llama_server),
+            str(qwen_model),
+            str(qwen_mmproj) if (qwen_mmproj and Path(qwen_mmproj).is_file()) else None,
+            log_dir,
+            threads=threads,
+            ctx=8192,
+            parallel=1,
+            flash_attn="on",
+            kv_quant="q8_0",
+            no_warmup=True,
+        )
+        local_sess.__enter__()
+        own_session = local_sess
+        sess = local_sess
+        return local_sess
+
     if sess is None:
         rcfg = get_remote_gpu_config(cache_dir)
         if rcfg:
             own_session = RemoteLlamaSession(str(rcfg["url"]), role="qwen", api_key=str(rcfg.get("apiKey") or ""))
             sess = own_session
         elif qwen_model and Path(qwen_model).is_file():
-            log_dir = Path(work_dir) / "logs"
-            log_dir.mkdir(parents=True, exist_ok=True)
-            own_session = LlamaServerSession(
-                str(llama_server),
-                str(qwen_model),
-                str(qwen_mmproj) if (qwen_mmproj and Path(qwen_mmproj).is_file()) else None,
-                log_dir,
-                threads=threads,
-                ctx=8192,
-                parallel=1,
-                flash_attn="on",
-                kv_quant="q8_0",
-                no_warmup=True,
+            _start_local_qwen_session()
+
+    def _call_region_vlm(
+        crop_path: Path,
+        prompt_text: str,
+        *,
+        max_tokens: int,
+        timeout_s: int,
+        json_schema: Optional[Dict[str, Any]],
+        warnings_out: List[str],
+    ) -> Optional[Dict[str, Any]]:
+        nonlocal sess, own_session, remote_fallback_used
+        if sess is None:
+            return None
+        data_url = img_to_data_url(str(crop_path))
+        try:
+            return sess.chat_image_stream(
+                data_url,
+                prompt_text,
+                max_tokens=max_tokens,
+                timeout_s=timeout_s,
+                json_schema=json_schema,
             )
-            own_session.__enter__()
-            sess = own_session
+        except Exception as vlm_ex:
+            if isinstance(sess, RemoteLlamaSession) and server_session is None and not remote_fallback_used:
+                remote_fallback_used = True
+                warnings_out.append(f"Remote GPU Qwen failed ({vlm_ex}); fell back to local CPU Qwen.")
+                try:
+                    local_s = _start_local_qwen_session()
+                    if local_s is not None:
+                        return local_s.chat_image_stream(
+                            data_url,
+                            prompt_text,
+                            max_tokens=max_tokens,
+                            timeout_s=timeout_s,
+                            json_schema=json_schema,
+                        )
+                except Exception as loc_ex:
+                    warnings_out.append(f"Local Qwen fallback failed ({loc_ex}); using RapidOCR fallback.")
+                    return None
+            else:
+                warnings_out.append(f"VLM region call failed ({vlm_ex}); using RapidOCR fallback.")
+            return None
 
     try:
         cand_canon = json.loads(json.dumps(wo.get("canonical") or {}))
@@ -3968,10 +4189,15 @@ def run_user_region_reocr(
 
                 qr_decoded = False
                 einv_qr: Dict[str, Any] = {}
-                qr_res = decode_qr_from_image([str(crop_png)])
-                if isinstance(qr_res, dict) and qr_res.get("detected"):
+                try:
+                    qr_res = decode_qr_from_image(str(crop_png))
+                except Exception:
+                    qr_res = {}
+                if isinstance(qr_res, dict) and (qr_res.get("einvoice_found") or qr_res.get("detected")):
                     qr_decoded = True
-                    wo["qrInfo"] = qr_res
+                    qr_res_copy = dict(qr_res)
+                    qr_res_copy.setdefault("detected", True)
+                    wo["qrInfo"] = qr_res_copy
                     einv_qr = qr_res.get("einvoice") if isinstance(qr_res.get("einvoice"), dict) else {}
                     einv_tot = round2(clean_num(einv_qr.get("totalValue") or einv_qr.get("TotInvVal")))
                     if einv_tot > 0.0:
@@ -4002,12 +4228,13 @@ def run_user_region_reocr(
                     if sess is not None:
                         p_qr, s_qr = _USER_REGION_PROMPTS["qr_cross_check"]
                         full_qr_prompt = p_qr + (f"\nUser instruction / hint: {hint}" if hint else "")
-                        res_qr = sess.chat_image_stream(
-                            img_to_data_url(str(crop_png)),
+                        res_qr = _call_region_vlm(
+                            crop_png,
                             full_qr_prompt,
                             max_tokens=512,
                             timeout_s=180,
                             json_schema=s_qr,
+                            warnings_out=reocr_warnings,
                         )
                         obj = _parse_json_object_reply(str((res_qr or {}).get("text") or ""))
 
@@ -4017,7 +4244,7 @@ def run_user_region_reocr(
                 if not (10 <= len(q_ack_v) <= 20):
                     q_ack_v = ""
                 q_dt_raw = str((obj or {}).get("ackDate") or "").strip()
-                q_dt_v = normalize_date(q_dt_raw) if q_dt_raw else ""
+                q_dt_v = _guard_indian_ddmm_date(q_dt_raw, crop_text or new_raw) if q_dt_raw else ""
                 if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", q_dt_v):
                     q_dt_v = ""
 
@@ -4063,12 +4290,13 @@ def run_user_region_reocr(
                 obj = None
                 crop_text, crop_word_boxes = _rapidocr_boxes_fallback(crop_png)
                 if sess is not None:
-                    res = sess.chat_image_stream(
-                        img_to_data_url(str(crop_png)),
+                    res = _call_region_vlm(
+                        crop_png,
                         full_prompt,
                         max_tokens=2048 if agent_name == "item_table" else (1536 if agent_name in ("hsn_classification", "tax_summary_slab") else 512),
                         timeout_s=180,
                         json_schema=schema_tpl,
+                        warnings_out=reocr_warnings,
                     )
                     obj = _parse_json_object_reply(str((res or {}).get("text") or ""))
 
@@ -4184,7 +4412,7 @@ def run_user_region_reocr(
                 if obj:
                     if str(obj.get("invoiceNumber") or "").strip():
                         cand_canon["invoiceNumber"] = str(obj["invoiceNumber"]).strip()
-                    dt = normalize_date(str(obj.get("invoiceDate") or ""))
+                    dt = _guard_indian_ddmm_date(str(obj.get("invoiceDate") or ""), crop_text or new_raw)
                     if dt:
                         cand_canon["invoiceDate"] = dt
                     if str(obj.get("placeOfSupply") or "").strip():

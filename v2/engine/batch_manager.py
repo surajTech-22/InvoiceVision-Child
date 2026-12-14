@@ -640,8 +640,9 @@ class ManagerAgent:
                 pkt["fut_qr"] = fut_qr
                 pkt["fut_doc_index"] = self._prep_pool.submit(_doc_index_child)
             else:
+                fut_doc = self._prep_pool.submit(_doc_index_child)
                 pkt["qr_info"] = fut_qr.result()
-                pkt["document_index"] = _doc_index_child()
+                pkt["document_index"] = fut_doc.result()
             self._q_ocr.put(pkt)
         except Exception as ex:
             self._mark_job_failed(pkt, f"Stage1 Prep+QR error: {ex}")

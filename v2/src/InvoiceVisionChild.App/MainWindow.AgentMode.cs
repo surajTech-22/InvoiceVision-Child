@@ -425,7 +425,7 @@ public partial class MainWindow
             {
                 AgentHeaderPropsPanel.Visibility = Visibility.Visible;
                 AgentInvNoBox.Text = _currentResult.InvoiceNumber;
-                AgentInvDateBox.Text = _currentResult.InvoiceDate;
+                AgentInvDateBox.Text = FormatIndianDisplayDate(_currentResult.InvoiceDate);
                 AgentPosBox.Text = _currentResult.PlaceOfSupply;
                 AgentDocTypeBox.Text = _currentResult.DocumentType;
                 AgentRcmCheck.IsChecked = _currentResult.ReverseCharge;
@@ -562,7 +562,7 @@ public partial class MainWindow
     private void ApplyAgentHeader_Click(object sender, RoutedEventArgs e)
     {
         _currentResult.InvoiceNumber = AgentInvNoBox.Text.Trim();
-        _currentResult.InvoiceDate = AgentInvDateBox.Text.Trim();
+        _currentResult.InvoiceDate = NormalizeIndianDateToIso(AgentInvDateBox.Text);
         _currentResult.PlaceOfSupply = AgentPosBox.Text.Trim();
         _currentResult.DocumentType = AgentDocTypeBox.Text.Trim();
         _currentResult.ReverseCharge = AgentRcmCheck.IsChecked == true;
@@ -782,7 +782,7 @@ public partial class MainWindow
         _currentResult.AckNo = new string((AgentAckNoBox.Text ?? string.Empty).Where(char.IsDigit).ToArray());
         if (string.IsNullOrWhiteSpace(_currentResult.AckNo))
             _currentResult.AckNo = (AgentAckNoBox.Text ?? string.Empty).Trim();
-        _currentResult.AckDate = (AgentAckDateBox.Text ?? string.Empty).Trim();
+        _currentResult.AckDate = NormalizeIndianDateToIso(AgentAckDateBox.Text);
 
         AgentCalculationEngine.BuildOrRefreshAgentViews(_currentResult);
         BindResult(_currentResult);

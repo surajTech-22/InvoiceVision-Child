@@ -149,7 +149,7 @@ _RAPID_HDR_Y_TOKS = ("taxinvoice", "invoiceno", "billno", "gstin", "supplier", "
 _RAPID_FTR_Y_TOKS = ("amountinwords", "rupees", "netpayable", "grandtotal", "authorised", "authorized", "signature", "terms")
 
 
-def _run_rapid_boxes(im_bgr: Any) -> List[Dict[str, Any]]:
+def _run_rapid_boxes(im_bgr: Any, max_dim_limit: int = 1600) -> List[Dict[str, Any]]:
     ocr = _get_rapid_ocr()
     boxes_out: List[Dict[str, Any]] = []
     if ocr is None or im_bgr is None or im_bgr.size == 0:
@@ -160,8 +160,9 @@ def _run_rapid_boxes(im_bgr: Any) -> List[Dict[str, Any]]:
     try:
         det_img = im_bgr
         max_dim = max(ih, iw)
-        if max_dim > 1600:
-            scale = 1600.0 / float(max_dim)
+        limit = max(480, int(max_dim_limit or 1600))
+        if max_dim > limit:
+            scale = float(limit) / float(max_dim)
             det_img = cv2.resize(im_bgr, (max(1, int(iw * scale)), max(1, int(ih * scale))), interpolation=cv2.INTER_AREA)
         with _RAPID_OCR_LOCK:
             res, _ = ocr(det_img)
@@ -276,16 +277,24 @@ def _detect_word_boxes_with_orient(
             if w > h
             else (("180", cv2.ROTATE_180), ("90_ccw", cv2.ROTATE_90_CLOCKWISE), ("90_cw", cv2.ROTATE_90_COUNTERCLOCKWISE))
         )
+        best_rot_im = None
+        use_fast_probe = max(h, w) > 1050
         for cand_orient, rot_code in cand_list:
             rot_im = cv2.rotate(img, rot_code)
-            bc = _run_rapid_boxes(rot_im)
+            # Fast 960px orientation probe cuts 4-way CPU RapidOCR time by ~60% on rotated raw images
+            bc = _run_rapid_boxes(rot_im, max_dim_limit=960) if use_fast_probe else _run_rapid_boxes(rot_im)
             scc, kwc, readc, upc, hrc = _score_rapid_boxes(bc)
             if scc > best_score:
                 best_score = scc
                 best_orient = cand_orient
                 best_boxes = bc
+                best_rot_im = rot_im
             if kwc >= 3 and readc >= 20 and upc >= 1 and hrc >= 0.60:
                 break
+        if best_rot_im is not None and use_fast_probe:
+            full_bc = _run_rapid_boxes(best_rot_im)
+            if full_bc:
+                best_boxes = full_bc
 
     if best_orient != "0" and best_boxes:
         mapped_boxes: List[Dict[str, Any]] = []
@@ -3094,13 +3103,6 @@ def locate_agent_regions(
             zone_method = "heuristic_fallback"
 
         pg_orient_deg = int((pages_idx[chosen_p] if 0 <= chosen_p < len(pages_idx) else pg0).get("detectedOrientationDeg") or 0)
-        has_region = coords is not None and (coords[2] - coords[0]) > 0.005 and (coords[3] - coords[1]) > 0.005
-        x1, y1, x2, y2 = coords if has_region and coords is not None else (0.0, 0.0, 0.0, 0.0)
-
-        note = agent_notes.get(ag) if isinstance(agent_notes.get(ag), dict) else {}
-        formula = str(note.get("formulaText") or "")
-        props = {str(k): str(v) for k, v in (note.get("properties") or {}).items()}
-        props["zoneMethod"] = zone_method
         passed, issues = audit_status_by_cat.get(ag, (True, []))
 
         if ag == "supplier_identity" and not audit.get("seller_gstin_valid", True):
@@ -3116,6 +3118,54 @@ def locate_agent_regions(
             passed = False
         elif ag == "totals_words" and (not audit.get("grand_balanced", True) or not audit.get("words_match", True)):
             passed = False
+
+        # Sparse/rejected-bill safety: when real OCR word boxes exist on the page (>=3 boxes, never blank images),
+        # keep a real text-band box for core agents that failed audit or have extracted data so rejected bills never
+        # show agents in the list with missing boxes on the photo.
+        if coords is None and len(r_boxes) >= 3 and ag in (
+            "supplier_identity",
+            "buyer_direction",
+            "invoice_header",
+            "line_items",
+            "totals_words",
+        ):
+            has_core_value = (
+                (ag == "supplier_identity" and bool(seller.get("name") or seller.get("gstin")))
+                or (ag == "buyer_direction" and bool(buyer.get("name") or buyer.get("gstin")))
+                or (ag == "invoice_header" and bool(canonical.get("invoiceNumber") or canonical.get("invoiceDate")))
+                or (ag == "line_items" and bool(rows))
+                or (ag == "totals_words" and float(canonical.get("invoiceTotal") or 0.0) > 0.0)
+            )
+            is_rejected_bill = not bool(audit.get("fully_balanced", True))
+            if (not passed) or has_core_value or is_rejected_bill:
+                if ag in ("supplier_identity", "buyer_direction", "invoice_header"):
+                    band_cands = [b for b in r_boxes if b["v1"] <= max(0.38, hdr_v_ceil)]
+                    if ag == "invoice_header":
+                        right_cands = [b for b in band_cands if b["uc"] >= 0.45]
+                        if right_cands:
+                            band_cands = right_cands
+                    elif ag == "buyer_direction":
+                        mid_cands = [b for b in band_cands if b["vc"] >= 0.10]
+                        if mid_cands:
+                            band_cands = mid_cands
+                elif ag == "line_items":
+                    band_cands = [b for b in r_boxes if 0.22 <= b["vc"] <= 0.80]
+                else:
+                    band_cands = [b for b in r_boxes if b["v2"] >= 0.65]
+                band_uv = _union_reading_boxes(band_cands, pad_u=0.01, pad_v=0.008) if band_cands else None
+                if band_uv is not None:
+                    chosen_p = 0
+                    coords = _reading_box_to_image(band_uv[0], band_uv[1], band_uv[2], band_uv[3], pg0["orient"])
+                    pg_orient_deg = int(pg0.get("detectedOrientationDeg") or 0)
+                    zone_method = "band_fallback"
+
+        has_region = coords is not None and (coords[2] - coords[0]) > 0.005 and (coords[3] - coords[1]) > 0.005
+        x1, y1, x2, y2 = coords if has_region and coords is not None else (0.0, 0.0, 0.0, 0.0)
+
+        note = agent_notes.get(ag) if isinstance(agent_notes.get(ag), dict) else {}
+        formula = str(note.get("formulaText") or "")
+        props = {str(k): str(v) for k, v in (note.get("properties") or {}).items()}
+        props["zoneMethod"] = zone_method
 
         extracted_by, sub_agent, child_agent, chain = _build_agent_provenance(
             ag,

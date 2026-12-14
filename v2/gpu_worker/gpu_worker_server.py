@@ -35,7 +35,36 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-WORKER_VERSION = "2.10.21"
+WORKER_VERSION = "2.10.22"
+_NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
+
+
+def _detect_no_mmap_args(llama_server_path: str) -> list[str]:
+    """Probe llama-server --help once to pick the supported no-mmap flag (-lm none vs --no-mmap)."""
+    key = str(llama_server_path or "").strip()
+    if key in _NO_MMAP_FLAG_CACHE:
+        return list(_NO_MMAP_FLAG_CACHE[key])
+    p = Path(key) if key else None
+    if p is None or not p.is_file():
+        return ["-lm", "none"]
+    try:
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = subprocess.check_output(
+            [str(p), "--help"],
+            stderr=subprocess.STDOUT,
+            timeout=5,
+            creationflags=cflags,
+        ).decode("utf-8", errors="ignore")
+        if "--load-mode" in out or "-lm," in out:
+            flags = ["-lm", "none"]
+        elif "--no-mmap" in out:
+            flags = ["--no-mmap"]
+        else:
+            flags = []
+    except Exception:
+        flags = []
+    _NO_MMAP_FLAG_CACHE[key] = list(flags)
+    return list(flags)
 
 
 def _resolve_ocr_parallel_slots(vram_gb: float, requested: int = 0) -> int:
@@ -228,6 +257,7 @@ class SingleSlotGpuSupervisor:
         self.table_helper_download_error: str = ""
         self.bank_ocr_downloading: bool = False
         self.bank_ocr_download_error: str = ""
+        self._disable_no_mmap_flag: bool = False
 
     def _resolve_ocr_ctx(self, slots: Optional[int] = None, *, coresident: bool = False) -> int:
         eff_slots = max(1, int(slots if slots is not None else self.ocr_parallel_slots))
@@ -254,6 +284,11 @@ class SingleSlotGpuSupervisor:
     def _should_use_no_mmap(self) -> bool:
         ram = float(self.machine_specs.get("ramGb") or 0.0)
         return 0.0 < ram <= 10.0
+
+    def _resolve_no_mmap_args(self) -> list[str]:
+        if self._disable_no_mmap_flag or not self._should_use_no_mmap():
+            return []
+        return _detect_no_mmap_args(str(self.args.llama_server))
 
     def _resolve_bank_ocr_ctx(self, slots: Optional[int] = None) -> int:
         eff_slots = max(1, int(slots if slots is not None else self.bank_ocr_parallel_slots))
@@ -518,8 +553,8 @@ class SingleSlotGpuSupervisor:
             "-ctv", "q8_0",
             "--no-warmup",
         ]
-        if role == "qwen" and self._should_use_no_mmap():
-            cmd.append("--no-mmap")
+        if role == "qwen":
+            cmd.extend(self._resolve_no_mmap_args())
         if role in ("qwen", "table_helper"):
             cmd.extend(["--cache-reuse", "256"])
         if mmproj.is_file():
@@ -676,6 +711,17 @@ class SingleSlotGpuSupervisor:
                             self.bank_ocr_parallel_slots = 1
                             if self.scheduler is not None:
                                 self.scheduler.set_group_concurrency("bank_ocr", 1)
+                            self._stop_current_locked()
+                            return self._start_slot_locked(norm_role, coresident=False)
+                        if norm_role == "qwen" and not self._disable_no_mmap_flag and any(
+                            tok in str(ex).lower() for tok in ("invalid argument", "--no-mmap", "--load-mode", "-lm")
+                        ):
+                            print(
+                                f"[GPU Worker] 'qwen' start rejected load-mode flag ({ex}); "
+                                "retrying with default llama-server load mode.",
+                                flush=True,
+                            )
+                            self._disable_no_mmap_flag = True
                             self._stop_current_locked()
                             return self._start_slot_locked(norm_role, coresident=False)
                         raise
@@ -1217,7 +1263,7 @@ def main() -> int:
         raise
     print(f"[GPU Worker] Listening on http://{args.host}:{args.port} (unified InvoiceVision + BankOCR GPU mode, idle unload={args.idle_unload_sec}s)", flush=True)
     print(f"[GPU Worker] OCR model  : {args.lighton_model} (parallelSlots={sup.ocr_parallel_slots}, ctx={sup._resolve_ocr_ctx()})", flush=True)
-    print(f"[GPU Worker] Qwen model : {args.qwen_model} (ctx={sup._resolve_qwen_ctx()}, noMmap={sup._should_use_no_mmap()})", flush=True)
+    print(f"[GPU Worker] Qwen model : {args.qwen_model} (ctx={sup._resolve_qwen_ctx()}, loadModeArgs={sup._resolve_no_mmap_args()})", flush=True)
     print(f"[GPU Worker] TableHelper: {args.table_helper_model}", flush=True)
     print(f"[GPU Worker] Bank OCR   : {args.bank_ocr_model} (parallelSlots={sup.bank_ocr_parallel_slots}, ctx={sup._resolve_bank_ocr_ctx()})", flush=True)
     sup.start_table_helper_download_bg(stop_ev)
