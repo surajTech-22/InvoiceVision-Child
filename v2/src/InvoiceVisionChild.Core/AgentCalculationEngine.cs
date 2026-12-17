@@ -238,19 +238,29 @@ public static class AgentCalculationEngine
                 .ToList();
             if (dMode == "PreTax" && discTargets.Count > 0)
             {
-                var sumBase = Round2(discTargets.Sum(r => r.OcrBaseAmount));
-                if (sumBase > invDiscount)
+                var existingRowDiscSum = Round2(discTargets.Sum(r => Math.Max(0m, r.Discount)));
+                var hasDistinctPerRowDisc = existingRowDiscSum > 0m && Math.Abs(existingRowDiscSum - invDiscount) <= 0.10m;
+                if (hasDistinctPerRowDisc)
                 {
-                    var remD = invDiscount;
-                    for (var i = 0; i < discTargets.Count; i++)
+                    foreach (var r in discTargets)
+                        discountAlloc[r] = Math.Max(0m, r.Discount);
+                }
+                else
+                {
+                    var sumBase = Round2(discTargets.Sum(r => r.OcrBaseAmount));
+                    if (sumBase > invDiscount)
                     {
-                        var r = discTargets[i];
-                        var part = i == discTargets.Count - 1
-                            ? Round2(remD)
-                            : Round2(invDiscount * r.OcrBaseAmount / sumBase);
-                        if (i < discTargets.Count - 1) remD = Round2(remD - part);
-                        r.Discount = part;
-                        discountAlloc[r] = part;
+                        var remD = invDiscount;
+                        for (var i = 0; i < discTargets.Count; i++)
+                        {
+                            var r = discTargets[i];
+                            var part = i == discTargets.Count - 1
+                                ? Round2(remD)
+                                : Round2(invDiscount * r.OcrBaseAmount / sumBase);
+                            if (i < discTargets.Count - 1) remD = Round2(remD - part);
+                            r.Discount = part;
+                            discountAlloc[r] = part;
+                        }
                     }
                 }
             }

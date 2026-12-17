@@ -4742,6 +4742,27 @@ def run_user_region_reocr(
                             or cand_canon.get("discountMode")
                             or "PreTax"
                         )
+                        # Mathematically guard against staging a PreTax row/scheme discount as PostTax
+                        if d_mode_val.strip().lower() == "posttax":
+                            _c_tx = float(cand_canon.get("taxableTotal") or 0.0)
+                            _c_tax = (
+                                float(cand_canon.get("cgstTotal") or 0.0)
+                                + float(cand_canon.get("sgstTotal") or 0.0)
+                                + float(cand_canon.get("igstTotal") or 0.0)
+                                + float(cand_canon.get("cessTotal") or 0.0)
+                            )
+                            _c_cn = float(cand_canon.get("creditNoteTotal") or 0.0)
+                            _c_ro = float(cand_canon.get("roundOff") or 0.0)
+                            _c_tot = float(cand_canon.get("invoiceTotal") or 0.0)
+                            _c_post = float(cand_canon.get("postTaxDiscountTotal") or 0.0)
+                            _c_disc = float(cand_canon.get("discountTotal") or 0.0)
+                            if (
+                                _c_tot > 0.0
+                                and _c_post <= 0.0
+                                and _c_disc > 0.0
+                                and abs((_c_tx + _c_tax - _c_cn + _c_ro) - _c_tot) <= 0.50
+                            ):
+                                d_mode_val = "PreTax"
                     pending_learned_labels.append({
                         "agentName": canon_agent,
                         "fieldRole": f_role,

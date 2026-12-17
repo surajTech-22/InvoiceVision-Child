@@ -899,6 +899,10 @@ def independent_cross_verify_invoice(
         ind_seller = masthead_seller if len(masthead_seller) >= len(sig_seller) else sig_seller
 
     # Independent Buyer extraction: anchor lines around Bill To / Buyer / To
+    _COMPOUND_BUYER_HDR_SUFFIX_RE = re.compile(
+        r"^(?:[/&,\-]\s*)?(?:place\s+of\s+supply|ship\s*to|shipped\s*to|consignee|delivery\s*(?:address|to)?|billing\s*address|buyer\s*details|customer\s*details|details)(?:\s*[:.\-/].*)?$",
+        re.IGNORECASE,
+    )
     ind_buyer = ""
     for idx, ln in enumerate(header_lines):
         m_b = re.match(
@@ -909,6 +913,8 @@ def independent_cross_verify_invoice(
         if not m_b:
             continue
         rest = m_b.group(1).strip()
+        if rest and _COMPOUND_BUYER_HDR_SUFFIX_RE.match(rest):
+            rest = ""
         if rest:
             cand = clean_party_name_candidate(rest)
             if cand and _party_similarity(cand, ind_seller) < 0.75:

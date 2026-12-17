@@ -521,6 +521,12 @@ def is_noise_region_label(label: str) -> bool:
     raw = str(label or "").strip()
     if raw.count("/") >= 2:
         return True
+    # Reject truncated/OCR-garbled fragments with unbalanced parentheses/brackets
+    # (e.g. "Net Payable Amt(", "s(PayMlode") or stray single-letter prefix before "("
+    if raw.count("(") != raw.count(")") or raw.count("[") != raw.count("]"):
+        return True
+    if re.match(r"^[a-z]\s*\(", raw):
+        return True
     low = re.sub(r"\s+", " ", raw.lower())
     if any(
         p in low
@@ -531,6 +537,9 @@ def is_noise_region_label(label: str) -> bool:
             "read only",
             "return json",
             "invoice region",
+            "paymode",
+            "pay mode",
+            "paymlode",
         )
     ):
         return True
@@ -1445,6 +1454,16 @@ def synthesize_and_save_layout_rule(
             aliases[hl] = "half_gstrate" if ("%" in hl or "rate" in hl) else "sgst"
         elif hl in ("dis%", "dis %") and "disc_pct" not in aliases.values():
             aliases[hl] = "disc_pct"
+    meta_resolved = resolved_canon.get("_meta") if isinstance(resolved_canon.get("_meta"), dict) else {}
+    # Automatically learn any column aliases mathematically proven during table parsing
+    # (e.g. an unrecognized pre-tax scheme/discount column or companion % column) — zero hardcoding!
+    discovered_aliases = meta_resolved.get("_discoveredColumnAliases")
+    if isinstance(discovered_aliases, dict):
+        for dk, dv in discovered_aliases.items():
+            dkl = str(dk or "").strip().lower()
+            dvl = str(dv or "").strip()
+            if dkl and dvl and not is_noise_region_label(dkl) and dkl not in aliases:
+                aliases[dkl] = dvl
     if aliases:
         rule["columnAliases"] = aliases
 
@@ -1466,7 +1485,6 @@ def synthesize_and_save_layout_rule(
 
     rows = resolved_canon.get("rows") or []
     inv_total = float(resolved_canon.get("invoiceTotal") or 0.0)
-    meta_resolved = resolved_canon.get("_meta") if isinstance(resolved_canon.get("_meta"), dict) else {}
     is_confirmed_incl = (
         str(resolved_canon.get("taxBasis") or "").strip().lower() == "inclusive"
         or bool(meta_resolved.get("_explicit_table_is_incl") or meta_resolved.get("explicit_table_is_incl"))
@@ -1497,6 +1515,9 @@ def synthesize_and_save_layout_rule(
 
     if float(resolved_canon.get("creditNoteTotal") or 0.0) > 0:
         rule["discountMode"] = "pre_tax_footer"
+    elif float(resolved_canon.get("discountTotal") or 0.0) > 0:
+        dm_res = str(resolved_canon.get("discountMode") or "PreTax").strip()
+        rule["discountMode"] = "PostTax" if dm_res.lower() == "posttax" else "PreTax"
 
     rule["preferredDirection"] = direction
     summary = {

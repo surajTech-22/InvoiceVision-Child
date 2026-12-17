@@ -26,7 +26,8 @@ internal static class Program
             ("URP supplier-memory direction, dual-title Bill of Supply upgrade, and GSTIN-PAN sync", TestV21011AuditFixes),
             ("v2.10.12 Invoice+GST upgrade, URP verified status/score=100, ReocrWarnings & ForceFreshOcr", TestV21012AuditFixes),
             ("v2.10.13 multi-box discount isolation, e-Invoice category aliases, and inter-state IGST blocking check", TestV21013MultiBoxDiscountEinvoiceAndInterstateIgst),
-            ("v2.10.14 multi-box snapshot isolation & UPI QR GST breakdown verification", TestV21014MultiBoxAndUpiBreakdown)
+            ("v2.10.14 multi-box snapshot isolation & UPI QR GST breakdown verification", TestV21014MultiBoxAndUpiBreakdown),
+            ("v2.10.23 AgentCalculationEngine preserves distinct per-row discounts instead of flat pro-rata clobber", TestV21023PreserveDistinctPerRowDiscounts)
         };
 
         var passed = 0;
@@ -1415,5 +1416,36 @@ internal static class Program
         var b2 = res.AgentRegions.First(b => b.RegionId == "discount_charges#2");
         Check(b1.Summary.Contains("635.21") && !b1.Summary.Contains("250.00"), $"Unexpected Box #1 summary: {b1.Summary}");
         Check(b2.Summary.Contains("250.00"), $"Unexpected Box #2 summary: {b2.Summary}");
+    }
+
+    private static void TestV21023PreserveDistinctPerRowDiscounts()
+    {
+        var res = new InvoiceExtractionResult
+        {
+            InvoiceNumber = "2603002996",
+            InvoiceDate = "2026-08-13",
+            Direction = "Purchase",
+            TaxBasis = "Exclusive",
+            DiscountMode = "PreTax",
+            InvoiceDiscount = 87.98m,
+            DiscountTotal = 87.98m,
+            RoundOff = 0.37m,
+            InvoiceTotal = 1988.00m,
+            Seller = new InvoicePartyInfo { Name = "SIDDAGANGA AGENCIES", Gstin = "29BVZPC3601A1ZR", GstinValid = true },
+            Buyer = new InvoicePartyInfo { Name = "BALAJI TRADING CO", Gstin = "29ABZPB5530G1ZE", GstinValid = true },
+            Rows =
+            [
+                new InvoiceLineItem { LineNumber = 1, Description = "ITEM 1", HsnSac = "30049011", Quantity = 6m, Rate = 125.54m, OcrBaseAmount = 753.25m, Discount = 32.01m, GstRate = 5m, RowKind = "Item" },
+                new InvoiceLineItem { LineNumber = 2, Description = "ITEM 2", HsnSac = "30049011", Quantity = 3m, Rate = 174.89m, OcrBaseAmount = 524.68m, Discount = 22.30m, GstRate = 5m, RowKind = "Item" },
+                new InvoiceLineItem { LineNumber = 3, Description = "ITEM 3", HsnSac = "30049011", Quantity = 6m, Rate = 77.06m, OcrBaseAmount = 462.34m, Discount = 19.65m, GstRate = 5m, RowKind = "Item" },
+                new InvoiceLineItem { LineNumber = 4, Description = "ITEM 4", HsnSac = "33049910", Quantity = 7m, Rate = 30.82m, OcrBaseAmount = 215.72m, Discount = 14.02m, GstRate = 18m, RowKind = "Item" }
+            ]
+        };
+
+        AgentCalculationEngine.RecalculateFromOcrBase(res, syncRoundOff: true);
+        Check(res.Rows[0].Discount == 32.01m && res.Rows[3].Discount == 14.02m,
+            $"Per-row discounts must be preserved (got {res.Rows[0].Discount}, {res.Rows[3].Discount}).");
+        Check(res.TaxableTotal == 1868.01m && res.CgstTotal == 59.81m && res.SgstTotal == 59.81m && res.RoundOff == 0.37m,
+            $"Expected exact slabs/tax/roundoff (1868.01 / 59.81+59.81 / +0.37), got ({res.TaxableTotal} / {res.CgstTotal}+{res.SgstTotal} / {res.RoundOff}).");
     }
 }

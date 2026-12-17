@@ -3027,8 +3027,25 @@ def locate_agent_regions(
                 if cand_l is not None and (best_l is None or cand_l[1] > best_l[2]):
                     best_l = (pg["pageIndex"], cand_l[0], cand_l[1])
             if best_l is not None:
-                method_a_map[ag_l] = (best_l[0], best_l[1], min(0.95, 0.55 + 0.1 * best_l[2]))
-                learned_zone_agents.add(ag_l)
+                # Never let a narrow single-label learned match shrink a multi-row table zone
+                # (e.g. matching one column header "Rate (INR)" instead of the full Line Items table).
+                _allow_learned_override = True
+                if ag_l in ("line_items", "hsn_classification"):
+                    _cand_uv = best_l[1]
+                    _cand_w = max(0.0, _cand_uv[2] - _cand_uv[0])
+                    _cand_h = max(0.0, _cand_uv[3] - _cand_uv[1])
+                    _cand_area = _cand_w * _cand_h
+                    _existing = method_a_map.get(ag_l) or method_b_map.get(ag_l)
+                    if _existing is not None and _existing[1] is not None:
+                        _ex_uv = _existing[1]
+                        _ex_w = max(0.0, _ex_uv[2] - _ex_uv[0])
+                        _ex_h = max(0.0, _ex_uv[3] - _ex_uv[1])
+                        _ex_area = _ex_w * _ex_h
+                        if _ex_area > 0.01 and (_cand_area < _ex_area * 0.45 or (ag_l == "line_items" and _cand_w < 0.25 and _ex_w >= 0.40)):
+                            _allow_learned_override = False
+                if _allow_learned_override:
+                    method_a_map[ag_l] = (best_l[0], best_l[1], min(0.95, 0.55 + 0.1 * best_l[2]))
+                    learned_zone_agents.add(ag_l)
     if method_a_map:
         def _uv_iou(u_a: Optional[Tuple[float, float, float, float]], u_b: Optional[Tuple[float, float, float, float]]) -> float:
             if u_a is None or u_b is None:

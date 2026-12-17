@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.22")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.23")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.22")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.23")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.22")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.23")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.22")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.23")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.22")
+                self.assertEqual(health["workerVersion"], "2.10.23")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.22")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.23")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -6023,6 +6023,138 @@ Net Amount Payable 7515.00"""
                 )
             self.assertEqual(len(res_blank), 10)
             self.assertTrue(all(not a["hasRegion"] for a in res_blank))
+
+    def test_v21023_self_discovering_columns_slabs_roundoff_and_learning(self) -> None:
+        import ai_self_learning as asl
+
+        # 1. Completely unseen synthetic supplier with novel headers ("Promo Rebate Val", "Promo Rebate %", "Box/Unit")
+        #    and pipe-delimited multi-slab GST summary + explicit Round Off (+0.29) — ZERO hardcoding!
+        unseen_md = """# TAX INVOICE
+## SELLER DETAILS
+NORTHSTAR DISTRIBUTORS
+TUMKUR 572102
+GSTIN No : 29BVZPC3601A1ZR
+
+## BILL TO / PLACE OF SUPPLY
+BALAJI TRADING CO
+KYTHSANDRA 572104
+GSTIN No : 29ABZPB5530G1ZE
+
+Bill No : NS-2026-0441
+Bill Date : 13.08.2026
+
+<table>
+  <thead>
+    <tr>
+      <th>SL NO.</th>
+      <th>Item Description</th>
+      <th>HSN Code</th>
+      <th>Box/ Unit</th>
+      <th>MRP ()</th>
+      <th>Rate (INR)</th>
+      <th>Gross Amt(INR)</th>
+      <th>Promo Rebate %</th>
+      <th>Promo Rebate Val</th>
+      <th>Other Disc(INR)</th>
+      <th>GST (%)</th>
+      <th>Total Amt (INR)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td>ALPHA OIL 180ML</td><td>30049011</td><td>0/6</td><td>145.00</td><td>125.54</td><td>753.25</td><td>4.25</td><td>32.01</td><td>0.00</td><td>5.00</td><td>757.30</td></tr>
+    <tr><td>2</td><td>BETA OIL 270ML</td><td>30049011</td><td>0/3</td><td>202.00</td><td>174.89</td><td>524.68</td><td>4.25</td><td>22.30</td><td>0.00</td><td>5.00</td><td>527.50</td></tr>
+    <tr><td>3</td><td>GAMMA OIL 90ML</td><td>30049011</td><td>0/6</td><td>89.00</td><td>77.06</td><td>462.34</td><td>4.25</td><td>19.65</td><td>0.00</td><td>5.00</td><td>464.83</td></tr>
+    <tr><td>4</td><td>DELTA CREAM 15G</td><td>33049910</td><td>0/7</td><td>40.00</td><td>30.82</td><td>215.72</td><td>6.50</td><td>14.02</td><td>0.00</td><td>18.00</td><td>238.00</td></tr>
+    <tr><td colspan="6">Sub Total 0/22</td><td>1,955.99</td><td></td><td>87.98</td><td>0.00</td><td></td><td>1,987.63</td></tr>
+  </tbody>
+</table>
+
+Material Value (INR) : 1,955.99 | Taxable Amt(INR) GST (%) GST (INR) |Invoice Amt(INR) : 1,987.63
+Total Scheme (INR) : 87.98 | 1,666.31 5.00 83.32 |Dr.Note(INR) : 0.60
+Other Disc (INR) : 0.00 | 201.70 18.00 36.30 |Cr.Note(INR) : 0.00
+DB Disc (INR) : 0.00 | | Round Off : 0.37
+Tax Amount (INR) : 1,868.01 119.62 Net Payable Amt (INR) : 1,988.00
+Amount In Words
+One Thousand Nine Hundred Eighty Eight Rupees (PayMode:)
+For NORTHSTAR DISTRIBUTORS
+"""
+        parsed = gst_parser.parse_document_text_to_canonical(unseen_md, known_client_gstin="29ABZPB5530G1ZE")
+        # Self-discovered column aliases without hardcoding "promo rebate val" anywhere in gst_parser.py
+        disc_aliases = (parsed.get("_meta") or {}).get("_discoveredColumnAliases") or {}
+        self.assertEqual(disc_aliases.get("promo rebate val"), "disc")
+        self.assertEqual(disc_aliases.get("promo rebate %"), "disc_pct")
+
+        # Exact slabs, exact GST (119.62 = 59.81 + 59.81), exact printed Round Off (+0.37), exact slash qty & POS
+        self.assertAlmostEqual(parsed["taxableTotal"], 1868.01, places=2)
+        self.assertAlmostEqual(parsed["cgstTotal"], 59.81, places=2)
+        self.assertAlmostEqual(parsed["sgstTotal"], 59.81, places=2)
+        self.assertAlmostEqual(parsed["discountTotal"], 87.98, places=2)
+        self.assertAlmostEqual(parsed["roundOff"], 0.37, places=2)
+        self.assertAlmostEqual(parsed["invoiceTotal"], 1988.00, places=2)
+        self.assertEqual(parsed["placeOfSupply"], "Karnataka (29)")
+
+        slabs_by_rate = {round(s["gstRate"], 2): s for s in parsed["gstSlabs"]}
+        self.assertAlmostEqual(slabs_by_rate[5.0]["taxable"], 1666.31, places=2)
+        self.assertAlmostEqual(slabs_by_rate[5.0]["combinedTax"], 83.32, places=2)
+        self.assertAlmostEqual(slabs_by_rate[18.0]["taxable"], 201.70, places=2)
+        self.assertAlmostEqual(slabs_by_rate[18.0]["combinedTax"], 36.30, places=2)
+
+        qtys = [(r["quantity"], r["unit"], r["discount"], r["lineTotal"]) for r in parsed["rows"]]
+        self.assertEqual(qtys, [
+            (6.0, "UNIT", 32.01, 757.30),
+            (3.0, "UNIT", 22.30, 527.50),
+            (6.0, "UNIT", 19.65, 464.83),
+            (7.0, "UNIT", 14.02, 238.00),
+        ])
+
+        # Compound "BILL TO / PLACE OF SUPPLY" must NOT return "/ PLACE OF SUPPLY" as independentBuyerName
+        cross = (parsed.get("_audit") or {}).get("cross_verification") or {}
+        self.assertEqual(cross.get("independentBuyerName"), "BALAJI TRADING CO")
+
+        # AI Self-Learning automatically saves discovered columnAliases + PreTax discountMode into supplier_memory.db
+        with tempfile.TemporaryDirectory() as td:
+            db_path = str(Path(td) / "supplier_memory.db")
+            learned = asl.synthesize_and_save_layout_rule(
+                db_path=db_path,
+                raw_text=unseen_md,
+                base_canon=None,
+                resolved_canon=parsed,
+                client_gstin="29ABZPB5530G1ZE",
+                source="user_confirmed",
+            )
+            self.assertTrue(learned.get("saved"))
+            mem = asl.lookup_layout_rules(db_path, unseen_md, "29BVZPC3601A1ZR", "29ABZPB5530G1ZE")
+            self.assertTrue(mem.get("matched"))
+            saved_aliases = (mem.get("rules") or {}).get("columnAliases") or {}
+            self.assertEqual(saved_aliases.get("promo rebate val"), "disc")
+            self.assertEqual(saved_aliases.get("promo rebate %"), "disc_pct")
+            self.assertEqual((mem.get("rules") or {}).get("discountMode"), "PreTax")
+
+        # 2. Printed Round Off must NOT be overwritten to swallow a real 0.56 tax mismatch!
+        tampered = {
+            "seller": {"name": "NORTHSTAR DISTRIBUTORS", "gstin": "29BVZPC3601A1ZR"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "NS-1",
+            "invoiceDate": "2026-08-13",
+            "taxableTotal": 1868.01,
+            "cgstTotal": 60.09,
+            "sgstTotal": 60.09,
+            "igstTotal": 0.0,
+            "cessTotal": 0.0,
+            "roundOff": 0.37,
+            "invoiceTotal": 1988.00,
+            "rows": [],
+            "_meta": {"printed_round_off_found": True},
+        }
+        norm_t = gst_parser.normalize_canonical_dict(tampered, "", known_client_gstin="29ABZPB5530G1ZE")
+        self.assertAlmostEqual(norm_t["roundOff"], 0.37, places=2)
+
+        # 3. Noise label hygiene rejects unbalanced parens / OCR garble while keeping clean printed labels
+        self.assertTrue(asl.is_noise_region_label("Net Payable Amt("))
+        self.assertTrue(asl.is_noise_region_label("s(PayMlode"))
+        self.assertTrue(asl.is_noise_region_label("(PayMode:)"))
+        self.assertFalse(asl.is_noise_region_label("Net Payable Amt (INR)"))
+        self.assertFalse(asl.is_noise_region_label("Total Sch(INR)"))
 
 
 if __name__ == "__main__":
