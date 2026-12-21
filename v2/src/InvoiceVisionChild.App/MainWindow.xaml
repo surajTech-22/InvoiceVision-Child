@@ -220,8 +220,8 @@
                                     <WrapPanel Grid.Row="4" Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                                         <TextBlock Text="Taxable:" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,2"/>
                                         <TextBox x:Name="TaxableTotalBox" Width="74" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,6,2"/>
-                                        <TextBlock Text="CN:" VerticalAlignment="Center" FontSize="12" Margin="0,0,3,2"/>
-                                        <TextBox x:Name="CreditNoteBox" Width="54" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,6,2"/>
+                                        <TextBlock Text="CN/Ded:" VerticalAlignment="Center" FontSize="12" Margin="0,0,3,2"/>
+                                        <TextBox x:Name="CreditNoteBox" Width="62" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,6,2" ToolTip="Credit Note / Post-Tax Discount / Deduction (deducted after GST; links to Credit Note / Deduction in AAH and posts to Discount ledger, never Round Off)"/>
                                         <TextBlock Text="Total:" FontWeight="Bold" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,2"/>
                                         <TextBox x:Name="InvoiceTotalBox" Width="80" FontWeight="Bold" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,0,2"/>
                                     </WrapPanel>
@@ -263,8 +263,6 @@
                                 <TextBox x:Name="SgstTotalBox" Width="68" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,8,2"/>
                                 <TextBlock Text="IGST:" VerticalAlignment="Center" Margin="0,0,4,2" FontSize="12"/>
                                 <TextBox x:Name="IgstTotalBox" Width="68" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,8,2"/>
-                                <TextBlock Text="Post-Tax Disc:" VerticalAlignment="Center" Margin="0,0,4,2" FontSize="12"/>
-                                <TextBox x:Name="PostTaxDiscountBox" Width="64" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,8,2" ToolTip="Post-tax / cash / bill discount deducted after GST (mapped to Discount ledger in AAH, never Round Off)"/>
                                 <TextBlock Text="Round Off:" VerticalAlignment="Center" Margin="0,0,4,2" FontSize="12"/>
                                 <TextBox x:Name="RoundOffBox" Width="60" Padding="4,2" TextChanged="EditableHeader_Changed" Margin="0,0,10,2"/>
                                 <TextBlock x:Name="TaxBasisSummaryText" Text="Tax Basis: Exclusive" FontSize="11" FontWeight="SemiBold" Foreground="#1E40AF" VerticalAlignment="Center" Margin="0,0,0,2"/>

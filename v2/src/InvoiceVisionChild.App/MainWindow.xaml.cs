@@ -303,8 +303,11 @@ public partial class MainWindow : Window
             CgstTotalBox.Text = result.CgstTotal.ToString("0.00", CultureInfo.InvariantCulture);
             SgstTotalBox.Text = result.SgstTotal.ToString("0.00", CultureInfo.InvariantCulture);
             IgstTotalBox.Text = result.IgstTotal.ToString("0.00", CultureInfo.InvariantCulture);
-            CreditNoteBox.Text = result.CreditNoteTotal.ToString("0.00", CultureInfo.InvariantCulture);
-            PostTaxDiscountBox.Text = result.PostTaxDiscountTotal.ToString("0.00", CultureInfo.InvariantCulture);
+            var combinedPostTaxDed = result.CreditNoteTotal > 0m && result.PostTaxDiscountTotal > 0m &&
+                Math.Abs(result.CreditNoteTotal - result.PostTaxDiscountTotal) > 0.01m
+                ? result.CreditNoteTotal + result.PostTaxDiscountTotal
+                : Math.Max(result.CreditNoteTotal, result.PostTaxDiscountTotal);
+            CreditNoteBox.Text = combinedPostTaxDed.ToString("0.00", CultureInfo.InvariantCulture);
             RoundOffBox.Text = result.RoundOff.ToString("0.00", CultureInfo.InvariantCulture);
             InvoiceTotalBox.Text = result.InvoiceTotal.ToString("0.00", CultureInfo.InvariantCulture);
 
@@ -413,16 +416,7 @@ public partial class MainWindow : Window
         _currentResult.SgstTotal = ParseDec(SgstTotalBox.Text);
         _currentResult.IgstTotal = ParseDec(IgstTotalBox.Text);
         _currentResult.CreditNoteTotal = Math.Abs(ParseDec(CreditNoteBox.Text));
-        _currentResult.PostTaxDiscountTotal = Math.Abs(ParseDec(PostTaxDiscountBox.Text));
-        if (_currentResult.PostTaxDiscountTotal > 0m)
-        {
-            if (_currentResult.InvoiceDiscount <= 0m)
-                _currentResult.DiscountMode = "PostTax";
-        }
-        else if (_currentResult.DiscountMode.Equals("PostTax", StringComparison.OrdinalIgnoreCase))
-        {
-            _currentResult.DiscountMode = "PreTax";
-        }
+        _currentResult.PostTaxDiscountTotal = 0m;
         _currentResult.RoundOff = ParseDec(RoundOffBox.Text);
         _currentResult.InvoiceTotal = ParseDec(InvoiceTotalBox.Text);
         _currentResult.Rows = _rows.ToList();
