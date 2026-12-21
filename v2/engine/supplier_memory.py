@@ -1132,7 +1132,7 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
         if (
             bool(row.get("_explicit_zero_rate"))
             or bool(row.get("lockGstRate"))
-            or cur_src == "explicit_zero"
+            or cur_src in ("explicit_zero", "exempt_header_tax_guard", "exempt_no_gst_document")
         ):
             continue
         can_override_fallback = (cur_src == "slab_fallback")

@@ -6156,6 +6156,199 @@ For NORTHSTAR DISTRIBUTORS
         self.assertFalse(asl.is_noise_region_label("Net Payable Amt (INR)"))
         self.assertFalse(asl.is_noise_region_label("Total Sch(INR)"))
 
+    def test_v21024_rejected_bill_parser_generalizations(self) -> None:
+        # 1. Product description containing the word "TOTAL" alongside valid HSN must NOT be dropped as footer total
+        md_total_item = """# Tax Invoice
+**Seller Traders Pvt Ltd**
+GSTIN: 29AFQPC6468R1ZC
+State: 29-Karnataka
+**Buyer Store**
+GSTIN: 29ABZPB5530G1ZE
+State: 29-Karnataka
+Invoice No: INV-TOT-1
+Dated: 12-08-2026
+<table>
+  <thead>
+    <tr><th>SL NO.</th><th>Item Description</th><th>HSN Code</th><th>Case/Pcs</th><th>Rate</th><th>Taxable Amt</th><th>GST %</th><th>Total Amt</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td>ITEM ONE CAPSULE</td><td>30049011</td><td>0/6</td><td>30.00</td><td>180.00</td><td>5.00</td><td>189.00</td></tr>
+    <tr><td>2</td><td>FOAM TOTAL 1.8ML(H)-800</td><td>30049011</td><td>0/20</td><td>6.00</td><td>120.00</td><td>5.00</td><td>126.00</td></tr>
+    <tr><td colspan="3">Sub Total</td><td>0/26</td><td></td><td>300.00</td><td></td><td>315.00</td></tr>
+  </tbody>
+</table>
+Taxable Amt: 300.00 GST: 15.00 Net Payable Amt: 315.00
+Amount In Words: Rupees Three Hundred Fifteen Only
+"""
+        p1 = gst_parser.parse_document_text_to_canonical(md_total_item)
+        self.assertEqual(len(p1["rows"]), 2)
+        self.assertEqual(p1["rows"][1]["description"], "FOAM TOTAL 1.8ML(H)-800")
+        self.assertAlmostEqual(p1["taxableTotal"], 300.00, places=2)
+        self.assertTrue(p1["_audit"]["fully_balanced"])
+
+        # 2. Explicit "Rs 0.00 (0%)" item row mixed with 5% items stays 0% and exempt_header_tax_guard prevents slab_fallback
+        md_exempt_mix = """# Tax Invoice
+## HERITAGE SPICES
+GSTIN: 29AFQPC6468R1ZC
+State: 29-Karnataka
+### Bill To
+BALAJI BUYER
+GSTIN: 29ABZPB5530G1ZE
+State: 29-Karnataka
+Invoice No.: EX-908
+Date: 24-07-2026
+<table>
+  <thead>
+    <tr><th>#</th><th>Item name</th><th>HSN/SAC</th><th>Quantity</th><th>Price/unit</th><th>GST</th><th>Amount</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td>Masala Pack 50g</td><td>09109100</td><td>1</td><td>₹ 500.00</td><td>₹ 25.00 (5%)</td><td>₹ 525.00</td></tr>
+    <tr><td>2</td><td>Cooked Biryani Pack</td><td></td><td>2</td><td>₹ 100.00</td><td>₹ 0.00 (0%)</td><td>₹ 200.00</td></tr>
+    <tr><td colspan="3">Total</td><td>3</td><td></td><td>₹ 25.00</td><td>₹ 725.00</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead>
+    <tr><th>Tax type</th><th>Taxable amount</th><th>Rate</th><th>Tax amount</th><th>Amounts</th><th></th></tr>
+  </thead>
+  <tbody>
+    <tr><td>SGST</td><td>₹ 500.00</td><td>2.5%</td><td>₹ 12.50</td><td>Sub Total</td><td>₹ 725.00</td></tr>
+    <tr><td>CGST</td><td>₹ 500.00</td><td>2.5%</td><td>₹ 12.50</td><td>Total</td><td>₹ 725.00</td></tr>
+  </tbody>
+</table>
+Invoice Amount In Words: Seven Hundred Twenty Five Rupees only
+"""
+        p2 = gst_parser.parse_document_text_to_canonical(md_exempt_mix)
+        self.assertEqual(p2["rows"][1]["gstRate"], 0.0)
+        self.assertEqual(p2["rows"][1]["gstRateSource"], "explicit_zero")
+        self.assertAlmostEqual(p2["cgstTotal"] + p2["sgstTotal"], 25.00, places=2)
+        self.assertTrue(p2["_audit"]["fully_balanced"])
+
+        # 3. UOB * BOX + PCS quantity expansion & MARG half-rate SGST/CGST columns including free zero-value row
+        md_marg_uob = """SAMPLE AGENCIES
+GSTIN : 29AFQPC6468R1ZC
+M/s BUYER STORE
+GST : 29ABZPB5530G1ZE
+GST INVOICE
+Invoice No. : MG-401
+Date : 12-08-2026
+<table>
+  <thead>
+    <tr><th>Sn.</th><th>Product</th><th>UOB</th><th>HSN</th><th>BOX</th><th>PCS</th><th>FREE</th><th>MRP</th><th>Rate</th><th>Dis</th><th>SGST</th><th>CGST</th><th>Amount</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1.</td><td>DETERGENT BAR</td><td>12</td><td>34022010</td><td>1</td><td>0</td><td>0</td><td>94.00</td><td>66.95</td><td>0.00</td><td>9.00</td><td>9.00</td><td>948.00</td></tr>
+    <tr><td>2.</td><td>FREE SCRUBBER</td><td>30</td><td>73231000</td><td>0</td><td>1</td><td>0</td><td>15.00</td><td>0.00</td><td>0.00</td><td>9.00</td><td>9.00</td><td>0.00</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead>
+    <tr><th>CLASS</th><th>TOTAL.</th><th>SCH.</th><th>DISC.</th><th>SGST</th><th>CGST</th><th>TOTAL GST</th><th>SUB TOTAL</th><th>803.39</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>GST 18.00</td><td>803.39</td><td>0.00</td><td>0.00</td><td>72.31</td><td>72.30</td><td>144.61</td><td>GRAND TOTAL</td><td>948.00</td></tr>
+  </tbody>
+</table>
+Rs. Nine Hundred Forty Eight only
+"""
+        p3 = gst_parser.parse_document_text_to_canonical(md_marg_uob)
+        self.assertAlmostEqual(p3["rows"][0]["quantity"], 12.0, places=2)
+        self.assertEqual(p3["rows"][0]["gstRate"], 18.0)
+        self.assertEqual(p3["rows"][1]["gstRate"], 18.0)
+        self.assertEqual(p3["rows"][1]["cgst"], 0.0)
+        self.assertEqual(p3["rows"][1]["sgst"], 0.0)
+        self.assertAlmostEqual(p3["taxableTotal"], 803.38, places=2)
+        self.assertTrue(p3["_audit"]["fully_balanced"])
+
+        # 4. Post-tax Cash Discount after Output CGST/SGST + Tally colspan HSN rate guard
+        md_post_cd = """# Tax Invoice
+**ALPHA TRADERS**
+GSTIN/UIN: 29AFQPC6468R1ZC
+State Name : Karnataka, Code : 29
+**Buyer (Bill to)**
+**BETA TRADERS**
+GSTIN/UIN: 29ABZPB5530G1ZE
+State Name : Karnataka, Code : 29
+Invoice No.: CD-598
+Dated: 16-Jul-26
+<table>
+  <thead>
+    <tr><th>Sl</th><th>Description of Goods</th><th>HSN/SAC</th><th>Quantity</th><th>Rate</th><th>per</th><th>Amount</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td>SPICE MIX 100G</td><td>09109100</td><td>20 No.</td><td>100.00</td><td>No.</td><td>2,000.00</td></tr>
+    <tr><td colspan="6">Output CGST @ 2.5%</td><td>50.00</td></tr>
+    <tr><td colspan="6">Output SGST @ 2.5%</td><td>50.00</td></tr>
+    <tr><td colspan="6">Less : Cash Discount (-)2%</td><td>(-)40.00</td></tr>
+    <tr><td>Total</td><td></td><td></td><td>20 No.</td><td></td><td></td><td>₹ 2,060.00</td></tr>
+  </tbody>
+</table>
+Amount Chargeable (in words): Indian Rupees Two Thousand Sixty Only
+<table>
+  <thead>
+    <tr><th>HSN/SAC</th><th colspan="2">Taxable Value</th><th colspan="2">CGST</th><th colspan="2">SGST/UTGST</th><th>Total Tax Amount</th></tr>
+    <tr><th></th><th>Rate</th><th>Amount</th><th>Rate</th><th>Amount</th><th></th></tr>
+  </thead>
+  <tbody>
+    <tr><td>09109100</td><td>2,000.00</td><td>2.50%</td><td>50.00</td><td>2.50%</td><td>50.00</td><td></td><td>100.00</td></tr>
+    <tr><td>Total</td><td>2,000.00</td><td></td><td>50.00</td><td></td><td>50.00</td><td></td><td>100.00</td></tr>
+  </tbody>
+</table>
+"""
+        p4 = gst_parser.parse_document_text_to_canonical(md_post_cd)
+        self.assertEqual(p4["discountMode"], "PostTax")
+        self.assertAlmostEqual(p4["postTaxDiscountTotal"], 40.00, places=2)
+        self.assertAlmostEqual(p4["taxableTotal"], 2000.00, places=2)
+        self.assertAlmostEqual(p4["cgstTotal"], 50.00, places=2)
+        self.assertAlmostEqual(p4["sgstTotal"], 50.00, places=2)
+        self.assertAlmostEqual(p4["invoiceTotal"], 2060.00, places=2)
+        self.assertTrue(p4["_audit"]["fully_balanced"])
+
+        # 5. Commercial Credit Note (no GST) locks rows against supplier_memory HSN injection + aligns RoundOff total with words
+        md_comm_cn = """# Commercial Credit Note (for Damage Goods Return)
+## From: Sample Distributors
+GSTIN No: 29AFQPC6468R1ZC
+State: Karnataka
+State Code: 29
+## To: Buyer Store
+GSTIN No: 29ABZPB5530G1ZE
+State: Karnataka
+SR Inv No: CN-10090
+SR Date: 16/11/2026
+<table>
+  <thead>
+    <tr><th>S.No</th><th>HSN Code</th><th>Product Name</th><th>Retn Qty</th><th>Gross Amount with tax</th><th>Discount Amount</th><th>Net Amount with tax</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td>11041900</td><td>MILLET PACK 500G</td><td>1</td><td>200.00</td><td>0.12</td><td>199.88</td></tr>
+    <tr><td colspan="3">Total</td><td>1</td><td>200.00</td><td>0.12</td><td>199.88</td></tr>
+  </tbody>
+</table>
+Round Off: 0.12
+Net Amount with tax: 200.00
+In Words: TWO HUNDRED RUPEES ONLY
+"""
+        with tempfile.TemporaryDirectory() as td:
+            from supplier_memory import ensure_memory_db, record_supplier_learning, apply_supplier_memory
+            mdb = str(Path(td) / "supplier_memory.db")
+            ensure_memory_db(mdb)
+            record_supplier_learning(
+                mdb,
+                gstin="29AFQPC6468R1ZC",
+                canonical_name="Sample Distributors",
+                hsn_rates=[{"hsn": "11041900", "gstRate": 5.0}],
+                invoice_number="INV-HIST-1",
+                client_gstin="29ABZPB5530G1ZE",
+            )
+            p5 = gst_parser.parse_document_text_to_canonical(md_comm_cn, memory_db=mdb)
+            apply_supplier_memory(p5, mdb, client_gstin="29ABZPB5530G1ZE")
+            self.assertEqual(p5["rows"][0]["gstRate"], 0.0)
+            self.assertEqual(p5["rows"][0]["gstRateSource"], "exempt_no_gst_document")
+            self.assertAlmostEqual(p5["taxableTotal"], 199.88, places=2)
+            self.assertAlmostEqual(p5["roundOff"], 0.12, places=2)
+            self.assertAlmostEqual(p5["invoiceTotal"], 200.00, places=2)
+            self.assertTrue(p5["_audit"]["fully_balanced"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
