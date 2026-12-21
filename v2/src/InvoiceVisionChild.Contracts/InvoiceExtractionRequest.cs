@@ -57,6 +57,9 @@ public sealed class InvoiceExtractionRequest
     [JsonPropertyName("forceFreshOcr")]
     public bool ForceFreshOcr { get; set; }
 
+    [JsonPropertyName("forceDeepRerun")]
+    public bool ForceDeepRerun { get; set; }
+
     [JsonPropertyName("memoryDbPath")]
     public string MemoryDbPath { get; set; } = string.Empty;
 }

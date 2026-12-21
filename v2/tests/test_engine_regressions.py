@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.23")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.25")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.23")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.25")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.23")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.25")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.23")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.25")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.23")
+                self.assertEqual(health["workerVersion"], "2.10.25")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.23")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.25")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -6348,6 +6348,74 @@ In Words: TWO HUNDRED RUPEES ONLY
             self.assertAlmostEqual(p5["roundOff"], 0.12, places=2)
             self.assertAlmostEqual(p5["invoiceTotal"], 200.00, places=2)
             self.assertTrue(p5["_audit"]["fully_balanced"])
+
+    def test_v21025_deep_rerun_confirmed_rules_only_and_post_tax_discount_math(self) -> None:
+        import inspect
+        import ai_self_learning as asl
+        import region_locator
+
+        # 1. BatchJob exposes force_deep & LIGHTON_RERUN_PROMPT differs from LIGHTON_PROMPT
+        job = batch_manager.BatchJob(
+            invoice_id="RERUN-1",
+            input_paths=[],
+            output_path=Path("out.json"),
+            work_dir=Path("work"),
+            force_deep=True,
+        )
+        self.assertTrue(job.force_deep)
+        self.assertNotEqual(batch_manager.LIGHTON_PROMPT, batch_manager.LIGHTON_RERUN_PROMPT)
+
+        # 2. Remote/Local sessions accept temperature & cache_prompt for non-greedy deep rerun
+        sig_rem = inspect.signature(hybrid_merger.RemoteLlamaSession.chat_image_stream)
+        sig_loc = inspect.signature(hybrid_merger.LlamaServerSession.chat_image_stream)
+        self.assertIn("temperature", sig_rem.parameters)
+        self.assertIn("cache_prompt", sig_rem.parameters)
+        self.assertIn("temperature", sig_loc.parameters)
+        self.assertIn("cache_prompt", sig_loc.parameters)
+
+        # 3. region_locator bypass_cache parameter wired end-to-end
+        self.assertIn("bypass_cache", inspect.signature(region_locator._detect_word_boxes_with_orient).parameters)
+        self.assertIn("bypass_cache", inspect.signature(region_locator.build_document_line_index).parameters)
+        self.assertIn("bypass_cache", inspect.signature(region_locator.locate_agent_regions).parameters)
+
+        # 4. lookup_layout_rules(confirmed_only=True) ignores unconfirmed auto_verified_batch rules
+        with tempfile.TemporaryDirectory() as td:
+            mdb = str(Path(td) / "supplier_memory.db")
+            supplier_memory.ensure_memory_db(mdb)
+            sample_raw = "<table><tr><th>Item</th><th>HSN</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST</th></tr></table>"
+            asl.save_layout_rule(
+                mdb,
+                raw_text=sample_raw,
+                supplier_gstin="29AFQPC6468R1ZC",
+                supplier_name="Auto Supplier",
+                rule_dict={"columnAliases": {"taxable": "Taxable Value"}},
+                source="auto_verified_batch",
+            )
+            res_any = asl.lookup_layout_rules(mdb, sample_raw, supplier_gstin="29AFQPC6468R1ZC", confirmed_only=False)
+            self.assertTrue(res_any["matched"])
+            res_conf = asl.lookup_layout_rules(mdb, sample_raw, supplier_gstin="29AFQPC6468R1ZC", confirmed_only=True)
+            self.assertFalse(res_conf["matched"])
+
+        # 5. gst_math reports PostTaxDiscount in grand-total mismatch message instead of hiding it
+        bad_ptd = {
+            "invoiceNumber": "PTD-BAD",
+            "invoiceDate": "2026-12-20",
+            "seller": {"name": "Seller", "gstin": "29AFQPC6468R1ZC"},
+            "buyer": {"name": "Buyer", "gstin": CLIENT_GSTIN},
+            "taxableTotal": 1000.0,
+            "cgstTotal": 25.0,
+            "sgstTotal": 25.0,
+            "igstTotal": 0.0,
+            "cessTotal": 0.0,
+            "creditNoteTotal": 0.0,
+            "postTaxDiscountTotal": 100.0,
+            "roundOff": 0.0,
+            "invoiceTotal": 1050.0,
+            "rows": [{"description": "Item", "taxable": 1000.0, "gstRate": 5.0, "cgst": 25.0, "sgst": 25.0, "igst": 0.0, "lineTotal": 1050.0}],
+        }
+        aud = gst_math.audit_invoice_math(bad_ptd)
+        self.assertFalse(aud["grand_balanced"])
+        self.assertTrue(any("PostTaxDiscount" in m for m in aud["blocking_issues"]))
 
 
 if __name__ == "__main__":

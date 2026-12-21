@@ -613,6 +613,7 @@ def main() -> int:
     parser.add_argument("--memory-db", default="", help="Optional path to SQLite supplier_memory.db")
     parser.add_argument("--cached-ocr-json", help="Optional JSON array of per-page cached LightOnOCR strings for instant multi-page stitching")
     parser.add_argument("--no-ocr-cache", action="store_true", help="Bypass SHA-256 LightOnOCR page cache and run fresh visual OCR")
+    parser.add_argument("--force-deep", action="store_true", help="Manual deep rerun: bypass OCR & region_boxes caches, ignore unconfirmed memory rules, sample fresh OCR, and force GLM + Qwen deep escalation")
     parser.add_argument("--no-daemon", action="store_true", help="Run in-process and exit immediately after batch/job completes")
     parser.add_argument("--daemon", action="store_true", help="Serve warm ManagerAgent HTTP endpoint until idle timeout")
     parser.add_argument("--idle-timeout", type=float, default=600.0, help="Daemon idle auto-exit timeout in seconds")
@@ -945,7 +946,7 @@ def main() -> int:
         if is_partial_continuation_payload(payload_dict):
             return False
         audit_pl = payload_dict.get("audit") or {}
-        if mode != "qwen" and not audit_pl.get("needs_ai_crosscheck"):
+        if mode != "qwen" and not bool(getattr(args, "force_deep", False)) and not audit_pl.get("needs_ai_crosscheck"):
             return False
         two_stg = audit_pl.get("two_stage_verification") or {}
         if two_stg.get("stage2AiCrossChecked"):
@@ -1017,7 +1018,8 @@ def main() -> int:
         if mode != "hybrid":
             return False
         audit_pl = payload_dict.get("audit") or {}
-        if audit_pl.get("fully_balanced") and not audit_pl.get("missing_invoice_date"):
+        force_deep_flag = bool(getattr(args, "force_deep", False))
+        if not force_deep_flag and audit_pl.get("fully_balanced") and not audit_pl.get("missing_invoice_date"):
             return False
         if is_partial_continuation_payload(payload_dict):
             return False
@@ -1052,7 +1054,8 @@ def main() -> int:
                     "direction": args.direction,
                     "memoryDb": args.memory_db,
                     "cachedOcrJson": args.cached_ocr_json,
-                    "bypassOcrCache": bool(args.no_ocr_cache),
+                    "bypassOcrCache": bool(args.no_ocr_cache or getattr(args, "force_deep", False)),
+                    "forceDeepRerun": bool(getattr(args, "force_deep", False)),
                     "textModel": str(q_txt_req) if q_txt_req.is_file() else "",
                     "mmprojPath": str(q_mm_req) if q_mm_req.is_file() else "",
                 }
@@ -1309,7 +1312,8 @@ def main() -> int:
             direction=args.direction,
             memory_db=Path(args.memory_db) if args.memory_db else None,
             cached_ocr_json=Path(args.cached_ocr_json) if args.cached_ocr_json else None,
-            bypass_ocr_cache=bool(args.no_ocr_cache),
+            bypass_ocr_cache=bool(args.no_ocr_cache or getattr(args, "force_deep", False)),
+            force_deep=bool(getattr(args, "force_deep", False)),
             text_model=q_txt_default if q_txt_default.is_file() else None,
             qwen_mmproj=q_mm_default if q_mm_default.is_file() else None,
         )

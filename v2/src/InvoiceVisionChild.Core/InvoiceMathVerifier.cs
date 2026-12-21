@@ -23,6 +23,7 @@ public static class InvoiceMathVerifier
         }
 
         result.CreditNoteTotal = Math.Abs(result.CreditNoteTotal);
+        result.PostTaxDiscountTotal = Math.Abs(result.PostTaxDiscountTotal);
 
         UpdatePartyStateAndValidity(result.Seller, "Seller", passed, warnings, errors);
         var allowUnregisteredBuyer = string.IsNullOrWhiteSpace(result.Buyer.Gstin) &&
@@ -148,7 +149,21 @@ public static class InvoiceMathVerifier
                 row.MathStatus = "Mismatch";
                 row.MathNote = string.Join("; ", rowIssues);
                 rowMismatchCount++;
-                warnings.Add($"Row {rowIndex}: {row.MathNote}");
+                var rowMsg = $"Row {rowIndex}: {row.MathNote}";
+                var isCriticalRowTaxError =
+                    (row.Igst == 0m && (row.Cgst > 0m || row.Sgst > 0m) && Math.Abs(row.Cgst - row.Sgst) > 0.005m) ||
+                    (row.GstRate <= 0m && taxSum > 0.05m) ||
+                    (row.GstRate > 0m && row.Taxable > 0m && taxSum > 0m &&
+                     Math.Abs(Math.Round(row.Taxable * row.GstRate / 100m, 2, MidpointRounding.AwayFromZero) - taxSum) > Math.Max(1.00m, row.Taxable * 0.005m));
+                if (isCriticalRowTaxError)
+                {
+                    if (!errors.Contains(rowMsg, StringComparer.OrdinalIgnoreCase))
+                        errors.Add(rowMsg);
+                }
+                else
+                {
+                    warnings.Add(rowMsg);
+                }
             }
             else if (row.Taxable > 0m || row.LineTotal > 0m)
             {
@@ -194,7 +209,7 @@ public static class InvoiceMathVerifier
             if (result.CessTotal <= 0m && sumCess > 0m) result.CessTotal = sumCess;
 
             if (result.TaxableTotal > 0m && sumTaxable > 0m && Math.Abs(result.TaxableTotal - sumTaxable) > 1.00m)
-                warnings.Add($"Row taxable sum ({sumTaxable:N2}) differs from invoice taxable total ({result.TaxableTotal:N2}).");
+                errors.Add($"Row taxable sum ({sumTaxable:N2}) differs from invoice taxable total ({result.TaxableTotal:N2}).");
 
             var rowTaxSum = sumCgst + sumSgst + sumIgst;
             var hdrTaxSum = result.CgstTotal + result.SgstTotal + result.IgstTotal;

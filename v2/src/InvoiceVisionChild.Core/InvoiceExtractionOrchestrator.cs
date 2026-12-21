@@ -139,7 +139,7 @@ public static class InvoiceExtractionOrchestrator
             psi.ArgumentList.Add("--memory-db");
             psi.ArgumentList.Add(Path.GetFullPath(request.MemoryDbPath));
         }
-        if (request.ForceFreshOcr)
+        if (request.ForceFreshOcr || request.ForceDeepRerun)
         {
             psi.ArgumentList.Add("--no-ocr-cache");
         }
@@ -150,6 +150,10 @@ public static class InvoiceExtractionOrchestrator
             WriteJsonAtomically(cachedOcrPath, request.CachedPageOcrTexts);
             psi.ArgumentList.Add("--cached-ocr-json");
             psi.ArgumentList.Add(cachedOcrPath);
+        }
+        if (request.ForceDeepRerun)
+        {
+            psi.ArgumentList.Add("--force-deep");
         }
         psi.ArgumentList.Add("--progress");
 

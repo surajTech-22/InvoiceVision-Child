@@ -200,6 +200,10 @@ public partial class MainWindow : Window
         SetBusy(true);
         try
         {
+            var isManualRerun = _currentResult is not null &&
+                                (_currentResult.Rows.Count > 0 ||
+                                 _currentResult.InvoiceTotal > 0m ||
+                                 !string.IsNullOrWhiteSpace(_lastSavedResultPath));
             var req = new InvoiceExtractionRequest
             {
                 RequestId = Guid.NewGuid().ToString("N"),
@@ -209,10 +213,8 @@ public partial class MainWindow : Window
                 FinancialYear = _launch.FinancialYear,
                 ScanId = _launch.ScanId,
                 Mode = mode,
-                ForceFreshOcr = _currentResult is not null &&
-                                (_currentResult.Rows.Count > 0 ||
-                                 _currentResult.InvoiceTotal > 0m ||
-                                 !string.IsNullOrWhiteSpace(_lastSavedResultPath)),
+                ForceFreshOcr = isManualRerun,
+                ForceDeepRerun = isManualRerun,
                 MemoryDbPath = ResolveDefaultMemoryDbPath(),
                 SourceFiles = _sourceFiles.ToList(),
                 OutputPath = _lastSavedResultPath ?? string.Empty
@@ -247,17 +249,36 @@ public partial class MainWindow : Window
         }
     }
 
+    private bool _isBusy;
+
     private void SetBusy(bool busy)
     {
+        _isBusy = busy;
         RunHybridBtn.IsEnabled = !busy;
         RunFastBtn.IsEnabled = !busy;
         SaveResultBtn.IsEnabled = !busy;
-        SavePassAahBtn.IsEnabled = !busy;
         ReocrRegionBtn.IsEnabled = !busy;
         ReocrAllChangedBtn.IsEnabled = !busy;
-        AgentSavePassBtn.IsEnabled = !busy;
         CancelRunBtn.IsEnabled = busy;
+        UpdatePassToAahGate();
         if (!busy) WorkProgressBar.Value = 0;
+    }
+
+    private void UpdatePassToAahGate()
+    {
+        var errs = _currentResult?.Verification?.Errors;
+        var hasErrors = (errs is not null && errs.Count > 0) ||
+                        string.Equals(_currentResult?.Status, "Failed", StringComparison.OrdinalIgnoreCase);
+        var canPass = !_isBusy && !hasErrors && (_currentResult?.InvoiceTotal ?? 0m) > 0m;
+        SavePassAahBtn.IsEnabled = canPass;
+        AgentSavePassBtn.IsEnabled = canPass;
+        var tip = canPass
+            ? "Save verified invoice edits and pass directly to AAH."
+            : hasErrors
+                ? "Blocked until verification error(s) are fixed: " + string.Join("; ", (errs ?? []).Take(2))
+                : "Extract or enter valid invoice totals before passing to AAH.";
+        SavePassAahBtn.ToolTip = tip;
+        AgentSavePassBtn.ToolTip = tip;
     }
 
     private void BindResult(InvoiceExtractionResult result)
@@ -283,6 +304,7 @@ public partial class MainWindow : Window
             SgstTotalBox.Text = result.SgstTotal.ToString("0.00", CultureInfo.InvariantCulture);
             IgstTotalBox.Text = result.IgstTotal.ToString("0.00", CultureInfo.InvariantCulture);
             CreditNoteBox.Text = result.CreditNoteTotal.ToString("0.00", CultureInfo.InvariantCulture);
+            PostTaxDiscountBox.Text = result.PostTaxDiscountTotal.ToString("0.00", CultureInfo.InvariantCulture);
             RoundOffBox.Text = result.RoundOff.ToString("0.00", CultureInfo.InvariantCulture);
             InvoiceTotalBox.Text = result.InvoiceTotal.ToString("0.00", CultureInfo.InvariantCulture);
 
@@ -368,6 +390,7 @@ public partial class MainWindow : Window
         foreach (var w in v.Warnings) sb.AppendLine("[WARN]  " + w);
         foreach (var p in v.PassedChecks) sb.AppendLine("[PASS]  " + p);
         ChecksTextBox.Text = sb.ToString();
+        UpdatePassToAahGate();
     }
 
     private void SyncControlsToResultAndReverify()
@@ -389,7 +412,17 @@ public partial class MainWindow : Window
         _currentResult.CgstTotal = ParseDec(CgstTotalBox.Text);
         _currentResult.SgstTotal = ParseDec(SgstTotalBox.Text);
         _currentResult.IgstTotal = ParseDec(IgstTotalBox.Text);
-        _currentResult.CreditNoteTotal = ParseDec(CreditNoteBox.Text);
+        _currentResult.CreditNoteTotal = Math.Abs(ParseDec(CreditNoteBox.Text));
+        _currentResult.PostTaxDiscountTotal = Math.Abs(ParseDec(PostTaxDiscountBox.Text));
+        if (_currentResult.PostTaxDiscountTotal > 0m)
+        {
+            if (_currentResult.InvoiceDiscount <= 0m)
+                _currentResult.DiscountMode = "PostTax";
+        }
+        else if (_currentResult.DiscountMode.Equals("PostTax", StringComparison.OrdinalIgnoreCase))
+        {
+            _currentResult.DiscountMode = "PreTax";
+        }
         _currentResult.RoundOff = ParseDec(RoundOffBox.Text);
         _currentResult.InvoiceTotal = ParseDec(InvoiceTotalBox.Text);
         _currentResult.Rows = _rows.ToList();
@@ -473,6 +506,20 @@ public partial class MainWindow : Window
         RowsGrid.CommitEdit(DataGridEditingUnit.Cell, true);
         RowsGrid.CommitEdit(DataGridEditingUnit.Row, true);
         SyncControlsToResultAndReverify();
+        var isPassToAah = ReferenceEquals(sender, SavePassAahBtn) || ReferenceEquals(sender, AgentSavePassBtn);
+        var hasErrors = _currentResult.Verification.Errors.Count > 0 ||
+                        string.Equals(_currentResult.Status, "Failed", StringComparison.OrdinalIgnoreCase);
+        if (isPassToAah && hasErrors)
+        {
+            var errSummary = string.Join("\n• ", _currentResult.Verification.Errors.Take(5));
+            System.Windows.MessageBox.Show(
+                this,
+                "Cannot pass this invoice to AAH while verification errors exist:\n\n• " + errSummary,
+                "Resolve Verification Errors First",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
         var target = _lastSavedResultPath;
         if (string.IsNullOrWhiteSpace(target))
         {
@@ -487,30 +534,33 @@ public partial class MainWindow : Window
             if (dlg.ShowDialog(this) != true) return;
             target = dlg.FileName;
         }
-        _currentResult.UserApproved = true;
+        _currentResult.UserApproved = !hasErrors;
         AgentCalculationEngine.BuildOrRefreshAgentViews(_currentResult);
         InvoiceExtractionOrchestrator.WriteJsonAtomically(target, _currentResult);
-        try
+        if (!hasErrors)
         {
-            var dir = Path.GetDirectoryName(Path.GetFullPath(target));
-            if (!string.IsNullOrWhiteSpace(dir))
+            try
             {
-                var flagPath = Path.Combine(dir, "handoff_updated.flag");
-                var flagJson = JsonSerializer.Serialize(new
+                var dir = Path.GetDirectoryName(Path.GetFullPath(target));
+                if (!string.IsNullOrWhiteSpace(dir))
                 {
-                    updatedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
-                    invoiceNumber = _currentResult.InvoiceNumber,
-                    status = _currentResult.Status,
-                    sellerName = _currentResult.Seller.Name,
-                    sellerGstin = _currentResult.Seller.Gstin,
-                    sellerPan = _currentResult.Seller.Pan,
-                    sellerAddress = _currentResult.Seller.Address,
-                    pendingLearnedLabelsCount = _currentResult.PendingLearnedLabels.Count
-                }, JsonOptions);
-                File.WriteAllText(flagPath, flagJson, new UTF8Encoding(false));
+                    var flagPath = Path.Combine(dir, "handoff_updated.flag");
+                    var flagJson = JsonSerializer.Serialize(new
+                    {
+                        updatedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+                        invoiceNumber = _currentResult.InvoiceNumber,
+                        status = _currentResult.Status,
+                        sellerName = _currentResult.Seller.Name,
+                        sellerGstin = _currentResult.Seller.Gstin,
+                        sellerPan = _currentResult.Seller.Pan,
+                        sellerAddress = _currentResult.Seller.Address,
+                        pendingLearnedLabelsCount = _currentResult.PendingLearnedLabels.Count
+                    }, JsonOptions);
+                    File.WriteAllText(flagPath, flagJson, new UTF8Encoding(false));
+                }
             }
+            catch { }
         }
-        catch { }
         _lastSavedResultPath = target;
 
         var launchedFromAah = _launch.ClientId > 0 || !string.IsNullOrWhiteSpace(_launch.ScanId);

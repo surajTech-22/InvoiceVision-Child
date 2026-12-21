@@ -1221,7 +1221,10 @@ def audit_invoice_math(
         else:
             blocking_issues.append("GST slab totals do not reconcile to invoice header taxable/tax totals.")
     if not grand_balanced:
-        blocking_issues.append(f"Taxable + Tax - CreditNote + RoundOff ({expected_grand:.2f}) != Invoice Total ({invoice_total:.2f}).")
+        if post_tax_disc > 0.0:
+            blocking_issues.append(f"Taxable + Tax - CreditNote - PostTaxDiscount ({post_tax_disc:.2f}) + RoundOff ({expected_grand:.2f}) != Invoice Total ({invoice_total:.2f}).")
+        else:
+            blocking_issues.append(f"Taxable + Tax - CreditNote + RoundOff ({expected_grand:.2f}) != Invoice Total ({invoice_total:.2f}).")
     if amount_in_words and amount_in_words > 0 and invoice_total > 0 and abs(amount_in_words - invoice_total) > 1.05:
         blocking_issues.append(f"Printed Amount-in-Words ({amount_in_words:.2f}) mismatches extracted Invoice Total ({invoice_total:.2f}).")
     if printed_total_found is False and invoice_total > 0 and not amount_in_words and not (qr_einvoice and qr_einvoice.get("TotInvVal")):
@@ -1543,7 +1546,10 @@ def _audit_child_totals_words(inv: Dict[str, Any], meta_ctx: Dict[str, Any]) -> 
     expected_grand = tx + eff_tax + cess - cn - ptd + ro
     blocking: List[str] = []
     if not base.get("grand_balanced"):
-        blocking.append(f"Taxable + Tax - CreditNote + RoundOff ({expected_grand:.2f}) != Invoice Total ({inv_tot:.2f}).")
+        if ptd > 0.0:
+            blocking.append(f"Taxable + Tax - CreditNote - PostTaxDiscount ({ptd:.2f}) + RoundOff ({expected_grand:.2f}) != Invoice Total ({inv_tot:.2f}).")
+        else:
+            blocking.append(f"Taxable + Tax - CreditNote + RoundOff ({expected_grand:.2f}) != Invoice Total ({inv_tot:.2f}).")
     words_val = float(base.get("amount_in_words") or 0.0)
     if words_val > 0 and inv_tot > 0 and abs(words_val - inv_tot) > 1.05:
         blocking.append(f"Printed Amount-in-Words ({words_val:.2f}) mismatches extracted Invoice Total ({inv_tot:.2f}).")

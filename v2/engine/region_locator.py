@@ -240,6 +240,7 @@ def _score_rapid_boxes(boxes: List[Dict[str, Any]]) -> Tuple[Tuple[int, int, int
 def _detect_word_boxes_with_orient(
     img_path: Path,
     cache_dir: Optional[Path] = None,
+    bypass_cache: bool = False,
 ) -> Tuple[int, int, List[Dict[str, Any]], str]:
     """Run orientation-aware RapidOCR box detection on CPU with v2 on-disk SHA-256 JSON cache."""
     img = cv2.imread(str(img_path))
@@ -253,7 +254,7 @@ def _detect_word_boxes_with_orient(
             box_cache = Path(cache_dir) / "region_boxes"
             box_cache.mkdir(parents=True, exist_ok=True)
             cache_file = box_cache / f"{_sha256_file(img_path)}.json"
-            if cache_file.is_file():
+            if not bypass_cache and cache_file.is_file():
                 cached = json.loads(cache_file.read_text(encoding="utf-8"))
                 if int(cached.get("v") or 0) == 2 and cached.get("boxes"):
                     return (
@@ -322,9 +323,13 @@ def _detect_word_boxes_with_orient(
     return w, h, boxes_out, best_orient
 
 
-def _detect_word_boxes(img_path: Path, cache_dir: Optional[Path] = None) -> Tuple[int, int, List[Dict[str, Any]]]:
+def _detect_word_boxes(
+    img_path: Path,
+    cache_dir: Optional[Path] = None,
+    bypass_cache: bool = False,
+) -> Tuple[int, int, List[Dict[str, Any]]]:
     """Run orientation-aware RapidOCR box detection on CPU with on-disk SHA-256 JSON cache."""
-    w, h, boxes_out, _ = _detect_word_boxes_with_orient(img_path, cache_dir=cache_dir)
+    w, h, boxes_out, _ = _detect_word_boxes_with_orient(img_path, cache_dir=cache_dir, bypass_cache=bypass_cache)
     return w, h, boxes_out
 
 
@@ -1375,8 +1380,9 @@ def build_document_line_index(
     canonical: Optional[Dict[str, Any]] = None,
     *,
     cache_dir: Optional[Path] = None,
+    bypass_cache: bool = False,
 ) -> Dict[str, Any]:
-    """Scan all pages once with RapidOCR (cached) and build orientation-aware multi-page line/table index."""
+    """Scan all pages once with RapidOCR (cached unless bypass_cache=True) and build orientation-aware multi-page line/table index."""
     canon = canonical or {}
     pages: List[Dict[str, Any]] = []
     table_crop_boxes: Dict[int, Tuple[float, float, float, float]] = {}
@@ -1389,7 +1395,7 @@ def build_document_line_index(
         img_w, img_h, det_orient = 0, 0, "0"
         if p_path is not None and p_path.is_file():
             if getattr(_detect_word_boxes, "_is_default_detect_word_boxes", False):
-                img_w, img_h, raw_boxes, det_orient = _detect_word_boxes_with_orient(p_path, cache_dir=cache_dir)
+                img_w, img_h, raw_boxes, det_orient = _detect_word_boxes_with_orient(p_path, cache_dir=cache_dir, bypass_cache=bypass_cache)
             else:
                 img_w, img_h, raw_boxes = _detect_word_boxes(p_path, cache_dir=cache_dir)
         orient = det_orient if det_orient != "0" else _detect_reading_orientation(raw_boxes, canon)
@@ -2427,6 +2433,7 @@ def locate_agent_regions(
     document_index: Optional[Dict[str, Any]] = None,
     prefer_agent_zones: bool = True,
     learned_region_labels: Optional[List[Dict[str, Any]]] = None,
+    bypass_cache: bool = False,
 ) -> List[Dict[str, Any]]:
     """Build tight, orientation-aware, multi-page [x1,y1,x2,y2] regions using Agent-Emitted Zones + polished Method B fallback."""
     audit = audit or {}
@@ -2458,7 +2465,7 @@ def locate_agent_regions(
     if document_index and isinstance(document_index.get("pages"), list) and document_index["pages"]:
         pages_idx = _reorient_document_index(document_index, canonical)
     else:
-        doc_built = build_document_line_index(image_paths, canonical, cache_dir=cache_dir)
+        doc_built = build_document_line_index(image_paths, canonical, cache_dir=cache_dir, bypass_cache=bypass_cache)
         pages_idx = doc_built["pages"]
 
     pg0 = pages_idx[0] if pages_idx else {"pageIndex": 0, "imagePath": "", "orient": "0", "detectedOrientationDeg": 0, "rawBoxes": [], "readingBoxes": [], "lines": [], "primaryTableBox": None, "secondaryTableBox": None}

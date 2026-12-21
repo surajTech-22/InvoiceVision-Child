@@ -18,6 +18,7 @@ import hashlib
 import html as html_lib
 import json
 import math
+import os
 import re
 import sqlite3
 import struct
@@ -1007,6 +1008,7 @@ def lookup_layout_rules(
     supplier_gstin: str = "",
     supplier_name: str = "",
     client_gstin: str = "",
+    confirmed_only: bool = False,
 ) -> Dict[str, Any]:
     """Look up learned layout rules + corrections to guide parsing before extraction."""
     fp = compute_header_fingerprint(raw_text)
@@ -1021,6 +1023,8 @@ def lookup_layout_rules(
     }
     if not db_path or not Path(db_path).exists():
         return empty
+    only_confirmed = bool(confirmed_only) or (os.environ.get("AAH_IVC_CONFIRMED_RULES_ONLY", "") == "1")
+    src_clause = " AND source = 'user_confirmed'" if only_confirmed else ""
 
     opened = _open_db(db_path)
     if not opened:
@@ -1040,7 +1044,7 @@ def lookup_layout_rules(
         # 1. Exact (supplier_gstin, layout_hash)
         if sg:
             matched_row = conn.execute(
-                "SELECT * FROM supplier_layout_rules WHERE supplier_gstin = ? AND layout_hash = ? LIMIT 1",
+                f"SELECT * FROM supplier_layout_rules WHERE supplier_gstin = ? AND layout_hash = ?{src_clause} ORDER BY CASE WHEN source = 'user_confirmed' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
                 (sg, lhash),
             ).fetchone()
             if matched_row is not None:
@@ -1055,7 +1059,7 @@ def lookup_layout_rules(
             cur_toks = _sig_tokens(fp["headerSignature"])
             if cur_toks:
                 sup_rows = conn.execute(
-                    "SELECT * FROM supplier_layout_rules WHERE supplier_gstin = ? ORDER BY success_count DESC, updated_at DESC LIMIT 20",
+                    f"SELECT * FROM supplier_layout_rules WHERE supplier_gstin = ?{src_clause} ORDER BY CASE WHEN source = 'user_confirmed' THEN 0 ELSE 1 END, success_count DESC, updated_at DESC LIMIT 20",
                     (sg,),
                 ).fetchall()
                 best_key = (0.0, -1, -1, "")
@@ -1079,7 +1083,7 @@ def lookup_layout_rules(
         # 2. Exact layout_hash template across suppliers (e.g. TallyPrime / Marg ERP shared template)
         if matched_row is None and lhash:
             rows = conn.execute(
-                "SELECT * FROM supplier_layout_rules WHERE layout_hash = ? ORDER BY success_count DESC, updated_at DESC LIMIT 5",
+                f"SELECT * FROM supplier_layout_rules WHERE layout_hash = ?{src_clause} ORDER BY CASE WHEN source = 'user_confirmed' THEN 0 ELSE 1 END, success_count DESC, updated_at DESC LIMIT 5",
                 (lhash,),
             ).fetchall()
             for row in rows:
@@ -1092,7 +1096,7 @@ def lookup_layout_rules(
         # 3. Same supplier latest rule (prefer user_confirmed rules)
         if matched_row is None and sg:
             matched_row = conn.execute(
-                "SELECT * FROM supplier_layout_rules WHERE supplier_gstin = ? ORDER BY CASE WHEN source = 'user_confirmed' THEN 0 ELSE 1 END, success_count DESC, updated_at DESC LIMIT 1",
+                f"SELECT * FROM supplier_layout_rules WHERE supplier_gstin = ?{src_clause} ORDER BY CASE WHEN source = 'user_confirmed' THEN 0 ELSE 1 END, success_count DESC, updated_at DESC LIMIT 1",
                 (sg,),
             ).fetchone()
             if matched_row is not None:
@@ -1101,7 +1105,7 @@ def lookup_layout_rules(
         # 4. Same supplier by normalized name (when GSTIN OCR missed)
         if matched_row is None and sname:
             matched_row = conn.execute(
-                "SELECT * FROM supplier_layout_rules WHERE supplier_name_norm = ? ORDER BY CASE WHEN source = 'user_confirmed' THEN 0 ELSE 1 END, success_count DESC, updated_at DESC LIMIT 1",
+                f"SELECT * FROM supplier_layout_rules WHERE supplier_name_norm = ?{src_clause} ORDER BY CASE WHEN source = 'user_confirmed' THEN 0 ELSE 1 END, success_count DESC, updated_at DESC LIMIT 1",
                 (sname,),
             ).fetchone()
             if matched_row is not None and (not cg or _norm_gstin(matched_row["supplier_gstin"]) != cg):
@@ -1198,10 +1202,10 @@ def lookup_layout_rules(
 
     try:
         learned_labels = load_learned_region_labels(db_path, supplier_gstin=sg)
-        similar = retrieve_similar_layout_examples(db_path, raw_text, sg, cg, top_k=2)
+        similar = [] if only_confirmed else retrieve_similar_layout_examples(db_path, raw_text, sg, cg, top_k=2)
 
         # If no direct rule matched, borrow safe generic rules from high-similarity (>=0.82) layout exemplar
-        if not rules and similar and float(similar[0].get("similarity") or 0.0) >= 0.82:
+        if not only_confirmed and not rules and similar and float(similar[0].get("similarity") or 0.0) >= 0.82:
             top_rule = dict(similar[0].get("rule") or {})
             safe_rule: Dict[str, Any] = {}
             for safe_key in ("columnAliases", "partyRoleHints", "discountMode", "summaryTableMode", "rightAlignOverwideRows"):

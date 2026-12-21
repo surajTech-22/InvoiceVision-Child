@@ -27,7 +27,8 @@ internal static class Program
             ("v2.10.12 Invoice+GST upgrade, URP verified status/score=100, ReocrWarnings & ForceFreshOcr", TestV21012AuditFixes),
             ("v2.10.13 multi-box discount isolation, e-Invoice category aliases, and inter-state IGST blocking check", TestV21013MultiBoxDiscountEinvoiceAndInterstateIgst),
             ("v2.10.14 multi-box snapshot isolation & UPI QR GST breakdown verification", TestV21014MultiBoxAndUpiBreakdown),
-            ("v2.10.23 AgentCalculationEngine preserves distinct per-row discounts instead of flat pro-rata clobber", TestV21023PreserveDistinctPerRowDiscounts)
+            ("v2.10.23 AgentCalculationEngine preserves distinct per-row discounts instead of flat pro-rata clobber", TestV21023PreserveDistinctPerRowDiscounts),
+            ("v2.10.25 Verification error promotion, PostTaxDiscount reconciliation, and ForceDeepRerun request contract", TestV21025ErrorPromotionPostTaxDiscountAndForceDeepRerun)
         };
 
         var passed = 0;
@@ -1447,5 +1448,85 @@ internal static class Program
             $"Per-row discounts must be preserved (got {res.Rows[0].Discount}, {res.Rows[3].Discount}).");
         Check(res.TaxableTotal == 1868.01m && res.CgstTotal == 59.81m && res.SgstTotal == 59.81m && res.RoundOff == 0.37m,
             $"Expected exact slabs/tax/roundoff (1868.01 / 59.81+59.81 / +0.37), got ({res.TaxableTotal} / {res.CgstTotal}+{res.SgstTotal} / {res.RoundOff}).");
+    }
+
+    private static void TestV21025ErrorPromotionPostTaxDiscountAndForceDeepRerun()
+    {
+        var seller = "29ABCDE1234F1Z" + GstChecksumValidator.ComputeCheckDigit("29ABCDE1234F1Z");
+        var buyer = "29KLMNO9876P1Z" + GstChecksumValidator.ComputeCheckDigit("29KLMNO9876P1Z");
+
+        // 1. Row-vs-header taxable mismatch & row CGST != SGST must be blocking errors (not silent warnings)
+        var broken = new InvoiceExtractionResult
+        {
+            InvoiceNumber = "ERR-752",
+            InvoiceDate = "2026-12-20",
+            Seller = new InvoicePartyInfo { Name = "Seller Co", Gstin = seller },
+            Buyer = new InvoicePartyInfo { Name = "Buyer Co", Gstin = buyer },
+            TaxableTotal = 1000m,
+            CgstTotal = 90m,
+            SgstTotal = 90m,
+            InvoiceTotal = 1180m,
+            Rows =
+            [
+                new InvoiceLineItem
+                {
+                    Description = "Broken Item",
+                    HsnSac = "19053100",
+                    Quantity = 10m,
+                    Rate = 90m,
+                    Taxable = 900m,
+                    GstRate = 18m,
+                    Cgst = 85m,
+                    Sgst = 77m,
+                    LineTotal = 1062m
+                }
+            ]
+        };
+        InvoiceMathVerifier.Verify(broken);
+        Check(broken.Verification.Errors.Any(e => e.Contains("Row taxable sum", StringComparison.OrdinalIgnoreCase)),
+            "Row-vs-header taxable mismatch must be promoted to verification.errors.");
+        Check(broken.Verification.Errors.Any(e => e.Contains("CGST", StringComparison.OrdinalIgnoreCase) && e.Contains("SGST", StringComparison.OrdinalIgnoreCase)),
+            "Row CGST != SGST mismatch must be promoted to verification.errors.");
+        Check(broken.Status == "ReviewRequired", "Broken invoice must never be marked Verified.");
+
+        // 2. Post-tax discount reconciles cleanly without needing to be absorbed into RoundOff
+        var ptd = new InvoiceExtractionResult
+        {
+            InvoiceNumber = "PTD-200",
+            InvoiceDate = "2026-12-20",
+            Seller = new InvoicePartyInfo { Name = "Seller Co", Gstin = seller },
+            Buyer = new InvoicePartyInfo { Name = "Buyer Co", Gstin = buyer },
+            TaxableTotal = 1117.34m,
+            CgstTotal = 27.93m,
+            SgstTotal = 27.93m,
+            PostTaxDiscountTotal = 200.00m,
+            DiscountMode = "PostTax",
+            RoundOff = -0.20m,
+            InvoiceTotal = 973.00m,
+            Rows =
+            [
+                new InvoiceLineItem
+                {
+                    Description = "Sugar 50kg",
+                    HsnSac = "17011490",
+                    Quantity = 1m,
+                    Rate = 1117.34m,
+                    Taxable = 1117.34m,
+                    GstRate = 5m,
+                    Cgst = 27.93m,
+                    Sgst = 27.93m,
+                    LineTotal = 1173.20m
+                }
+            ]
+        };
+        InvoiceMathVerifier.Verify(ptd);
+        Check(ptd.Verification.Errors.Count == 0 && ptd.Verification.IsBalanced && ptd.Status == "Verified",
+            "Post-tax discount invoice must verify cleanly with small RoundOff (-0.20): " + string.Join("; ", ptd.Verification.Errors.Concat(ptd.Verification.Warnings)));
+
+        // 3. ForceDeepRerun round-trips through request JSON
+        var req = new InvoiceExtractionRequest { ForceFreshOcr = true, ForceDeepRerun = true };
+        var json = JsonSerializer.Serialize(req);
+        var roundTrip = JsonSerializer.Deserialize<InvoiceExtractionRequest>(json);
+        Check(roundTrip is { ForceFreshOcr: true, ForceDeepRerun: true }, "ForceDeepRerun must serialize and deserialize cleanly.");
     }
 }

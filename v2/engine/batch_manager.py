@@ -59,6 +59,11 @@ from region_locator import build_document_line_index, locate_agent_regions
 from supplier_memory import apply_supplier_memory, resolve_upi_remaining_tax_gap
 
 LIGHTON_PROMPT = "Extract all text and tables from this invoice accurately."
+LIGHTON_RERUN_PROMPT = (
+    "Carefully re-read this invoice from scratch. Extract every header field (seller, buyer, GSTIN, invoice number, invoice date), "
+    "every line item row (description, HSN, qty, rate, pre-tax discount, taxable, GST rate, CGST, SGST, IGST, total), "
+    "any post-tax / cash / bill discount, credit note, round off, grand total, and amount in words verbatim in HTML/Markdown."
+)
 
 
 def _should_fallback_to_local_cpu(exc: Exception, cache_dir: Optional[Path] = None) -> bool:
@@ -108,6 +113,7 @@ class BatchJob:
     memory_db: Optional[Path] = None
     cached_ocr_json: Optional[Path] = None
     bypass_ocr_cache: bool = False
+    force_deep: bool = False
     text_model: Optional[Path] = None
     qwen_mmproj: Optional[Path] = None
     source_sha256: List[Dict[str, Any]] = field(default_factory=list)
@@ -573,7 +579,7 @@ class ManagerAgent:
                     for p in job.input_paths
                 ]
                 page_shas = [sha256_file(p) for p in raw_pages]
-                all_cached = False if job.bypass_ocr_cache else all(self._read_ocr_cache(ps) is not None for ps in page_shas)
+                all_cached = False if (job.bypass_ocr_cache or job.force_deep) else all(self._read_ocr_cache(ps) is not None for ps in page_shas)
                 self.tracker.record_child_agent(job.invoice_id, "PREP_QR", "cache_probe_child", (time.perf_counter() - t0) * 1000.0, detail={"cacheReady": all_cached})
                 return src_meta, page_shas, all_cached
 
@@ -611,7 +617,8 @@ class ManagerAgent:
             def _doc_index_child() -> Optional[Dict[str, Any]]:
                 try:
                     t_idx = time.perf_counter()
-                    idx_res = build_document_line_index(p2_paths, canonical={}, cache_dir=self.cache_dir)
+                    idx_kw = {"bypass_cache": True} if job.force_deep else {}
+                    idx_res = build_document_line_index(p2_paths, canonical={}, cache_dir=self.cache_dir, **idx_kw)
                     self.tracker.record_child_agent(
                         job.invoice_id,
                         "PREP_QR",
@@ -680,16 +687,20 @@ class ManagerAgent:
         invoice_id: str,
         cached_text: Optional[str],
         bypass_cache: bool = False,
+        force_deep: bool = False,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
-        if cached_text is not None:
+        if cached_text is not None and not force_deep:
             self.tracker.record_child_agent(invoice_id, "VISUAL_OCR", f"visual_ocr_cache_p{idx}", (time.perf_counter() - t0) * 1000.0)
             return {"idx": idx, "text": cached_text, "finish_reason": "cache_override", "truncated": False, "cached": True}
 
-        cached = None if bypass_cache else self._read_ocr_cache(p_sha)
+        cached = None if (bypass_cache or force_deep) else self._read_ocr_cache(p_sha)
         if cached is not None:
             self.tracker.record_child_agent(invoice_id, "VISUAL_OCR", f"visual_ocr_cache_p{idx}", (time.perf_counter() - t0) * 1000.0)
             return {"idx": idx, "text": cached["text"], "finish_reason": f"cache:{cached.get('finish_reason', 'stop')}", "truncated": False, "cached": True}
+
+        eff_prompt = LIGHTON_RERUN_PROMPT if force_deep else LIGHTON_PROMPT
+        extra_kwargs: Dict[str, Any] = {"temperature": 0.25, "cache_prompt": False} if force_deep else {}
 
         srv = self._ensure_ocr_session(log_dir)
         if self._is_remote_session(srv):
@@ -697,22 +708,40 @@ class ManagerAgent:
             self._last_ocr_parallel_slots = remote_slots
             try:
                 with self._remote_ocr_inference_slot(remote_slots):
-                    res = srv.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
+                    res = srv.chat_image_stream(
+                        img_to_data_url(str(p2_img)),
+                        eff_prompt,
+                        max_tokens=None,
+                        timeout_s=600,
+                        **extra_kwargs,
+                    )
             except Exception as ex:
                 if not _should_fallback_to_local_cpu(ex, self.cache_dir):
                     raise
                 self._last_ocr_parallel_slots = self.llama_parallel
                 with self._lighton_inference_slot():
                     srv_local = self._ensure_local_ocr_session(log_dir)
-                    res = srv_local.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
+                    res = srv_local.chat_image_stream(
+                        img_to_data_url(str(p2_img)),
+                        eff_prompt,
+                        max_tokens=None,
+                        timeout_s=600,
+                        **extra_kwargs,
+                    )
         else:
             self._last_ocr_parallel_slots = self.llama_parallel
             with self._lighton_inference_slot():
-                res = srv.chat_image_stream(img_to_data_url(str(p2_img)), LIGHTON_PROMPT, max_tokens=None, timeout_s=600)
+                res = srv.chat_image_stream(
+                    img_to_data_url(str(p2_img)),
+                    eff_prompt,
+                    max_tokens=None,
+                    timeout_s=600,
+                    **extra_kwargs,
+                )
         txt = str(res.get("text") or "")
         fr = str(res.get("finish_reason") or "")
         tr = bool(res.get("truncated")) or bool(res.get("truncated_by_loop"))
-        if not tr:
+        if not tr and not force_deep:
             self._write_ocr_cache(p_sha, txt, fr, False)
         self.tracker.record_child_agent(
             invoice_id,
@@ -879,7 +908,8 @@ class ManagerAgent:
                         log_dir,
                         job.invoice_id,
                         cached_override[0] if cached_override is not None else None,
-                        bypass_cache=job.bypass_ocr_cache,
+                        bypass_cache=job.bypass_ocr_cache or job.force_deep,
+                        force_deep=job.force_deep,
                     )
                 ]
             else:
@@ -892,7 +922,8 @@ class ManagerAgent:
                         log_dir,
                         job.invoice_id,
                         cached_override[idx - 1] if cached_override is not None else None,
-                        job.bypass_ocr_cache,
+                        job.bypass_ocr_cache or job.force_deep,
+                        job.force_deep,
                     )
                     for idx, (p2_img, p_sha) in enumerate(zip(p2_paths, page_shas), 1)
                 ]
@@ -949,7 +980,7 @@ class ManagerAgent:
                 if len(page_shas) == len(p2_paths) and page_shas:
                     tbl_key = hashlib.sha256(("|".join(page_shas)).encode("utf-8")).hexdigest()[:24]
                     sidecar_path = self.ocr_cache_dir / f"{tbl_key}_tbl_v2107.json"
-                if pkt.get("cache_hit") and sidecar_path is not None and sidecar_path.is_file():
+                if pkt.get("cache_hit") and not job.force_deep and sidecar_path is not None and sidecar_path.is_file():
                     try:
                         sc = json.loads(sidecar_path.read_text(encoding="utf-8"))
                         sc_adopted = bool(sc.get("adopted", True))
@@ -987,7 +1018,8 @@ class ManagerAgent:
                 combined_str = str(pkt.get("combined_ocr") or "\n\n<!-- PAGE BREAK -->\n\n".join(page_texts))
                 has_table_cue = bool(doc_idx_check.get("tableCropBoxes")) or bool(re.search(r"<table\b", combined_str, re.IGNORECASE))
                 if (
-                    os.environ.get("IV_FORCE_PRIMARY_TABLE", "") != "1"
+                    not job.force_deep
+                    and os.environ.get("IV_FORCE_PRIMARY_TABLE", "") != "1"
                     and not pkt.get("ocr_truncated")
                     and not any("repetition_loop" in str(fr).lower() for fr in (pkt.get("finish_reasons") or []))
                 ):
@@ -1185,6 +1217,7 @@ class ManagerAgent:
             job: BatchJob = pkt["job"]
             try:
                 self._resolve_prep_futures(pkt)
+                eff_mem_db = None if job.force_deep else job.memory_db
                 ctx = InvoiceWorkContext(
                     invoice_id=job.invoice_id,
                     raw_ocr_text=pkt["combined_ocr"],
@@ -1193,7 +1226,7 @@ class ManagerAgent:
                     client_gstin=job.client_gstin,
                     client_name=job.client_name,
                     direction=job.direction,
-                    memory_db=job.memory_db,
+                    memory_db=eff_mem_db,
                     document_index=pkt.get("document_index"),
                 )
                 initialize_base_parse(ctx)
@@ -1209,7 +1242,7 @@ class ManagerAgent:
                     known_client_gstin=job.client_gstin,
                     direction_hint=job.direction,
                     known_client_name=job.client_name,
-                    memory_db=str(job.memory_db or ""),
+                    memory_db=str(eff_mem_db or ""),
                 )
                 pkt["ctx"] = ctx
                 pkt["categories"] = categories
@@ -1264,6 +1297,7 @@ class ManagerAgent:
                     + float((ctx.canonical or {}).get("igstTotal") or 0.0)
                     + float((ctx.canonical or {}).get("cessTotal") or 0.0)
                     - float((ctx.canonical or {}).get("creditNoteTotal") or 0.0)
+                    - abs(float((ctx.canonical or {}).get("postTaxDiscountTotal") or 0.0))
                 )
                 _missing_ro_gap = (
                     not audit.get("grand_balanced")
@@ -1477,8 +1511,9 @@ class ManagerAgent:
                             ig_v = float(ctx.canonical.get("igstTotal") or 0.0)
                             cs_v = float(ctx.canonical.get("cessTotal") or 0.0)
                             cn_v = float(ctx.canonical.get("creditNoteTotal") or 0.0)
+                            ptd_v = abs(float(ctx.canonical.get("postTaxDiscountTotal") or 0.0))
                             ctx.canonical["invoiceTotal"] = round(strip_tot, 2)
-                            ctx.canonical["roundOff"] = round(strip_tot - (tx_v + cg_v + sg_v + ig_v + cs_v - cn_v), 2)
+                            ctx.canonical["roundOff"] = round(strip_tot - (tx_v + cg_v + sg_v + ig_v + cs_v - cn_v - ptd_v), 2)
                             ctx.raw_ocr_text = (ctx.raw_ocr_text or "") + "\n\n<!-- NET PAYABLE VERIFY -->\n" + np_txt.strip()
                             ctx.canonical = normalize_canonical_dict(
                                 ctx.canonical,
@@ -1621,24 +1656,12 @@ class ManagerAgent:
             }
             saved_agents: List[str] = []
             if job.memory_db:
-                if audit.get("fully_balanced"):
+                if audit.get("fully_balanced") and not job.force_deep:
+                    # v2.10.25: Read-only supplier memory lookup only; NEVER auto-write
+                    # agent_memory or auto_verified_batch layout rules before explicit user Confirm in AAH.
                     memory_meta = apply_supplier_memory(canon, str(job.memory_db), client_gstin=job.client_gstin)
-                    saved_agents = persist_learned_agent_memories(ctx)
-                    try:
-                        from ai_self_learning import synthesize_and_save_layout_rule
-
-                        sl_res = synthesize_and_save_layout_rule(
-                            str(job.memory_db),
-                            ctx.raw_ocr_text or "",
-                            None,
-                            {**canon, "_audit": audit},
-                            source="auto_verified_batch",
-                            client_gstin=job.client_gstin,
-                        )
-                        if sl_res.get("saved"):
-                            memory_meta.setdefault("appliedRules", []).append(f"Indexed layout exemplar ({sl_res.get('layoutHash', '')})")
-                    except Exception:
-                        pass
+                elif job.force_deep:
+                    memory_meta["skippedReason"] = "force_deep_rerun_bypassed_unconfirmed_memory"
                 else:
                     memory_meta["skippedReason"] = "audit_not_balanced"
 
@@ -1755,13 +1778,14 @@ class ManagerAgent:
 
                 cur_audit = payload.get("audit") or {}
                 need_esc = (
-                    not cur_audit.get("fully_balanced")
+                    bool(job.force_deep)
+                    or not cur_audit.get("fully_balanced")
                     or int(cur_audit.get("row_count") or 0) == 0
                     or not cur_audit.get("seller_gstin_valid")
                     or not cur_audit.get("buyer_gstin_valid")
                     or bool(cur_audit.get("missing_invoice_date"))
                 )
-                if job.mode == "hybrid" and need_esc and should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical"), trace=trace):
+                if job.mode == "hybrid" and need_esc and (job.force_deep or should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical"), trace=trace)):
                     try:
                         self._run_text_or_remote(
                             eff_text_model,
@@ -1795,8 +1819,8 @@ class ManagerAgent:
                 two_stg = cur_audit.get("two_stage_verification") or {}
                 if (
                     not two_stg.get("stage2AiCrossChecked")
-                    and not (job.mode == "hybrid" and need_esc)
-                    and (job.mode == "qwen" or bool(cur_audit.get("needs_ai_crosscheck")))
+                    and (job.force_deep or not (job.mode == "hybrid" and need_esc))
+                    and (job.force_deep or job.mode == "qwen" or bool(cur_audit.get("needs_ai_crosscheck")))
                 ):
                     try:
                         self._run_text_or_remote(
@@ -1838,6 +1862,7 @@ class ManagerAgent:
 
             try:
                 img_list = [str(p) for p in (pkt.get("p2_paths") or pkt.get("raw_pages") or [])]
+                rl_kw = {"bypass_cache": True} if job.force_deep else {}
                 payload["agentRegions"] = locate_agent_regions(
                     img_list,
                     payload.get("canonical") or {},
@@ -1850,6 +1875,7 @@ class ManagerAgent:
                     pipeline_trace=trace,
                     supplier_memory=payload.get("supplierMemory"),
                     document_index=pkt.get("document_index"),
+                    **rl_kw,
                 )
             except Exception as rl_ex:
                 payload.setdefault("agentRegions", [])
@@ -2162,7 +2188,8 @@ def serve_warm_daemon(
                     direction=str(req.get("direction") or "Auto"),
                     memory_db=Path(req["memoryDb"]) if req.get("memoryDb") else None,
                     cached_ocr_json=Path(req["cachedOcrJson"]) if req.get("cachedOcrJson") else None,
-                    bypass_ocr_cache=bool(req.get("bypassOcrCache") or req.get("forceFreshOcr")),
+                    bypass_ocr_cache=bool(req.get("bypassOcrCache") or req.get("forceFreshOcr") or req.get("forceDeepRerun") or req.get("forceDeep")),
+                    force_deep=bool(req.get("forceDeepRerun") or req.get("forceDeep")),
                     text_model=Path(req["textModel"]) if req.get("textModel") else manager.default_text_model,
                     qwen_mmproj=Path(req["mmprojPath"]) if req.get("mmprojPath") else manager.qwen_mmproj,
                 )

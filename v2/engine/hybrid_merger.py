@@ -339,17 +339,25 @@ class RemoteLlamaSession:
         timeout_s: int = 600,
         max_tokens: Optional[int] = None,
         json_schema: Optional[Dict[str, Any]] = None,
+        temperature: float = 0.0,
+        cache_prompt: Optional[bool] = None,
     ) -> Dict[str, Any]:
         content: List[Dict[str, Any]] = [{"type": "image_url", "image_url": {"url": data_url}}]
         if prompt:
             content.append({"type": "text", "text": prompt})
+        temp_val = max(0.0, float(temperature or 0.0))
         payload: Dict[str, Any] = {
             "model": "local",
             "model_role": self.role,
-            "temperature": 0.0,
+            "temperature": temp_val,
             "stream": True,
             "messages": [{"role": "user", "content": content}],
         }
+        if temp_val > 0.0:
+            payload["top_p"] = 0.9
+            payload["seed"] = int(time.time() * 1000) % 2147483647
+        if cache_prompt is not None:
+            payload["cache_prompt"] = bool(cache_prompt)
         if max_tokens is not None and int(max_tokens) > 0:
             payload["max_tokens"] = int(max_tokens)
         if json_schema is not None:
@@ -469,19 +477,37 @@ class RemoteLlamaSession:
         max_tokens: Optional[int] = None,
         timeout_s: int = 600,
         json_schema: Optional[Dict[str, Any]] = None,
+        temperature: float = 0.0,
+        cache_prompt: Optional[bool] = None,
     ) -> str:
         if max_tokens is None or int(max_tokens) <= 0:
-            return str(self.chat_image_stream(data_url, prompt, timeout_s=timeout_s, max_tokens=None, json_schema=json_schema)["text"])
+            return str(
+                self.chat_image_stream(
+                    data_url,
+                    prompt,
+                    timeout_s=timeout_s,
+                    max_tokens=None,
+                    json_schema=json_schema,
+                    temperature=temperature,
+                    cache_prompt=cache_prompt,
+                )["text"]
+            )
         content: List[Dict[str, Any]] = [{"type": "image_url", "image_url": {"url": data_url}}]
         if prompt:
             content.append({"type": "text", "text": prompt})
+        temp_val = max(0.0, float(temperature or 0.0))
         payload: Dict[str, Any] = {
             "model": "local",
             "model_role": self.role,
-            "temperature": 0.0,
+            "temperature": temp_val,
             "max_tokens": int(max_tokens),
             "messages": [{"role": "user", "content": content}],
         }
+        if temp_val > 0.0:
+            payload["top_p"] = 0.9
+            payload["seed"] = int(time.time() * 1000) % 2147483647
+        if cache_prompt is not None:
+            payload["cache_prompt"] = bool(cache_prompt)
         if json_schema is not None:
             payload["response_format"] = {
                 "type": "json_schema",
@@ -758,17 +784,25 @@ class LlamaServerSession:
         timeout_s: int = 600,
         max_tokens: Optional[int] = None,
         json_schema: Optional[Dict[str, Any]] = None,
+        temperature: float = 0.0,
+        cache_prompt: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Stream vision-language output to natural EOS without arbitrary token cutoffs, with repetition-loop guard."""
         content: List[Dict[str, Any]] = [{"type": "image_url", "image_url": {"url": data_url}}]
         if prompt:
             content.append({"type": "text", "text": prompt})
+        temp_val = max(0.0, float(temperature or 0.0))
         payload: Dict[str, Any] = {
             "model": "local",
-            "temperature": 0.0,
+            "temperature": temp_val,
             "stream": True,
             "messages": [{"role": "user", "content": content}],
         }
+        if temp_val > 0.0:
+            payload["top_p"] = 0.9
+            payload["seed"] = int(time.time() * 1000) % 2147483647
+        if cache_prompt is not None:
+            payload["cache_prompt"] = bool(cache_prompt)
         if max_tokens is not None and int(max_tokens) > 0:
             payload["max_tokens"] = int(max_tokens)
         if json_schema is not None:
@@ -876,18 +910,36 @@ class LlamaServerSession:
         max_tokens: Optional[int] = None,
         timeout_s: int = 600,
         json_schema: Optional[Dict[str, Any]] = None,
+        temperature: float = 0.0,
+        cache_prompt: Optional[bool] = None,
     ) -> str:
         if max_tokens is None or int(max_tokens) <= 0:
-            return str(self.chat_image_stream(data_url, prompt, timeout_s=timeout_s, max_tokens=None, json_schema=json_schema)["text"])
+            return str(
+                self.chat_image_stream(
+                    data_url,
+                    prompt,
+                    timeout_s=timeout_s,
+                    max_tokens=None,
+                    json_schema=json_schema,
+                    temperature=temperature,
+                    cache_prompt=cache_prompt,
+                )["text"]
+            )
         content: List[Dict[str, Any]] = [{"type": "image_url", "image_url": {"url": data_url}}]
         if prompt:
             content.append({"type": "text", "text": prompt})
+        temp_val = max(0.0, float(temperature or 0.0))
         payload: Dict[str, Any] = {
             "model": "local",
-            "temperature": 0.0,
+            "temperature": temp_val,
             "max_tokens": int(max_tokens),
             "messages": [{"role": "user", "content": content}],
         }
+        if temp_val > 0.0:
+            payload["top_p"] = 0.9
+            payload["seed"] = int(time.time() * 1000) % 2147483647
+        if cache_prompt is not None:
+            payload["cache_prompt"] = bool(cache_prompt)
         if json_schema is not None:
             payload["response_format"] = {
                 "type": "json_schema",
@@ -1330,20 +1382,7 @@ def escalate_with_qwen(
         known_client_gstin=client_gstin,
         direction_hint=direction,
     )
-    if audit.get("fully_balanced") and memory_db and combined_lighton:
-        try:
-            from ai_self_learning import synthesize_and_save_layout_rule
-
-            synthesize_and_save_layout_rule(
-                memory_db,
-                combined_lighton,
-                canon_lighton,
-                {**final_canon, "_audit": audit},
-                source="vision_self_learned",
-                client_gstin=client_gstin,
-            )
-        except Exception:
-            pass
+    # v2.10.25: Never auto-persist unconfirmed vision layout rules to supplier_memory.db before explicit user Confirm in AAH.
     return {
         "canonical": final_canon,
         "audit": audit,
@@ -1601,21 +1640,8 @@ def analyze_html_with_text_ai(
 
     base_audit = audit if (isinstance(audit, dict) and "fully_balanced" in audit) else audit_invoice_math(base_canon or {}, raw_text=raw_html, qr_einvoice=qr_einv, known_client_gstin=client_gstin, direction_hint=direction)
     improved = math_fitness({**merged_canon, "_audit": merged_audit}) > math_fitness({**(base_canon or {}), "_audit": base_audit})
-    rule_saved: Dict[str, Any] = {"saved": False}
-    if merged_audit.get("fully_balanced") and memory_db:
-        try:
-            from ai_self_learning import synthesize_and_save_layout_rule
-
-            rule_saved = synthesize_and_save_layout_rule(
-                memory_db,
-                raw_html,
-                base_canon,
-                {**merged_canon, "_audit": merged_audit},
-                source="ai_self_learned",
-                client_gstin=client_gstin,
-            )
-        except Exception:
-            pass
+    # v2.10.25: Do not auto-save unconfirmed Stage 2.5 Text-AI rules before explicit user Confirm in AAH.
+    rule_saved: Dict[str, Any] = {"saved": False, "deferredUntilUserConfirm": True}
 
     return {
         "improved": improved,
@@ -1901,21 +1927,8 @@ def cross_verify_with_text_ai(
     canon.pop("_audit", None)
     post_cross = updated_audit.get("cross_verification") or {}
 
-    rule_saved: Dict[str, Any] = {"saved": False}
-    if updated_audit.get("fully_balanced") and memory_db:
-        try:
-            from ai_self_learning import synthesize_and_save_layout_rule
-
-            rule_saved = synthesize_and_save_layout_rule(
-                memory_db,
-                raw_html,
-                canonical,
-                {**canon, "_audit": updated_audit},
-                source="ai_two_stage_verified",
-                client_gstin=client_gstin,
-            )
-        except Exception:
-            pass
+    # v2.10.25: Do not auto-save unconfirmed Stage 2 rules before explicit user Confirm in AAH.
+    rule_saved: Dict[str, Any] = {"saved": False, "deferredUntilUserConfirm": True}
 
     stage2_meta = {
         "enabled": True,
@@ -2982,8 +2995,9 @@ def apply_targeted_region_reocr_to_worker_payload(
                     if rows_l
                     else (float(cand_canon.get("cgstTotal") or 0.0) + float(cand_canon.get("sgstTotal") or 0.0) + float(cand_canon.get("igstTotal") or 0.0) + float(cand_canon.get("cessTotal") or 0.0))
                 )
-                cur_exp = round2(tx_v + tax_v - float(cand_canon.get("creditNoteTotal") or 0.0) + float(cand_canon.get("roundOff") or 0.0))
-                new_exp = round2(tx_v + tax_v - f_cn + f_ro)
+                ptd_v = abs(float(cand_canon.get("postTaxDiscountTotal") or 0.0))
+                cur_exp = round2(tx_v + tax_v - float(cand_canon.get("creditNoteTotal") or 0.0) - ptd_v + float(cand_canon.get("roundOff") or 0.0))
+                new_exp = round2(tx_v + tax_v - f_cn - ptd_v + f_ro)
                 if f_inv > 0.0 and (not base_audit.get("grand_balanced") or abs(new_exp - f_inv) < abs(cur_exp - float(cand_canon.get("invoiceTotal") or 0.0))):
                     cand_canon["invoiceTotal"] = f_inv
                     cand_canon["roundOff"] = f_ro
