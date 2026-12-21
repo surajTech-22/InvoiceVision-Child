@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.29")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.30")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.29")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.30")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.29")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.30")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.29")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.30")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.29")
+                self.assertEqual(health["workerVersion"], "2.10.30")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.29")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.30")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -6665,6 +6665,96 @@ $\\text{25/12/36}$"""
                     self.assertEqual(rem[2][0]["text"], "INVOICE")
             finally:
                 orch.shutdown()
+
+    def test_v21030_qwen_and_header_reocr_date_grounding_blocks_hallucinated_page2_dates(self) -> None:
+        """v2.10.30: Qwen escalation, TextAI repair & header re-OCR reject ungrounded dates on date-less Page 2s (and ignore Qwen JSON block)."""
+        import hybrid_merger
+        from gst_parser import parse_document_text_to_canonical
+        from unittest import mock
+
+        sparse_p2_html = """**TAX INVOICE**
+Invoice NO: E87029
+<table>
+<thead><tr><th>No</th><th>Product Name</th><th>Taxable Amt</th></tr></thead>
+<tbody><tr><td>30</td><td>VIM LIQUID 190ML POUCH</td><td>19.42</td></tr></tbody>
+</table>"""
+        # 1. _is_date_grounded_in_text must reject hallucinated dates and ignore appended QWEN3-VL-4B block
+        self.assertFalse(hybrid_merger._is_date_grounded_in_text("2025-08-05", sparse_p2_html))
+        raw_with_qwen = sparse_p2_html + '\n\n===== QWEN3-VL-4B VERIFICATION =====\n{"invoiceDate": "2026-08-05"}'
+        self.assertFalse(hybrid_merger._is_date_grounded_in_text("2026-08-05", raw_with_qwen))
+        self.assertTrue(hybrid_merger._is_date_grounded_in_text("2026-11-30", "Bill Date: 30/11/2026\n" + sparse_p2_html))
+
+        # 2. TextAI repair must NOT fill invoiceDate with an ungrounded prompt-example date (2025-08-05)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            wo = {
+                "rawOcrText": sparse_p2_html,
+                "canonical": {
+                    "seller": {"name": "NANDI MARKETING", "gstin": "29AAQFM2308H1Z3"},
+                    "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+                    "invoiceNumber": "E87029",
+                    "invoiceDate": "",
+                    "taxableTotal": 19.42,
+                    "cgstTotal": 1.75,
+                    "sgstTotal": 1.75,
+                    "igstTotal": 0.0,
+                    "invoiceTotal": 22.92,
+                    "rows": [{"description": "VIM LIQUID 190ML POUCH", "taxable": 19.42, "gstRate": 18, "cgst": 1.75, "sgst": 1.75, "lineTotal": 22.92}],
+                },
+                "audit": {"missing_invoice_date": True, "fully_balanced": False, "blocking_issues": ["Missing date"]},
+            }
+
+            class _FakeHallucinatingTextSrv:
+                def is_alive(self): return True
+                def chat_text_stream(self, *_a, **_kw):
+                    return {"text": '{"invoiceNumber": "E87029", "invoiceDate": "2025-08-05", "sellerName": "NANDI MARKETING", "sellerGstin": "29AAQFM2308H1Z3", "buyerName": "BALAJI TRADING CO", "buyerGstin": "29ABZPB5530G1ZE", "agreed": false}'}
+                def chat_text(self, *a, **kw):
+                    return self.chat_text_stream(*a, **kw)["text"]
+
+            hybrid_merger.apply_two_stage_cross_verify_to_worker_payload(
+                wo,
+                llama_server=td_p / "llama.exe",
+                text_model=td_p / "qwen.gguf",
+                work_dir=td_p,
+                client_gstin=CLIENT_GSTIN,
+                direction="Purchase",
+                server_session=_FakeHallucinatingTextSrv(),
+            )
+            self.assertEqual(wo["canonical"].get("invoiceDate", ""), "", f"Ungrounded 2025-08-05 must be blocked: {wo['canonical']}")
+
+        # 3. Full Qwen escalation must reject ungrounded date on a sparse continuation Page 2
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            import cv2, numpy as np
+            im_p = td_p / "p2.png"
+            cv2.imwrite(str(im_p), np.full((120, 120, 3), 255, dtype=np.uint8))
+
+            class _FakeHallucinatingQwen:
+                mmproj_path = str(td_p / "mmproj.gguf")
+                def is_alive(self): return True
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def chat_image_stream(self, *_a, **_kw):
+                    return {"text": '{"seller":{"name":"NANDI MARKETING","gstin":"29AAQFM2308H1Z3"},"buyer":{"name":"BALAJI TRADING CO","gstin":"29ABZPB5530G1ZE"},"documentType":"Tax Invoice","placeOfSupply":"Karnataka","invoiceNumber":"E39747","invoiceDate":"2024-08-05","taxableTotal":375.92,"cgstTotal":33.83,"sgstTotal":33.83,"igstTotal":0,"creditNoteTotal":0,"roundOff":0,"invoiceTotal":443.58,"rows":[{"description":"ITEM","taxable":375.92,"gstRate":18,"cgst":33.83,"sgst":33.83,"lineTotal":443.58}]}'}
+                def chat_image(self, *a, **kw):
+                    return self.chat_image_stream(*a, **kw)["text"]
+
+            base_c = parse_document_text_to_canonical(sparse_p2_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+            esc_res = hybrid_merger.escalate_with_qwen(
+                llama_server=td_p / "llama.exe",
+                qwen_model=td_p / "qwen.gguf",
+                qwen_mmproj=td_p / "mmproj.gguf",
+                p2_paths=[im_p],
+                work_dir=td_p,
+                qr_info={},
+                canon_lighton=base_c,
+                combined_lighton=sparse_p2_html,
+                client_gstin=CLIENT_GSTIN,
+                direction="Purchase",
+                server_session=_FakeHallucinatingQwen(),
+            )
+            merged_c = esc_res["canonical"]
+            self.assertEqual(merged_c.get("invoiceDate", ""), "", f"Qwen hallucinated 2024-08-05 must be cleared on date-less Page 2: {merged_c}")
 
 
 if __name__ == "__main__":

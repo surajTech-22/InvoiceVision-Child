@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.29"
+WORKER_VERSION = "2.10.30"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()

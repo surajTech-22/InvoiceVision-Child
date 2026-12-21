@@ -197,6 +197,82 @@ _MONTH_SHORT_NAMES = {
 }
 
 
+def _is_date_grounded_in_text(iso_date: str, raw_text: str) -> bool:
+    """Verify an AI-proposed YYYY-MM-DD invoiceDate actually appears in the LightOnOCR source text (not Qwen JSON)."""
+    dt_s = str(iso_date or "").strip()
+    if not dt_s or len(dt_s) != 10 or dt_s[4] != "-" or dt_s[7] != "-":
+        return False
+    src = str(raw_text or "")
+    for sep in ("===== QWEN3-VL-4B", "===== PHONE ML KIT"):
+        idx = src.find(sep)
+        if idx >= 0:
+            src = src[:idx]
+    if not src.strip():
+        return False
+    try:
+        from datetime import datetime as _dt_cls2
+
+        y, m, d = int(dt_s[:4]), int(dt_s[5:7]), int(dt_s[8:10])
+        if not (2017 <= y <= max(_dt_cls2.now().year, 2026) + 2) or not (1 <= m <= 12) or not (1 <= d <= 31):
+            return False
+        y2 = f"{y % 100:02d}"
+        mon_abbr = ["", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"][m]
+        raw_low = src.lower()
+        pats = (
+            f"{y:04d}-{m:02d}-{d:02d}",
+            f"{d:02d}/{m:02d}/{y:04d}",
+            f"{d:02d}-{m:02d}-{y:04d}",
+            f"{d:02d}.{m:02d}.{y:04d}",
+            f"{d}/{m}/{y:04d}",
+            f"{d}-{m}-{y:04d}",
+            f"{d}.{m}.{y:04d}",
+            f"{d:02d}/{m:02d}/{y2}",
+            f"{d:02d}-{m:02d}-{y2}",
+            f"{d:02d}.{m:02d}.{y2}",
+            f"{d}/{m}/{y2}",
+            f"{d}-{m}-{y2}",
+            f"{d:02d}-{mon_abbr}-{y:04d}",
+            f"{d:02d}/{mon_abbr}/{y:04d}",
+            f"{d}-{mon_abbr}-{y:04d}",
+            f"{d}/{mon_abbr}/{y:04d}",
+            f"{d:02d} {mon_abbr} {y:04d}",
+            f"{d} {mon_abbr} {y:04d}",
+            f"{d:02d}-{mon_abbr}-{y2}",
+            f"{d}-{mon_abbr}-{y2}",
+            f"{d:02d} {mon_abbr} {y2}",
+        )
+        return any(p in raw_low for p in pats)
+    except Exception:
+        return False
+
+
+def _is_sparse_continuation_html(raw_text: str, canon: Optional[Dict[str, Any]] = None) -> bool:
+    """Detect date-less continuation Page 2+ scans where vision LLMs tend to hallucinate a date."""
+    src = str(raw_text or "")
+    for sep in ("===== QWEN3-VL-4B", "===== PHONE ML KIT"):
+        idx = src.find(sep)
+        if idx >= 0:
+            src = src[:idx]
+    if not src.strip():
+        return False
+    # If an explicit invoice/bill date label is printed in LightOnOCR text, it's NOT a date-less continuation page.
+    if re.search(r"\b(?:invoice|bill)\s*date\b|\bdated\s*[:\-]", src, re.IGNORECASE):
+        return False
+    if re.search(r"\b(?:page\s*)?[2-9]\s*(?:of|/)\s*[2-9]\b", src, re.IGNORECASE):
+        return True
+    m_sl = re.search(r"<tbody[^>]*>\s*<tr[^>]*>\s*<td[^>]*>\s*(\d{1,3})\s*\.?\s*</td>", src, re.IGNORECASE)
+    if m_sl and 2 <= int(m_sl.group(1)) <= 500:
+        return True
+    rows = list((canon or {}).get("rows") or [])
+    s_gstin = str(((canon or {}).get("seller") or {}).get("gstin") or "").strip()
+    if len(rows) <= 1 and not s_gstin:
+        return True
+    # Sparse Page 2 with no printed Seller GSTIN in raw text and no Date label
+    if not re.search(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][0-9A-Z]Z[0-9A-Z]\b", src) and not re.search(r"\bdate\s*[:\-]", src, re.IGNORECASE):
+        return True
+    return False
+
+
 def _guard_indian_ddmm_date(cand_date: str, raw_text: str) -> str:
     """Prevent LLM US MM/DD/YYYY day-month swaps against printed Indian DD/MM/YYYY dates."""
     iso = normalize_date(str(cand_date or "").strip())
@@ -1333,7 +1409,11 @@ def escalate_with_qwen(
         )
 
     if canon_qwen.get("invoiceDate") and combined_lighton:
-        canon_qwen["invoiceDate"] = _guard_indian_ddmm_date(str(canon_qwen["invoiceDate"]), combined_lighton)
+        q_dt = _guard_indian_ddmm_date(str(canon_qwen["invoiceDate"]), combined_lighton)
+        base_lo_dt = str((canon_lighton or {}).get("invoiceDate") or "").strip()
+        if q_dt and not base_lo_dt and _is_sparse_continuation_html(combined_lighton, canon_lighton) and not _is_date_grounded_in_text(q_dt, combined_lighton):
+            q_dt = ""
+        canon_qwen["invoiceDate"] = q_dt
 
     if canon_lighton is not None:
         base_audit_lo = canon_lighton.get("_audit") or audit_invoice_math(
@@ -1600,40 +1680,12 @@ def analyze_html_with_text_ai(
         qr_upi_meta=qr_upi_meta,
         memory_db=memory_db,
     )
-    # v2.10.28: Ground Stage 2.5 TextAI invoiceDate & buyer.name against raw_html so sparse continuation pages
+    # v2.10.30: Ground Stage 2.5 TextAI invoiceDate & buyer.name against raw_html so sparse continuation pages
     # (like Nandi Page 2 with only Invoice NO + Sl.No 30) never get a hallucinated date or item-name buyer.
     _ai_dt = str(canon_ai.get("invoiceDate") or "").strip()
     _base_dt = str((base_canon or {}).get("invoiceDate") or "").strip()
-    if _ai_dt and not _base_dt and raw_html:
-        _dt_ok = False
-        if len(_ai_dt) == 10 and _ai_dt[4] == "-" and _ai_dt[7] == "-":
-            try:
-                _y, _m, _d = int(_ai_dt[:4]), int(_ai_dt[5:7]), int(_ai_dt[8:10])
-                from datetime import datetime as _dt_cls2
-                if 2017 <= _y <= max(_dt_cls2.now().year, 2026) + 2:
-                    _y2 = f"{_y % 100:02d}"
-                    _mon_abbr = ["", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"][_m]
-                    _raw_low = raw_html.lower()
-                    _pats = (
-                        f"{_y:04d}-{_m:02d}-{_d:02d}",
-                        f"{_d:02d}/{_m:02d}/{_y:04d}",
-                        f"{_d:02d}-{_m:02d}-{_y:04d}",
-                        f"{_d:02d}.{_m:02d}.{_y:04d}",
-                        f"{_d}/{_m}/{_y:04d}",
-                        f"{_d}-{_m}-{_y:04d}",
-                        f"{_d:02d}/{_m:02d}/{_y2}",
-                        f"{_d:02d}-{_m:02d}-{_y2}",
-                        f"{_d:02d}-{_mon_abbr}-{_y:04d}",
-                        f"{_d:02d}/{_mon_abbr}/{_y:04d}",
-                        f"{_d}-{_mon_abbr}-{_y:04d}",
-                        f"{_d:02d} {_mon_abbr} {_y:04d}",
-                        f"{_d:02d}-{_mon_abbr}-{_y2}",
-                    )
-                    _dt_ok = any(p in _raw_low for p in _pats)
-            except Exception:
-                _dt_ok = False
-        if not _dt_ok:
-            canon_ai["invoiceDate"] = ""
+    if _ai_dt and not _base_dt and raw_html and not _is_date_grounded_in_text(_ai_dt, raw_html):
+        canon_ai["invoiceDate"] = ""
     _ai_bname = str((canon_ai.get("buyer") or {}).get("name") or "").strip().lower()
     if _ai_bname:
         _all_rows_chk = list((base_canon or {}).get("rows") or []) + list(canon_ai.get("rows") or [])
@@ -1941,7 +1993,8 @@ def cross_verify_with_text_ai(
 
     ai_inv_dt = _guard_indian_ddmm_date(str(ai_obj.get("invoiceDate") or "").strip(), raw_html)
     if ai_inv_dt and not str(canon.get("invoiceDate") or "").strip():
-        canon["invoiceDate"] = ai_inv_dt
+        if not raw_html or _is_date_grounded_in_text(ai_inv_dt, raw_html):
+            canon["invoiceDate"] = ai_inv_dt
 
     canon = normalize_canonical_dict(
         canon,
@@ -2791,7 +2844,7 @@ TARGETED_HEADER_PROMPT = (
     "Read ONLY the invoice header image carefully and return a JSON object with the exact "
     "Seller legal name, 15-character Seller GSTIN, Seller address, Seller 10-char PAN, "
     "Buyer legal name, Buyer GSTIN, Buyer address, Buyer PAN, Invoice Number, "
-    "Invoice Date (YYYY-MM-DD; Indian dates are ALWAYS DD/MM/YYYY day-first, e.g. 05/08/2026 = 2026-08-05, NEVER US MM/DD/YYYY), "
+    "Invoice Date (YYYY-MM-DD; Indian dates are ALWAYS DD/MM/YYYY day-first, NEVER US MM/DD/YYYY; return empty string \"\" if no invoice date is literally printed in this image), "
     "and Place of Supply printed in this top section."
 )
 TARGETED_HEADER_SCHEMA: Dict[str, Any] = {
@@ -2936,6 +2989,8 @@ def apply_targeted_region_reocr_to_worker_payload(
                 h_bname = clean_party_name_candidate(str(h_obj.get("buyerName") or ""))
                 h_inv = str(h_obj.get("invoiceNumber") or "").strip()
                 h_dt = _guard_indian_ddmm_date(str(h_obj.get("invoiceDate") or ""), new_raw)
+                if h_dt and not str(base_canon.get("invoiceDate") or "").strip() and new_raw and _is_sparse_continuation_html(new_raw, base_canon) and not _is_date_grounded_in_text(h_dt, new_raw):
+                    h_dt = ""
                 h_pos = str(h_obj.get("placeOfSupply") or "").strip()
 
                 base_inv_norm = re.sub(r"[^A-Z0-9]", "", str(base_canon.get("invoiceNumber") or "").upper())
@@ -3261,7 +3316,7 @@ _USER_REGION_PROMPTS: Dict[str, tuple[str, Dict[str, Any]]] = {
     ),
     "invoice_header": _with_detected_labels_schema(
         "Read ONLY this Invoice metadata region carefully and extract JSON with invoiceNumber, "
-        "invoiceDate (YYYY-MM-DD; Indian dates are ALWAYS DD/MM/YYYY day-first, e.g. 05/08/2026 = 2026-08-05, NEVER US MM/DD/YYYY), "
+        "invoiceDate (YYYY-MM-DD; Indian dates are ALWAYS DD/MM/YYYY day-first, NEVER US MM/DD/YYYY; leave empty string \"\" if no invoice date is literally printed), "
         "placeOfSupply, documentType, and reverseCharge (boolean).",
         {
             "type": "object",
