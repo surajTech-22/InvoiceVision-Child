@@ -936,6 +936,32 @@ public partial class MainWindow
         }
     }
 
+    private int ActiveOriginalTransformDeg(int activePage) =>
+        IsShowingPreprocessedPage(activePage) ? 0 : GetPagePreprocessOrientation(activePage);
+
+    private static (double X1, double Y1, double X2, double Y2) TransformP2ToDisplay(double x1, double y1, double x2, double y2, int prepDeg)
+    {
+        // Inverse of preprocess.py rotation (90: 90°CCW, 180: 180°, 270: 90°CW) so p2 zone boxes align on Original view
+        return prepDeg switch
+        {
+            90 => (1.0 - y2, x1, 1.0 - y1, x2),
+            180 => (1.0 - x2, 1.0 - y2, 1.0 - x1, 1.0 - y1),
+            270 => (y1, 1.0 - x2, y2, 1.0 - x1),
+            _ => (x1, y1, x2, y2)
+        };
+    }
+
+    private static (double X1, double Y1, double X2, double Y2) TransformDisplayToP2(double x1, double y1, double x2, double y2, int prepDeg)
+    {
+        return prepDeg switch
+        {
+            90 => (y1, 1.0 - x2, y2, 1.0 - x1),
+            180 => (1.0 - x2, 1.0 - y2, 1.0 - x1, 1.0 - y1),
+            270 => (1.0 - y2, x1, 1.0 - y1, x2),
+            _ => (x1, y1, x2, y2)
+        };
+    }
+
     private void RenderAgentOverlays()
     {
         if (AgentOverlayCanvas is null || ShowAgentBoxesCheck is null) return;
@@ -948,6 +974,7 @@ public partial class MainWindow
         if (w <= 4 || h <= 4) return;
 
         var activePage = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
+        var displayPrepDeg = ActiveOriginalTransformDeg(activePage);
         var selectedOnly = SelectedOnlyBoxCheck?.IsChecked == true;
         var hasActivePageBox = _currentResult.AgentRegions.Any(r => r.HasRegion && r.PageIndex == activePage);
         var visibleBoxes = _currentResult.AgentRegions
@@ -971,10 +998,11 @@ public partial class MainWindow
             var isSel = !string.IsNullOrWhiteSpace(_selectedRegionId) && !string.IsNullOrWhiteSpace(box.RegionId)
                 ? box.RegionId.Equals(_selectedRegionId, StringComparison.OrdinalIgnoreCase)
                 : box.AgentName.Equals(_selectedAgentName, StringComparison.OrdinalIgnoreCase);
-            var rx1 = Math.Clamp(box.X1, 0.0, 0.99) * w;
-            var ry1 = Math.Clamp(box.Y1, 0.0, 0.99) * h;
-            var rx2 = Math.Clamp(box.X2, 0.01, 1.0) * w;
-            var ry2 = Math.Clamp(box.Y2, 0.01, 1.0) * h;
+            var (dx1, dy1, dx2, dy2) = TransformP2ToDisplay(box.X1, box.Y1, box.X2, box.Y2, displayPrepDeg);
+            var rx1 = Math.Clamp(dx1, 0.0, 0.99) * w;
+            var ry1 = Math.Clamp(dy1, 0.0, 0.99) * h;
+            var rx2 = Math.Clamp(dx2, 0.01, 1.0) * w;
+            var ry2 = Math.Clamp(dy2, 0.01, 1.0) * h;
             var rw = Math.Max(12.0, rx2 - rx1);
             var rh = Math.Max(12.0, ry2 - ry1);
 
@@ -1173,7 +1201,8 @@ public partial class MainWindow
                 _dragBox = handleInfo.Item1;
                 _dragMode = handleInfo.Item2;
                 SelectAgentFromOverlay(_dragBox);
-                _origX1 = _dragBox.X1; _origY1 = _dragBox.Y1; _origX2 = _dragBox.X2; _origY2 = _dragBox.Y2;
+                var activePg = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
+                (_origX1, _origY1, _origX2, _origY2) = TransformP2ToDisplay(_dragBox.X1, _dragBox.Y1, _dragBox.X2, _dragBox.Y2, ActiveOriginalTransformDeg(activePg));
                 AgentOverlayCanvas.CaptureMouse();
                 e.Handled = true;
             }
@@ -1182,7 +1211,8 @@ public partial class MainWindow
                 _dragBox = clickedBox;
                 _dragMode = OverlayDragMode.MoveBox;
                 SelectAgentFromOverlay(clickedBox);
-                _origX1 = clickedBox.X1; _origY1 = clickedBox.Y1; _origX2 = clickedBox.X2; _origY2 = clickedBox.Y2;
+                var activePg = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
+                (_origX1, _origY1, _origX2, _origY2) = TransformP2ToDisplay(clickedBox.X1, clickedBox.Y1, clickedBox.X2, clickedBox.Y2, ActiveOriginalTransformDeg(activePg));
                 AgentOverlayCanvas.CaptureMouse();
                 e.Handled = true;
             }
@@ -1223,38 +1253,40 @@ public partial class MainWindow
         var dx = (cur.X - _dragStartPt.X) / w;
         var dy = (cur.Y - _dragStartPt.Y) / h;
         const double minSpan = 0.025;
+        var activePgMove = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
+        var prepDegMove = ActiveOriginalTransformDeg(activePgMove);
+        double dispX1 = _origX1, dispY1 = _origY1, dispX2 = _origX2, dispY2 = _origY2;
 
         if (_dragMode == OverlayDragMode.MoveBox)
         {
             var bw = _origX2 - _origX1;
             var bh = _origY2 - _origY1;
-            var nx1 = Math.Clamp(_origX1 + dx, 0.0, 1.0 - bw);
-            var ny1 = Math.Clamp(_origY1 + dy, 0.0, 1.0 - bh);
-            _dragBox.X1 = nx1;
-            _dragBox.Y1 = ny1;
-            _dragBox.X2 = nx1 + bw;
-            _dragBox.Y2 = ny1 + bh;
+            dispX1 = Math.Clamp(_origX1 + dx, 0.0, 1.0 - bw);
+            dispY1 = Math.Clamp(_origY1 + dy, 0.0, 1.0 - bh);
+            dispX2 = dispX1 + bw;
+            dispY2 = dispY1 + bh;
         }
         else if (_dragMode == OverlayDragMode.ResizeTL)
         {
-            _dragBox.X1 = Math.Clamp(_origX1 + dx, 0.0, _origX2 - minSpan);
-            _dragBox.Y1 = Math.Clamp(_origY1 + dy, 0.0, _origY2 - minSpan);
+            dispX1 = Math.Clamp(_origX1 + dx, 0.0, _origX2 - minSpan);
+            dispY1 = Math.Clamp(_origY1 + dy, 0.0, _origY2 - minSpan);
         }
         else if (_dragMode == OverlayDragMode.ResizeTR)
         {
-            _dragBox.X2 = Math.Clamp(_origX2 + dx, _origX1 + minSpan, 1.0);
-            _dragBox.Y1 = Math.Clamp(_origY1 + dy, 0.0, _origY2 - minSpan);
+            dispX2 = Math.Clamp(_origX2 + dx, _origX1 + minSpan, 1.0);
+            dispY1 = Math.Clamp(_origY1 + dy, 0.0, _origY2 - minSpan);
         }
         else if (_dragMode == OverlayDragMode.ResizeBL)
         {
-            _dragBox.X1 = Math.Clamp(_origX1 + dx, 0.0, _origX2 - minSpan);
-            _dragBox.Y2 = Math.Clamp(_origY2 + dy, _origY1 + minSpan, 1.0);
+            dispX1 = Math.Clamp(_origX1 + dx, 0.0, _origX2 - minSpan);
+            dispY2 = Math.Clamp(_origY2 + dy, _origY1 + minSpan, 1.0);
         }
         else if (_dragMode == OverlayDragMode.ResizeBR)
         {
-            _dragBox.X2 = Math.Clamp(_origX2 + dx, _origX1 + minSpan, 1.0);
-            _dragBox.Y2 = Math.Clamp(_origY2 + dy, _origY1 + minSpan, 1.0);
+            dispX2 = Math.Clamp(_origX2 + dx, _origX1 + minSpan, 1.0);
+            dispY2 = Math.Clamp(_origY2 + dy, _origY1 + minSpan, 1.0);
         }
+        (_dragBox.X1, _dragBox.Y1, _dragBox.X2, _dragBox.Y2) = TransformDisplayToP2(dispX1, dispY1, dispX2, dispY2, prepDegMove);
 
         if (Math.Abs(cur.X - _dragStartPt.X) > 3 || Math.Abs(cur.Y - _dragStartPt.Y) > 3)
             _dragBox.IsModified = true;
@@ -1283,8 +1315,9 @@ public partial class MainWindow
             var y2 = Math.Clamp(Math.Max(_dragStartPt.Y, cur.Y) / h, y1 + 0.03, 1.0);
             if (string.IsNullOrWhiteSpace(_dragBox.RegionId))
                 _dragBox.RegionId = $"{_dragBox.AgentName}#1";
-            _dragBox.PageIndex = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
-            _dragBox.X1 = x1; _dragBox.Y1 = y1; _dragBox.X2 = x2; _dragBox.Y2 = y2;
+            var drawnPg = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
+            _dragBox.PageIndex = drawnPg;
+            (_dragBox.X1, _dragBox.Y1, _dragBox.X2, _dragBox.Y2) = TransformDisplayToP2(x1, y1, x2, y2, ActiveOriginalTransformDeg(drawnPg));
             _dragBox.HasRegion = true;
             _dragBox.IsUserDrawn = true;
             _dragBox.IsModified = true;

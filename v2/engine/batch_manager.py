@@ -1710,11 +1710,20 @@ class ManagerAgent:
                 audit["fully_balanced"] = False
                 audit["separate_invoices_detected"] = True
 
+            _page_prep_orients: List[int] = []
+            for _pr in (pkt.get("prep_records") or []):
+                try:
+                    _deg_v = int(str((_pr or {}).get("ori_label") or "0").strip())
+                except Exception:
+                    _deg_v = 0
+                _page_prep_orients.append(_deg_v if _deg_v in (0, 90, 180, 270) else 0)
+
             payload = {
                 "schema": "AAH-INVOICEVISION-WORKER-V1",
                 "engineUsed": engine_tag,
                 "elapsedSec": elapsed,
                 "preprocessing": pkt["prep_records"],
+                "pagePreprocessOrientations": _page_prep_orients,
                 "preprocessedImages": [str(p) for p in pkt["p2_paths"]],
                 "renderedPageImages": [str(p) for p in pkt["raw_pages"]],
                 "qrInfo": pkt["qr_info"],
@@ -1893,7 +1902,7 @@ class ManagerAgent:
                     payload.get("canonical") or {},
                     audit=payload.get("audit") or {},
                     agent_notes=ctx.agent_notes,
-                    qr_info=pkt.get("qr_info") or {},
+                    qr_info=pkt["qr_info"] or {},
                     cache_dir=self.cache_dir,
                     audit_child_agents=audit_children,
                     engine_used=str(payload.get("engineUsed") or ""),
@@ -1902,6 +1911,14 @@ class ManagerAgent:
                     document_index=pkt.get("document_index"),
                     **rl_kw,
                 )
+                for _reg in (payload.get("agentRegions") or []):
+                    if isinstance(_reg, dict):
+                        _rp_idx = int(_reg.get("pageIndex") or 0)
+                        _reg["preprocessOrientationDeg"] = (
+                            _page_prep_orients[_rp_idx]
+                            if 0 <= _rp_idx < len(_page_prep_orients)
+                            else 0
+                        )
             except Exception as rl_ex:
                 payload.setdefault("agentRegions", [])
                 if isinstance(trace, dict):

@@ -118,6 +118,9 @@ public sealed class InvoiceExtractionResult
     [JsonPropertyName("preprocessedPageImages")]
     public List<string> PreprocessedPageImages { get; set; } = [];
 
+    [JsonPropertyName("pagePreprocessOrientations")]
+    public List<int> PagePreprocessOrientations { get; set; } = [];
+
     [JsonPropertyName("qrEvidence")]
     public EInvoiceQrInfo? QrEvidence { get; set; }
 

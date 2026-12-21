@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.27")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.28")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.27")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.28")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.27")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.28")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.27")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.28")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.27")
+                self.assertEqual(health["workerVersion"], "2.10.28")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.27")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.28")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -6472,6 +6472,96 @@ Round Off 0.44
 Net Amount Payable 5824.00"""
         res_mp = detect_separate_invoices_across_pages([mp1, mp2], known_client_gstin="29ABZPB5530G1ZE")
         self.assertFalse(res_mp["detected"], f"Genuine 2-page continuation must NOT be flagged as separate invoices: {res_mp}")
+
+    def test_v21028_combined_sch_amt_discount_collectable_overwide_free_subrow_and_date_guard(self):
+        import gst_math
+        from gst_parser import parse_document_text_to_canonical
+
+        # 1. Reckitt / Siddaganga combined "% + Amt" Sch Amt discount + overwide Collectable Amount footer
+        reckitt_html = """Tax Invoice
+SIDDAGANGA AGENCIES
+GSTIN/UIN: 29BVZPC3601A1ZR
+Invoice No : RBIIN023446
+Dated : 10/DEC/2026
+Buyer (Billing Address)
+BALAJI TRADING CO
+GSTIN/UIN: 29ABZPB5530G1ZE
+<table>
+<thead><tr><th>Sr</th><th>Item Code - Item Description</th><th>HSN</th><th>U O M</th><th>MRP</th><th>Qty</th><th>Rate</th><th>Sch Amt</th><th>DB Disc</th><th>CGST %</th><th>UT / SGST %</th><th>IGST %</th><th>Taxable Amt</th><th>Total Amt</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>3209101 - HARPC</td><td>34025000</td><td>96</td><td>99.00</td><td>3EA</td><td>76.27</td><td>3.00% 6.86</td><td>0.00</td><td>9.00% 19.98</td><td>9.00% 19.98</td><td>0.00%</td><td>221.95</td><td>261.91</td></tr>
+<tr><td>2</td><td>3186723 - HARPC CIT</td><td>34025000</td><td>48</td><td>190.00</td><td>3EA</td><td>146.38</td><td>3.00% 13.17</td><td>0.00</td><td>9.00% 38.34</td><td>9.00% 38.34</td><td>0.00%</td><td>425.97</td><td>502.65</td></tr>
+<tr><td colspan="7">Taxable Amount</td><td></td><td></td><td></td><td></td><td></td><td></td><td>647.92</td></tr>
+<tr><td colspan="7">CGST</td><td></td><td></td><td></td><td></td><td></td><td>58.32</td></tr>
+<tr><td colspan="7">UT/SGST</td><td></td><td></td><td></td><td></td><td></td><td>58.32</td></tr>
+<tr><td colspan="7">Round Off TCS:0%</td><td></td><td></td><td></td><td></td><td></td><td>0.44</td></tr>
+<tr><td colspan="7">Collectable Amount</td><td>0/6</td><td>20.03</td><td>0.00</td><td>58.32</td><td>58.32</td><td>0.00</td><td>647.92</td><td>765.00</td></tr>
+</tbody></table>
+TotalAmount(in Words) :Rupees Seven Hundred Sixty Five Only"""
+        pc1 = parse_document_text_to_canonical(reckitt_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        aud1 = gst_math.audit_invoice_math(pc1, raw_text=reckitt_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertTrue(aud1["fully_balanced"], f"Expected Reckitt bill balanced: {aud1}")
+        self.assertAlmostEqual(pc1["taxableTotal"], 647.92, places=2)
+        self.assertAlmostEqual(pc1["discountTotal"], 20.03, places=2)
+        self.assertAlmostEqual(pc1["invoiceTotal"], 765.00, places=2)
+        self.assertAlmostEqual(pc1["rows"][0]["discount"], 6.86, places=2)
+        self.assertAlmostEqual(pc1["rows"][1]["discount"], 13.17, places=2)
+
+        # 2. Missing Taxable Amt header (17 headers, 18 cells) keeps Base Rate & Sch/RS Disc aligned
+        shifted_html = """TAX INVOICE
+NANDI MARKETING
+GSTN NO : 29AAQFM2308H1Z3
+BALAJI TRADING CO
+GSTN NO : 29ABZPB5530G1ZE
+Bill NO : E73552
+Bill Date : 26/10/2026
+<table>
+<thead><tr><th>SL</th><th>HSN No</th><th>Product Name</th><th>UPC</th><th>MRP</th><th>CS</th><th>Pcs</th><th>Total Units</th><th>PKM</th><th>Base Rate</th><th>Sch Disc</th><th>RS Disc</th><th>GST %</th><th>CGST Amt</th><th>S/UTGST Amt</th><th>Sch/Pcs</th><th>Net Amt</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>34025000</td><td>COMFORT FAB CON BLUE</td><td>20</td><td>130.00</td><td>0</td><td>12</td><td>12</td><td>0926</td><td>102.01</td><td>48.96</td><td>11.75</td><td>1163.39</td><td>18</td><td>104.71</td><td>104.71</td><td>4.81</td><td>1372.81</td></tr>
+</tbody></table>
+Net Payable Amt 1373.00"""
+        pc2 = parse_document_text_to_canonical(shifted_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertAlmostEqual(pc2["rows"][0]["rate"], 102.01, places=2)
+        self.assertAlmostEqual(pc2["rows"][0]["discount"], 60.71, places=2)
+        self.assertAlmostEqual(pc2["rows"][0]["taxable"], 1163.39, places=2)
+        self.assertAlmostEqual(pc2["discountTotal"], 60.71, places=2)
+
+        # 3. Free-product combo sub-row with differing HSN is dropped & single-row pre-tax discount reconciles to summary
+        free_html = """TAX INVOICE
+NANDI MARKETING
+GSTN NO : 29AAQFM2308H1Z3
+BALAJI TRADING CO
+GSTN NO : 29ABZPB5530G1ZE
+Bill NO : E37395
+Bill Date : 17/07/2026
+<table>
+<thead><tr><th>SL</th><th>HSN No</th><th>Product Name</th><th>UPC</th><th>MRP</th><th>CS</th><th>Pcs</th><th>Total Units</th><th>PKM</th><th>Base Rate</th><th>Sch Disc</th><th>RS Disc</th><th>Taxable Amt</th><th>GST %</th><th>CGST Amt</th><th>S/UTGST Amt</th><th>Sch/Pcs</th><th>Net Amt</th></tr></thead>
+<tbody>
+<tr><td>3</td><td>19019090</td><td>BOOST 500G (With Free Product)</td><td></td><td></td><td>0+0</td><td>3+3</td><td>6</td><td></td><td></td><td></td><td></td><td>615.48</td><td></td><td></td><td></td><td>0</td><td></td></tr>
+<tr><td>4</td><td>22029939</td><td>BOOST RTD 500ML</td><td>30</td><td>40.00</td><td>0</td><td>3</td><td>3</td><td>0626</td><td>207.22</td><td>0.00</td><td>6.22</td><td>615.48</td><td>5</td><td>15.39</td><td>15.39</td><td>0.00</td><td>646.25</td></tr>
+<tr><td>5</td><td>09023020</td><td>RED LABEL 100G</td><td>48</td><td>50.00</td><td>0</td><td>20</td><td>20</td><td>0626</td><td>38.96</td><td>0.00</td><td>10.94</td><td>748.28</td><td>5</td><td>18.71</td><td>18.71</td><td>0.00</td><td>785.70</td></tr>
+</tbody></table>
+<table>
+<thead><tr><th>Particulars</th><th>Pcs</th><th>Gross Amt</th><th>Sch Amt</th><th>RS Disc Amt</th><th>Taxable Amt</th><th>Tax Amt</th><th>Net Payable Amt</th></tr></thead>
+<tbody>
+<tr><td>CGST 2.5 + SGST 2.5</td><td>23</td><td>1400.90</td><td>19.98</td><td>17.16</td><td>1363.76</td><td>68.20</td><td></td></tr>
+<tr><td>Total</td><td>23</td><td>1400.90</td><td>19.98</td><td>17.16</td><td>1363.76</td><td>68.20</td><td>1432.00</td></tr>
+</tbody></table>"""
+        pc3 = parse_document_text_to_canonical(free_html, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(len(pc3["rows"]), 2, f"Duplicate (With Free Product) sub-row must be dropped: {pc3['rows']}")
+        self.assertAlmostEqual(pc3["taxableTotal"], 1363.76, places=2)
+        self.assertAlmostEqual(pc3["discountTotal"], 37.14, places=2)
+        self.assertAlmostEqual(pc3["rows"][1]["discount"], 30.92, places=2)
+
+        # 4. Far-future handwritten signature date (25/12/36 -> 2036-12-25) on sparse continuation page is ignored
+        sparse_p2 = """Page 2 of 2
+TAX INVOICE
+Invoice NO : E84502
+$\\text{Babla}$
+$\\text{25/12/36}$"""
+        pc4 = parse_document_text_to_canonical(sparse_p2, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
+        self.assertEqual(pc4["invoiceDate"], "", f"Far-future handwritten signature date must be rejected: {pc4['invoiceDate']}")
 
 
 if __name__ == "__main__":

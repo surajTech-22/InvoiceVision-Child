@@ -1600,6 +1600,50 @@ def analyze_html_with_text_ai(
         qr_upi_meta=qr_upi_meta,
         memory_db=memory_db,
     )
+    # v2.10.28: Ground Stage 2.5 TextAI invoiceDate & buyer.name against raw_html so sparse continuation pages
+    # (like Nandi Page 2 with only Invoice NO + Sl.No 30) never get a hallucinated date or item-name buyer.
+    _ai_dt = str(canon_ai.get("invoiceDate") or "").strip()
+    _base_dt = str((base_canon or {}).get("invoiceDate") or "").strip()
+    if _ai_dt and not _base_dt and raw_html:
+        _dt_ok = False
+        if len(_ai_dt) == 10 and _ai_dt[4] == "-" and _ai_dt[7] == "-":
+            try:
+                _y, _m, _d = int(_ai_dt[:4]), int(_ai_dt[5:7]), int(_ai_dt[8:10])
+                from datetime import datetime as _dt_cls2
+                if 2017 <= _y <= max(_dt_cls2.now().year, 2026) + 2:
+                    _y2 = f"{_y % 100:02d}"
+                    _mon_abbr = ["", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"][_m]
+                    _raw_low = raw_html.lower()
+                    _pats = (
+                        f"{_y:04d}-{_m:02d}-{_d:02d}",
+                        f"{_d:02d}/{_m:02d}/{_y:04d}",
+                        f"{_d:02d}-{_m:02d}-{_y:04d}",
+                        f"{_d:02d}.{_m:02d}.{_y:04d}",
+                        f"{_d}/{_m}/{_y:04d}",
+                        f"{_d}-{_m}-{_y:04d}",
+                        f"{_d:02d}/{_m:02d}/{_y2}",
+                        f"{_d:02d}-{_m:02d}-{_y2}",
+                        f"{_d:02d}-{_mon_abbr}-{_y:04d}",
+                        f"{_d:02d}/{_mon_abbr}/{_y:04d}",
+                        f"{_d}-{_mon_abbr}-{_y:04d}",
+                        f"{_d:02d} {_mon_abbr} {_y:04d}",
+                        f"{_d:02d}-{_mon_abbr}-{_y2}",
+                    )
+                    _dt_ok = any(p in _raw_low for p in _pats)
+            except Exception:
+                _dt_ok = False
+        if not _dt_ok:
+            canon_ai["invoiceDate"] = ""
+    _ai_bname = str((canon_ai.get("buyer") or {}).get("name") or "").strip().lower()
+    if _ai_bname:
+        _all_rows_chk = list((base_canon or {}).get("rows") or []) + list(canon_ai.get("rows") or [])
+        if any(
+            _ai_bname == str(rw.get("description") or "").strip().lower()
+            or (len(_ai_bname) >= 8 and _ai_bname in str(rw.get("description") or "").strip().lower())
+            for rw in _all_rows_chk
+        ):
+            if isinstance(canon_ai.get("buyer"), dict):
+                canon_ai["buyer"]["name"] = ""
     if base_canon is not None:
         c_base = dict(base_canon)
         c_base["_source"] = "lighton"

@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
-WORKER_VERSION = "2.10.27"
+WORKER_VERSION = "2.10.28"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 

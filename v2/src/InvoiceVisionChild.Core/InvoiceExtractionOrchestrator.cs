@@ -465,6 +465,28 @@ public static class InvoiceExtractionOrchestrator
             result.Status = "ActionRequired";
         }
 
+        if (root.TryGetProperty("pagePreprocessOrientations", out var ppoArr) && ppoArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var degEl in ppoArr.EnumerateArray())
+            {
+                if (degEl.TryGetInt32(out var dVal) && dVal is 0 or 90 or 180 or 270)
+                    result.PagePreprocessOrientations.Add(dVal);
+                else
+                    result.PagePreprocessOrientations.Add(0);
+            }
+        }
+        else if (root.TryGetProperty("preprocessing", out var prepArr) && prepArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var prEl in prepArr.EnumerateArray())
+            {
+                var oriStr = prEl.ValueKind == JsonValueKind.Object ? ReadStr(prEl, "ori_label") : string.Empty;
+                result.PagePreprocessOrientations.Add(
+                    int.TryParse(oriStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedOri) && parsedOri is 0 or 90 or 180 or 270
+                        ? parsedOri
+                        : 0);
+            }
+        }
+
         if (root.TryGetProperty("agentRegions", out var regArr) && regArr.ValueKind == JsonValueKind.Array)
         {
             foreach (var regEl in regArr.EnumerateArray())
@@ -494,6 +516,11 @@ public static class InvoiceExtractionOrchestrator
                     HasRegion = hasReg,
                     IsUserDrawn = ReadBool(regEl, "isUserDrawn"),
                     DetectedOrientationDeg = regEl.TryGetProperty("detectedOrientationDeg", out var od) && od.TryGetInt32(out var odVal) ? odVal : 0,
+                    PreprocessOrientationDeg = regEl.TryGetProperty("preprocessOrientationDeg", out var po) && po.TryGetInt32(out var poVal)
+                        ? poVal
+                        : (regEl.TryGetProperty("pageIndex", out var pi2) && pi2.TryGetInt32(out var pi2Val) && pi2Val >= 0 && pi2Val < result.PagePreprocessOrientations.Count
+                            ? result.PagePreprocessOrientations[pi2Val]
+                            : 0),
                     Passed = !regEl.TryGetProperty("passed", out var pEl) || pEl.ValueKind == JsonValueKind.True,
                     Summary = ReadStr(regEl, "summary"),
                     IssueText = ReadStr(regEl, "issueText"),
@@ -901,6 +928,8 @@ public static class InvoiceExtractionOrchestrator
         var updated = ConvertWorkerPayloadToResult(workerJson, baseRequest, current.SourceFiles);
         if (updated.PreprocessedPageImages.Count == 0)
             updated.PreprocessedPageImages = current.PreprocessedPageImages.ToList();
+        if (updated.PagePreprocessOrientations.Count == 0)
+            updated.PagePreprocessOrientations = current.PagePreprocessOrientations.ToList();
         if (updated.RenderedPageImages.Count == 0)
             updated.RenderedPageImages = current.RenderedPageImages.ToList();
         if (updated.QrEvidence is null && current.QrEvidence is not null)

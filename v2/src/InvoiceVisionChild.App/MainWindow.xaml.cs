@@ -651,10 +651,39 @@ public partial class MainWindow : Window
         }
     }
 
+    private int GetPagePreprocessOrientation(int activePage)
+    {
+        if (activePage >= 0 && activePage < _currentResult.PagePreprocessOrientations.Count)
+        {
+            var deg = _currentResult.PagePreprocessOrientations[activePage];
+            if (deg is 90 or 180 or 270) return deg;
+        }
+        return _currentResult.AgentRegions
+            .Where(r => r.PageIndex == activePage)
+            .Select(r => r.PreprocessOrientationDeg)
+            .FirstOrDefault(d => d is 90 or 180 or 270);
+    }
+
+    private bool IsShowingPreprocessedPage(int activePage) =>
+        PageViewSelector?.SelectedIndex == 1 &&
+        activePage >= 0 &&
+        activePage < _currentResult.PreprocessedPageImages.Count &&
+        File.Exists(_currentResult.PreprocessedPageImages[activePage]);
+
     private void ApplyAutoRotationForCurrentPage()
     {
         if (_userManualRotation || ImageRotateTransform is null) return;
         var activePage = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
+        if (!IsShowingPreprocessedPage(activePage))
+        {
+            var prepDeg = GetPagePreprocessOrientation(activePage);
+            if (prepDeg is 90 or 180 or 270)
+            {
+                // preprocess.py rotates ori_label 90 by 90° CCW (= 270° CW), 180 by 180°, 270 by 90° CW
+                ImageRotateTransform.Angle = prepDeg == 90 ? 270 : (prepDeg == 270 ? 90 : 180);
+                return;
+            }
+        }
         var deg = _currentResult.AgentRegions
             .Where(r => r.PageIndex == activePage && r.HasRegion)
             .Select(r => r.DetectedOrientationDeg)
@@ -848,10 +877,17 @@ public partial class MainWindow : Window
         if (idx >= _sourceFiles.Count || idx >= _currentResult.PreprocessedPageImages.Count)
             return;
         var p2Path = _currentResult.PreprocessedPageImages[idx];
+        if (!File.Exists(p2Path))
+            return;
         var origPath = _sourceFiles[idx];
         var origSz = TryReadImagePixelSize(origPath);
         var p2Sz = TryReadImagePixelSize(p2Path);
-        if (origSz is { } o && p2Sz is { } p && (o.Width != p.Width || o.Height != p.Height))
+        var dimsDiffer = origSz is { } o && p2Sz is { } p && (o.Width != p.Width || o.Height != p.Height);
+        var hasPreprocessRotation = GetPagePreprocessOrientation(idx) is 90 or 180 or 270;
+        var hasPageRegions = _currentResult.AgentRegions.Any(r => r.PageIndex == idx && r.HasRegion);
+        // v2.10.28: Always switch to preprocessed p2 (where agentRegions were located) whenever p2 was rotated
+        // (including 180° which preserves Width x Height!), resized/cropped, or carries detected zone boxes.
+        if (dimsDiffer || hasPreprocessRotation || hasPageRegions)
         {
             if (PageViewSelector.SelectedIndex != 1)
                 PageViewSelector.SelectedIndex = 1;

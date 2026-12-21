@@ -37,6 +37,9 @@ public sealed class AgentRegionBox
     [JsonPropertyName("detectedOrientationDeg")]
     public int DetectedOrientationDeg { get; set; }
 
+    [JsonPropertyName("preprocessOrientationDeg")]
+    public int PreprocessOrientationDeg { get; set; }
+
     [JsonPropertyName("passed")]
     public bool Passed { get; set; } = true;
 
@@ -111,6 +114,9 @@ public sealed class AgentRegionReocrItem
 
     [JsonPropertyName("detectedOrientationDeg")]
     public int DetectedOrientationDeg { get; set; }
+
+    [JsonPropertyName("preprocessOrientationDeg")]
+    public int PreprocessOrientationDeg { get; set; }
 }
 
 public sealed class PendingLearnedLabel
