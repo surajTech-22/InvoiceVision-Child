@@ -53,9 +53,10 @@ from hybrid_merger import (
     should_attempt_stage25_text_ai,
     should_attempt_table_helper,
 )
+import cv2
 from preprocess import configure_isolated_paddlex, crop_footer_strip, crop_vertical_band, orient_image_upright, preprocess_pages_p2, render_input_to_images
 from qr_decode import decode_qr_from_image
-from region_locator import build_document_line_index, locate_agent_regions
+from region_locator import apply_upright_rotation_to_doc_index_page, build_document_line_index, locate_agent_regions
 from supplier_memory import apply_supplier_memory, resolve_upi_remaining_tax_gap
 
 LIGHTON_PROMPT = "Extract all text and tables from this invoice accurately."
@@ -437,14 +438,36 @@ class ManagerAgent:
     def _ocr_cache_path(self, img_sha: str) -> Path:
         return self.ocr_cache_dir / f"{img_sha}.json"
 
+    @staticmethod
+    def _has_unclosed_html_table(text: str) -> bool:
+        s = str(text or "")
+        if not s:
+            return False
+        open_t = len(re.findall(r"<table\b", s, flags=re.IGNORECASE))
+        close_t = len(re.findall(r"</table\s*>", s, flags=re.IGNORECASE))
+        return open_t > close_t
+
+    @staticmethod
+    def _close_dangling_html_tables(text: str) -> str:
+        s = str(text or "")
+        open_t = len(re.findall(r"<table\b", s, flags=re.IGNORECASE))
+        close_t = len(re.findall(r"</table\s*>", s, flags=re.IGNORECASE))
+        if open_t > close_t:
+            s = s.rstrip() + ("\n</tbody></table>" * (open_t - close_t))
+        return s
+
     def _read_ocr_cache(self, img_sha: str) -> Optional[Dict[str, Any]]:
         cp = self._ocr_cache_path(img_sha)
         if cp.is_file():
             try:
                 data = json.loads(cp.read_text(encoding="utf-8"))
-                if data.get("finish_reason") == "band_recovered" and not data.get("verifiedBalanced"):
-                    return None
-                if data.get("model") == self.lighton_model.name and isinstance(data.get("text"), str) and not data.get("truncated"):
+                txt = data.get("text")
+                if data.get("finish_reason") == "band_recovered":
+                    if not data.get("verifiedBalanced"):
+                        return None
+                    if isinstance(txt, str) and self._has_unclosed_html_table(txt):
+                        return None
+                if data.get("model") == self.lighton_model.name and isinstance(txt, str) and not data.get("truncated"):
                     return data
             except Exception:
                 pass
@@ -457,25 +480,48 @@ class ManagerAgent:
         finish_reason: str,
         truncated: bool,
         verified_balanced: bool = False,
+        ori_label: Optional[str] = None,
     ) -> None:
+        if finish_reason == "band_recovered" and self._has_unclosed_html_table(text):
+            return
         cp = self._ocr_cache_path(img_sha)
         tmp = cp.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(
-                {
-                    "sha256": img_sha,
-                    "model": self.lighton_model.name,
-                    "text": text,
-                    "finish_reason": finish_reason,
-                    "truncated": truncated,
-                    "verifiedBalanced": bool(verified_balanced),
-                    "ts": round(time.time(), 3),
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
+        rec: Dict[str, Any] = {
+            "sha256": img_sha,
+            "model": self.lighton_model.name,
+            "text": text,
+            "finish_reason": finish_reason,
+            "truncated": truncated,
+            "verifiedBalanced": bool(verified_balanced),
+            "ts": round(time.time(), 3),
+        }
+        ori_s = str(ori_label or "").strip()
+        if ori_s in ("0", "90", "180", "270"):
+            rec["oriLabel"] = ori_s
+        tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, cp)
+
+    def _backfill_ocr_cache_ori_label(self, img_sha: str, ori_label: str) -> None:
+        ori_s = str(ori_label or "").strip()
+        if ori_s not in ("0", "90", "180", "270"):
+            return
+        cp = self._ocr_cache_path(img_sha)
+        if not cp.is_file():
+            return
+        try:
+            data = json.loads(cp.read_text(encoding="utf-8"))
+            if str(data.get("oriLabel") or "").strip() == ori_s:
+                return
+            data["oriLabel"] = ori_s
+            tmp = cp.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cp)
+        except Exception:
+            pass
+
+    def pending_count(self) -> int:
+        with self._active_lock:
+            return int(self._pending_count)
 
     def _mark_job_failed(self, pkt: Dict[str, Any], err: str) -> None:
         self._release_bill_sem(pkt)
@@ -579,9 +625,14 @@ class ManagerAgent:
                     for p in job.input_paths
                 ]
                 page_shas = [sha256_file(p) for p in raw_pages]
-                all_cached = False if (job.bypass_ocr_cache or job.force_deep) else all(self._read_ocr_cache(ps) is not None for ps in page_shas)
+                cached_entries = (
+                    [None for _ in page_shas]
+                    if (job.bypass_ocr_cache or job.force_deep)
+                    else [self._read_ocr_cache(ps) for ps in page_shas]
+                )
+                all_cached = bool(cached_entries) and all(ce is not None for ce in cached_entries)
                 self.tracker.record_child_agent(job.invoice_id, "PREP_QR", "cache_probe_child", (time.perf_counter() - t0) * 1000.0, detail={"cacheReady": all_cached})
-                return src_meta, page_shas, all_cached
+                return src_meta, page_shas, all_cached, cached_entries
 
             def _qr_child() -> Dict[str, Any]:
                 t0 = time.perf_counter()
@@ -592,16 +643,45 @@ class ManagerAgent:
             fut_probe = self._prep_pool.submit(_cache_probe_child)
             fut_qr = self._prep_pool.submit(_qr_child)
 
-            src_meta, page_shas, all_cached = fut_probe.result()
+            src_meta, page_shas, all_cached, cached_entries = fut_probe.result()
             has_cached_override = bool(job.cached_ocr_json and Path(job.cached_ocr_json).is_file())
             all_cached_ready = bool(all_cached or has_cached_override)
             rcfg_prep = None if all_cached_ready else get_remote_gpu_config(self.cache_dir)
             if rcfg_prep is not None:
                 _trigger_remote_gpu_warmup(rcfg_prep, role="ocr")
+            rot_map_fast = {
+                "90": cv2.ROTATE_90_COUNTERCLOCKWISE,
+                "180": cv2.ROTATE_180,
+                "270": cv2.ROTATE_90_CLOCKWISE,
+            }
+            known_upright_pages: List[bool] = []
             if all_cached_ready:
-                # Cache hits or explicit cached OCR don't need UVDoc dewarping; keep rendered pages cleanly
-                prep_records = [{"raw_page": str(p), "p2_path": str(p), "skipped_cached": True} for p in raw_pages]
-                p2_paths = list(raw_pages)
+                # Cache hits or explicit cached OCR skip UVDoc dewarping, but preserve stored P2 orientation
+                # via fast deterministic lossless cv2.rotate so zone overlays and region_boxes align cleanly.
+                prep_records = []
+                p2_paths = []
+                for pi, raw_p in enumerate(raw_pages):
+                    ce = cached_entries[pi] if pi < len(cached_entries) else None
+                    c_ori = str((ce or {}).get("oriLabel") or "").strip()
+                    if c_ori in rot_map_fast:
+                        up_dir = work_dir / "preprocessed"
+                        up_dir.mkdir(parents=True, exist_ok=True)
+                        up_p = up_dir / f"{raw_p.stem}_upright_{c_ori}.png"
+                        im0 = cv2.imread(str(raw_p))
+                        if im0 is not None and im0.size > 0:
+                            cv2.imwrite(str(up_p), cv2.rotate(im0, rot_map_fast[c_ori]))
+                            prep_records.append({"raw_page": str(raw_p), "p2_path": str(up_p), "ori_label": c_ori, "skipped_cached": True})
+                            p2_paths.append(up_p)
+                            known_upright_pages.append(True)
+                            continue
+                    if c_ori == "0":
+                        prep_records.append({"raw_page": str(raw_p), "p2_path": str(raw_p), "ori_label": "0", "skipped_cached": True})
+                        p2_paths.append(raw_p)
+                        known_upright_pages.append(True)
+                    else:
+                        prep_records.append({"raw_page": str(raw_p), "p2_path": str(raw_p), "ori_label": "0", "skipped_cached": True, "ori_unknown": True})
+                        p2_paths.append(raw_p)
+                        known_upright_pages.append(False)
                 self.tracker.record_child_agent(job.invoice_id, "PREP_QR", "p2_prep_child", 0.0, status="skipped_cache_hit")
             else:
                 def _p2_child() -> List[Dict[str, object]]:
@@ -613,12 +693,55 @@ class ManagerAgent:
                 fut_p2 = self._prep_pool.submit(_p2_child)
                 prep_records = fut_p2.result()
                 p2_paths = [Path(str(r["p2_path"])) for r in prep_records]
+                known_upright_pages = [True for _ in p2_paths]
 
             def _doc_index_child() -> Optional[Dict[str, Any]]:
                 try:
                     t_idx = time.perf_counter()
                     idx_kw = {"bypass_cache": True} if job.force_deep else {}
-                    idx_res = build_document_line_index(p2_paths, canonical={}, cache_dir=self.cache_dir, **idx_kw)
+                    try:
+                        idx_res = build_document_line_index(
+                            p2_paths,
+                            canonical={},
+                            cache_dir=self.cache_dir,
+                            known_upright_pages=known_upright_pages,
+                            **idx_kw,
+                        )
+                    except TypeError:
+                        idx_res = build_document_line_index(
+                            p2_paths,
+                            canonical={},
+                            cache_dir=self.cache_dir,
+                            **idx_kw,
+                        )
+                    # Backfill orientation on legacy ocr_cache entries (missing oriLabel) so rotated scans
+                    # like 180-deg upside-down bills recover upright p2_path & pagePreprocessOrientations.
+                    if idx_res and all_cached_ready:
+                        det_to_ori = {"0": "0", "90_cw": "90", "180": "180", "90_ccw": "270"}
+                        pages_list = idx_res.get("pages") or []
+                        for pi, prec in enumerate(prep_records):
+                            if not prec.get("ori_unknown"):
+                                continue
+                            prec.pop("ori_unknown", None)
+                            det_o = str(pages_list[pi].get("orient") or "0") if pi < len(pages_list) else "0"
+                            ori_lbl = det_to_ori.get(det_o, "0")
+                            if ori_lbl in rot_map_fast and pi < len(raw_pages):
+                                im0 = cv2.imread(str(raw_pages[pi]))
+                                if im0 is not None and im0.size > 0:
+                                    im_rot = cv2.rotate(im0, rot_map_fast[ori_lbl])
+                                    up_dir = work_dir / "preprocessed"
+                                    up_dir.mkdir(parents=True, exist_ok=True)
+                                    up_p = up_dir / f"{raw_pages[pi].stem}_upright_{ori_lbl}.png"
+                                    cv2.imwrite(str(up_p), im_rot)
+                                    p2_paths[pi] = up_p
+                                    prec["p2_path"] = str(up_p)
+                                    prec["ori_label"] = ori_lbl
+                                    nh, nw = im_rot.shape[:2]
+                                    apply_upright_rotation_to_doc_index_page(
+                                        idx_res, pi, up_p, nw, nh, cache_dir=self.cache_dir
+                                    )
+                            if pi < len(page_shas):
+                                self._backfill_ocr_cache_ori_label(page_shas[pi], ori_lbl)
                     self.tracker.record_child_agent(
                         job.invoice_id,
                         "PREP_QR",
@@ -688,6 +811,7 @@ class ManagerAgent:
         cached_text: Optional[str],
         bypass_cache: bool = False,
         force_deep: bool = False,
+        ori_label: Optional[str] = None,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         if cached_text is not None and not force_deep:
@@ -742,7 +866,7 @@ class ManagerAgent:
         fr = str(res.get("finish_reason") or "")
         tr = bool(res.get("truncated")) or bool(res.get("truncated_by_loop"))
         if not tr and not force_deep:
-            self._write_ocr_cache(p_sha, txt, fr, False)
+            self._write_ocr_cache(p_sha, txt, fr, False, ori_label=ori_label)
         self.tracker.record_child_agent(
             invoice_id,
             "VISUAL_OCR",
@@ -899,7 +1023,9 @@ class ManagerAgent:
                     cached_override = [str(x) for x in raw_c]
 
             log_dir = Path(job.work_dir) / "logs"
+            prep_recs = list(pkt.get("prep_records") or [])
             if len(p2_paths) <= 1:
+                ori_0 = str((prep_recs[0] or {}).get("ori_label") or "") if prep_recs else ""
                 page_results = [
                     self._ocr_single_page_child(
                         1,
@@ -910,6 +1036,7 @@ class ManagerAgent:
                         cached_override[0] if cached_override is not None else None,
                         bypass_cache=job.bypass_ocr_cache or job.force_deep,
                         force_deep=job.force_deep,
+                        ori_label=ori_0,
                     )
                 ]
             else:
@@ -924,6 +1051,7 @@ class ManagerAgent:
                         cached_override[idx - 1] if cached_override is not None else None,
                         job.bypass_ocr_cache or job.force_deep,
                         job.force_deep,
+                        str((prep_recs[idx - 1] or {}).get("ori_label") or "") if (idx - 1) < len(prep_recs) else "",
                     )
                     for idx, (p2_img, p_sha) in enumerate(zip(p2_paths, page_shas), 1)
                 ]
@@ -1422,7 +1550,7 @@ class ManagerAgent:
                         if joined_recovery:
                             ctx.raw_ocr_text = base_txt + "\n\n" + joined_recovery
                             if ctx.page_texts:
-                                ctx.page_texts[-1] = (ctx.page_texts[-1] or "") + "\n\n" + joined_recovery
+                                ctx.page_texts[-1] = self._close_dangling_html_tables(ctx.page_texts[-1] or "") + "\n\n" + joined_recovery
                         pkt["ocr_truncated"] = False
                         is_trunc = False
                         initialize_base_parse(ctx)
@@ -1454,12 +1582,21 @@ class ManagerAgent:
                             len(page_shas) == 1
                             and len(ctx.page_texts) == 1
                             and str(ctx.page_texts[0] or "").strip()
+                            and not self._has_unclosed_html_table(ctx.page_texts[0])
                             and len(ctx.canonical.get("rows") or []) >= 1
                             and float(ctx.canonical.get("invoiceTotal") or 0.0) > 0.0
                             and bool(audit.get("fully_balanced"))
                         ):
                             try:
-                                self._write_ocr_cache(page_shas[0], ctx.page_texts[0], "band_recovered", False, verified_balanced=True)
+                                _ori_rec0 = str(((pkt.get("prep_records") or [{}])[0] or {}).get("ori_label") or "")
+                                self._write_ocr_cache(
+                                    page_shas[0],
+                                    ctx.page_texts[0],
+                                    "band_recovered",
+                                    False,
+                                    verified_balanced=True,
+                                    ori_label=_ori_rec0,
+                                )
                             except Exception:
                                 pass
 
@@ -2154,12 +2291,29 @@ def serve_warm_daemon(
         manager.daemon_log_dir = manager.cache_dir / "logs"
     activity_lock = threading.Lock()
     last_activity = [time.monotonic()]
+    last_work_progress = [time.monotonic()]
     active_escalations = [0]
     stop_event = threading.Event()
 
     def touch() -> None:
         with activity_lock:
             last_activity[0] = time.monotonic()
+
+    def touch_work() -> None:
+        now_t = time.monotonic()
+        with activity_lock:
+            last_activity[0] = now_t
+            last_work_progress[0] = now_t
+        manager.tracker.touch_progress()
+
+    _prev_progress_cb = getattr(manager.tracker, "_progress_cb", None)
+
+    def _chained_progress_cb(iid: str, st: str, snap: Dict[str, Any]) -> None:
+        touch_work()
+        if callable(_prev_progress_cb):
+            _prev_progress_cb(iid, st, snap)
+
+    manager.tracker._progress_cb = _chained_progress_cb
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -2178,6 +2332,9 @@ def serve_warm_daemon(
                 if "invoiceId=" in self.path:
                     inv_id = self.path.split("invoiceId=", 1)[1].split("&", 1)[0]
                 snap = manager.tracker.snapshot(inv_id) if inv_id else {}
+                with activity_lock:
+                    local_idle = max(0.0, time.monotonic() - last_work_progress[0])
+                work_idle_sec = round(min(local_idle, manager.tracker.work_idle_sec()), 2)
                 body = json.dumps(
                     {
                         "stage": snap.get("stage", ""),
@@ -2186,6 +2343,8 @@ def serve_warm_daemon(
                         "completedAgents": snap.get("completedAgents", []),
                         "dispatchedCategories": snap.get("dispatchedCategories", []),
                         "stageChildAgents": snap.get("stageChildAgents", {}),
+                        "daemonWorkIdleSec": work_idle_sec,
+                        "pendingJobs": manager.pending_count(),
                     }
                 ).encode("utf-8")
                 self.send_response(200)

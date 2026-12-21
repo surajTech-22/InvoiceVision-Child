@@ -126,8 +126,16 @@ class InvoiceStageTracker:
         self._lock = threading.RLock()
         self._states: Dict[str, Dict[str, Any]] = {}
         self._progress_cb = progress_cb
+        self._last_progress_monotonic: float = time.monotonic()
+
+    def touch_progress(self) -> None:
+        self._last_progress_monotonic = time.monotonic()
+
+    def work_idle_sec(self) -> float:
+        return max(0.0, time.monotonic() - self._last_progress_monotonic)
 
     def register(self, invoice_id: str, label: str, source_paths: List[str]) -> None:
+        self._last_progress_monotonic = time.monotonic()
         with self._lock:
             self._states[invoice_id] = {
                 "invoiceId": invoice_id,
@@ -148,6 +156,7 @@ class InvoiceStageTracker:
             }
 
     def transition(self, invoice_id: str, stage: str, detail: Optional[Dict[str, Any]] = None) -> None:
+        self._last_progress_monotonic = time.monotonic()
         with self._lock:
             st = self._states.get(invoice_id)
             if not st:
@@ -197,6 +206,7 @@ class InvoiceStageTracker:
         status: str = "ok",
         detail: Optional[Dict[str, Any]] = None,
     ) -> None:
+        self._last_progress_monotonic = time.monotonic()
         with self._lock:
             st = self._states.get(invoice_id)
             if not st:

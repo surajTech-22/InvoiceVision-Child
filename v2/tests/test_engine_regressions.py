@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.28")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.29")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.28")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.29")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.28")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.29")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.28")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.29")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.28")
+                self.assertEqual(health["workerVersion"], "2.10.29")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.28")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.29")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -6562,6 +6562,109 @@ $\\text{Babla}$
 $\\text{25/12/36}$"""
         pc4 = parse_document_text_to_canonical(sparse_p2, known_client_gstin=CLIENT_GSTIN, direction_hint="Purchase")
         self.assertEqual(pc4["invoiceDate"], "", f"Far-future handwritten signature date must be rejected: {pc4['invoiceDate']}")
+
+    def test_v21029_remote_rapidocr_cache_orientation_and_band_guard(self) -> None:
+        """v2.10.29: band_recovered unclosed-table guard, oriLabel cache persistence, upright doc_index transform, and remote RapidOCR offload."""
+        import batch_manager
+        import json
+        import region_locator
+        import numpy as np
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 1. Unclosed <table> in band_recovered cache must be rejected; dangling tables closed before caching
+            self.assertTrue(batch_manager.ManagerAgent._has_unclosed_html_table("<table><tr><td>a</td></tr><table><tr><td>b</td></tr></table>"))
+            closed = batch_manager.ManagerAgent._close_dangling_html_tables("<table><tr><td>a</td></tr>")
+            self.assertFalse(batch_manager.ManagerAgent._has_unclosed_html_table(closed))
+
+            dummy_model = td_p / "LightOnOCR-2-1B-Q8_0.gguf"
+            dummy_model.write_bytes(b"0")
+            orch = batch_manager.ManagerAgent(
+                llama_server=td_p / "llama-server.exe",
+                lighton_model=dummy_model,
+                lighton_mmproj=td_p / "mmproj.gguf",
+                paddlex_cache=td_p / "pdx",
+                cache_dir=td_p / "cache",
+            )
+            try:
+                bad_sha = "a" * 64
+                bad_cp = orch._ocr_cache_path(bad_sha)
+                bad_cp.write_text(
+                    json.dumps({
+                        "sha256": bad_sha,
+                        "model": dummy_model.name,
+                        "text": "<table><tr><td>1</td></tr><table><tr><td>2</td></tr></table>",
+                        "finish_reason": "band_recovered",
+                        "truncated": False,
+                        "verifiedBalanced": True,
+                    }),
+                    encoding="utf-8",
+                )
+                self.assertIsNone(orch._read_ocr_cache(bad_sha), "Unclosed-table band_recovered cache entry must be ignored")
+
+                # 2. oriLabel persists on write and backfills on legacy entries
+                good_sha = "b" * 64
+                orch._write_ocr_cache(good_sha, "<table><tr><td>ok</td></tr></table>", "stop", False, ori_label="180")
+                got = orch._read_ocr_cache(good_sha)
+                self.assertIsNotNone(got)
+                self.assertEqual(got.get("oriLabel"), "180")
+
+                leg_sha = "c" * 64
+                orch._write_ocr_cache(leg_sha, "<table><tr><td>legacy</td></tr></table>", "stop", False)
+                self.assertNotIn("oriLabel", orch._read_ocr_cache(leg_sha))
+                orch._backfill_ocr_cache_ori_label(leg_sha, "180")
+                self.assertEqual(orch._read_ocr_cache(leg_sha).get("oriLabel"), "180")
+
+                # 3. apply_upright_rotation_to_doc_index_page flips boxes to upright frame and populates region_boxes cache
+                up_img = td_p / "upright.png"
+                import cv2
+                cv2.imwrite(str(up_img), np.full((120, 80, 3), 255, dtype=np.uint8))
+                doc_idx = {
+                    "pages": [{
+                        "pageIndex": 0,
+                        "imagePath": str(td_p / "raw.png"),
+                        "width": 80,
+                        "height": 120,
+                        "orient": "180",
+                        "lockedOrient": "180",
+                        "detectedOrientationDeg": 180,
+                        "rawBoxes": [{"x1": 0.8, "y1": 0.9, "x2": 0.9, "y2": 0.95, "text": "TOTAL"}],
+                        "readingBoxes": [{"u1": 0.1, "v1": 0.05, "u2": 0.2, "v2": 0.1, "uc": 0.15, "vc": 0.075, "text": "TOTAL"}],
+                    }],
+                    "wordBoxesByPage": {0: []},
+                    "orientationByPage": {0: 180},
+                }
+                region_locator.apply_upright_rotation_to_doc_index_page(doc_idx, 0, up_img, 80, 120, cache_dir=td_p / "cache")
+                self.assertEqual(doc_idx["pages"][0]["orient"], "0")
+                self.assertEqual(doc_idx["pages"][0]["rawBoxes"][0]["x1"], 0.1)
+                self.assertEqual(doc_idx["orientationByPage"][0], 0)
+                cached_box_files = list((td_p / "cache" / "region_boxes").glob("*.json"))
+                self.assertEqual(len(cached_box_files), 1)
+
+                # 4. _try_remote_rapidocr uses remote worker when rapidOcrReady=True and skips when False
+                fake_im = np.full((100, 100, 3), 255, dtype=np.uint8)
+                with mock.patch("hybrid_merger.get_remote_gpu_config", return_value={"url": "http://127.0.0.1:8081", "health": {"rapidOcrReady": False}}):
+                    self.assertIsNone(region_locator._try_remote_rapidocr(fake_im, cache_dir=td_p / "cache"))
+
+                class _FakeResp:
+                    status = 200
+                    def __enter__(self): return self
+                    def __exit__(self, *a): return False
+                    def read(self):
+                        return json.dumps({
+                            "ok": True, "w": 100, "h": 100, "orient": "0",
+                            "boxes": [{"x1": 0.1, "y1": 0.1, "x2": 0.4, "y2": 0.2, "text": "INVOICE"}],
+                        }).encode("utf-8")
+
+                with mock.patch("hybrid_merger.get_remote_gpu_config", return_value={"url": "http://127.0.0.1:8081", "health": {"rapidOcrReady": True}}), \
+                     mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+                    rem = region_locator._try_remote_rapidocr(fake_im, cache_dir=td_p / "cache", known_upright=True)
+                    self.assertIsNotNone(rem)
+                    self.assertEqual(rem[3], "0")
+                    self.assertEqual(rem[2][0]["text"], "INVOICE")
+            finally:
+                orch.shutdown()
 
 
 if __name__ == "__main__":

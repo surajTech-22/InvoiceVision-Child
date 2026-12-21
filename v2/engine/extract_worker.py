@@ -1107,6 +1107,7 @@ def main() -> int:
             while not http_done.wait(poll_interval):
                 sg = last_stage
                 daemon_stage_sec = 0.0
+                daemon_work_idle_sec: Optional[float] = None
                 prog_ok = False
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{port_num}/progress?invoiceId={job_id_unique}", timeout=2) as pr:
@@ -1114,6 +1115,8 @@ def main() -> int:
                             st = json.loads(pr.read().decode("utf-8"))
                             sg = str(st.get("stage") or "PROCESSING")
                             daemon_stage_sec = float(st.get("stageElapsedSec") or 0.0)
+                            if "daemonWorkIdleSec" in st and st.get("daemonWorkIdleSec") is not None:
+                                daemon_work_idle_sec = float(st.get("daemonWorkIdleSec") or 0.0)
                             prog_ok = True
                 except Exception:
                     prog_ok = False
@@ -1123,8 +1126,15 @@ def main() -> int:
                     if prep_qr_since is None:
                         prep_qr_since = now
                     local_prep_sec = now - prep_qr_since
-                    if max(local_prep_sec, daemon_stage_sec) >= prep_stall_sec:
-                        emit_progress(args.progress, 24, "Warm daemon stalled in PREP_QR (>60s) — auto-bypassing with OpenCV P2 fast recovery...")
+                    hard_prep_cap = max(360.0, prep_stall_sec * 3.0)
+                    daemon_busy_making_progress = (
+                        prog_ok
+                        and daemon_work_idle_sec is not None
+                        and daemon_work_idle_sec < prep_stall_sec
+                        and local_prep_sec < hard_prep_cap
+                    )
+                    if max(local_prep_sec, daemon_stage_sec) >= prep_stall_sec and not daemon_busy_making_progress:
+                        emit_progress(args.progress, 24, "Warm daemon stalled in PREP_QR — auto-bypassing with OpenCV P2 fast recovery...")
                         try:
                             daemon_info_file.unlink(missing_ok=True)
                         except Exception:

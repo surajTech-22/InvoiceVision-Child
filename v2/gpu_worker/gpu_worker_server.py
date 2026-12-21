@@ -15,12 +15,14 @@ Designed for 6 GB VRAM / 8 GB RAM laptops (e.g. RTX 3050 Laptop GPU):
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import ctypes
 import http.client
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -32,11 +34,226 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.28"
+WORKER_VERSION = "2.10.29"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
+
+_RAPID_WORKER_LOCK = threading.Lock()
+_RAPID_WORKER_INIT_LOCK = threading.Lock()
+_RAPID_WORKER_TRIED = False
+_RAPID_WORKER_INST: Any = None
+_RAPID_WORKER_AVAIL: Optional[bool] = None
+_RAPID_WORKER_ORIENT_KEYWORDS = (
+    "invoice", "gst", "tax", "total", "amount", "hsn", "date", "cgst", "sgst", "igst",
+    "bill", "mrp", "qty", "rate", "rupees", "net", "payable", "pan", "irn", "credit",
+    "discount", "taxable", "particulars", "buyer", "seller", "supplier",
+)
+_RAPID_WORKER_HDR_TOKS = ("taxinvoice", "invoiceno", "billno", "gstin", "supplier", "registeredname", "buyer", "irn")
+_RAPID_WORKER_FTR_TOKS = ("amountinwords", "rupees", "netpayable", "grandtotal", "authorised", "authorized", "signature", "terms")
+
+
+def _is_worker_rapid_ocr_available() -> bool:
+    global _RAPID_WORKER_AVAIL
+    if _RAPID_WORKER_AVAIL is not None:
+        return bool(_RAPID_WORKER_AVAIL)
+    try:
+        import importlib.util
+
+        has_cv2 = importlib.util.find_spec("cv2") is not None
+        has_np = importlib.util.find_spec("numpy") is not None
+        has_rapid = importlib.util.find_spec("rapidocr_onnxruntime") is not None
+        _RAPID_WORKER_AVAIL = bool(has_cv2 and has_np and has_rapid)
+    except Exception:
+        _RAPID_WORKER_AVAIL = False
+    return bool(_RAPID_WORKER_AVAIL)
+
+
+def _get_worker_rapid_ocr() -> Any:
+    global _RAPID_WORKER_TRIED, _RAPID_WORKER_INST, _RAPID_WORKER_AVAIL
+    if not _RAPID_WORKER_TRIED:
+        with _RAPID_WORKER_INIT_LOCK:
+            if not _RAPID_WORKER_TRIED:
+                _RAPID_WORKER_TRIED = True
+                try:
+                    from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+                    threads = min(6, max(2, (os.cpu_count() or 8) // 2))
+                    try:
+                        _RAPID_WORKER_INST = RapidOCR(use_cls=False, intra_op_num_threads=threads, inter_op_num_threads=1)
+                    except TypeError:
+                        _RAPID_WORKER_INST = RapidOCR()
+                    _RAPID_WORKER_AVAIL = True
+                except Exception:
+                    _RAPID_WORKER_INST = None
+                    _RAPID_WORKER_AVAIL = False
+    return _RAPID_WORKER_INST
+
+
+def _score_worker_rapid_boxes(boxes: List[Dict[str, Any]]) -> Tuple[Tuple[int, int, int, int, int, int], int, int, int, float]:
+    if not boxes:
+        return (0, 0, 0, 0, 0, 0), 0, 0, 0, 0.0
+    joined = " ".join(str(b.get("text") or "").lower() for b in boxes)
+    kw_hits = sum(1 for k in _RAPID_WORKER_ORIENT_KEYWORDS if k in joined)
+    readable = 0
+    horiz = 0
+    hy: List[float] = []
+    fy: List[float] = []
+    for b in boxes:
+        txt = str(b.get("text") or "")
+        alnum = re.sub(r"[^A-Za-z0-9]", "", txt)
+        if len(alnum) >= 3 and (len(re.findall(r"[A-Za-z]", txt)) >= 2 or re.search(r"\d+\.\d{2}", txt)):
+            readable += 1
+        if (float(b["x2"]) - float(b["x1"])) > (float(b["y2"]) - float(b["y1"])) * 1.1:
+            horiz += 1
+        tn = alnum.lower()
+        cy = 0.5 * (float(b["y1"]) + float(b["y2"]))
+        is_h = any(t in tn for t in _RAPID_WORKER_HDR_TOKS)
+        is_f = any(t in tn for t in _RAPID_WORKER_FTR_TOKS)
+        if is_h and not is_f:
+            hy.append(cy)
+        elif is_f and not is_h:
+            fy.append(cy)
+    horiz_ratio = float(horiz) / float(max(1, len(boxes)))
+    upright_bonus = 0
+    if hy and fy:
+        hm, fm = sum(hy) / len(hy), sum(fy) / len(fy)
+        if hm < fm - 0.08:
+            upright_bonus = 3
+        elif hm > fm + 0.08:
+            upright_bonus = -3
+    elif hy:
+        upright_bonus = 1 if (sum(hy) / len(hy)) < 0.45 else -1
+    elif fy:
+        upright_bonus = 1 if (sum(fy) / len(fy)) > 0.55 else -1
+    score = (
+        1 if kw_hits >= 2 else 0,
+        upright_bonus if kw_hits >= 2 else 0,
+        1 if horiz_ratio >= 0.55 else 0,
+        kw_hits,
+        readable,
+        len(boxes),
+    )
+    return score, kw_hits, readable, upright_bonus, horiz_ratio
+
+
+def _worker_reading_box_to_image(u1: float, v1: float, u2: float, v2: float, orient: str) -> Tuple[float, float, float, float]:
+    if orient == "90_cw":
+        x1, y1, x2, y2 = 1.0 - v2, u1, 1.0 - v1, u2
+    elif orient == "90_ccw":
+        x1, y1, x2, y2 = v1, 1.0 - u2, v2, 1.0 - u1
+    elif orient == "180":
+        x1, y1, x2, y2 = 1.0 - u2, 1.0 - v2, 1.0 - u1, 1.0 - v1
+    else:
+        x1, y1, x2, y2 = u1, v1, u2, v2
+    x1 = round(max(0.0, min(1.0, x1)), 4)
+    y1 = round(max(0.0, min(1.0, y1)), 4)
+    x2 = round(max(x1, min(1.0, x2)), 4)
+    y2 = round(max(y1, min(1.0, y2)), 4)
+    return (x1, y1, x2, y2)
+
+
+def _run_worker_rapid_boxes(im_bgr: Any, max_dim_limit: int = 1600) -> List[Dict[str, Any]]:
+    import cv2  # type: ignore
+
+    ocr = _get_worker_rapid_ocr()
+    boxes_out: List[Dict[str, Any]] = []
+    if ocr is None or im_bgr is None or getattr(im_bgr, "size", 0) == 0:
+        return boxes_out
+    ih, iw = im_bgr.shape[:2]
+    det_img = im_bgr
+    limit = max(480, int(max_dim_limit or 1600))
+    if max(ih, iw) > limit:
+        scale = float(limit) / float(max(ih, iw))
+        det_img = cv2.resize(im_bgr, (max(1, int(iw * scale)), max(1, int(ih * scale))), interpolation=cv2.INTER_AREA)
+    with _RAPID_WORKER_LOCK:
+        res, _ = ocr(det_img)
+    if res:
+        dh, dw = det_img.shape[:2]
+        for item in res:
+            if not item or len(item) < 2:
+                continue
+            poly, txt = item[0], str(item[1] or "").strip()
+            if not txt or not poly:
+                continue
+            xs = [float(pt[0]) / max(1, dw) for pt in poly]
+            ys = [float(pt[1]) / max(1, dh) for pt in poly]
+            boxes_out.append({
+                "x1": round(max(0.0, min(xs)), 4),
+                "y1": round(max(0.0, min(ys)), 4),
+                "x2": round(min(1.0, max(xs)), 4),
+                "y2": round(min(1.0, max(ys)), 4),
+                "text": txt,
+            })
+    return boxes_out
+
+
+def _detect_worker_rapid_boxes_with_orient(
+    img_bytes: bytes,
+    *,
+    known_upright: bool = False,
+    max_dim_limit: int = 1600,
+) -> Dict[str, Any]:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    t0 = time.perf_counter()
+    arr = np.frombuffer(img_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        return {"ok": False, "error": "invalid_image"}
+    h, w = img.shape[:2]
+    b0 = _run_worker_rapid_boxes(img, max_dim_limit=max_dim_limit)
+    sc0, kw0, read0, up0, hr0 = _score_worker_rapid_boxes(b0)
+    best_orient = "0"
+    best_boxes = b0
+    best_score = sc0
+
+    skip_rot_probe = bool(
+        (kw0 >= 3 and read0 >= 20 and up0 >= 0 and hr0 >= 0.55)
+        or (known_upright and up0 >= 0 and (kw0 >= 2 or (read0 >= 8 and hr0 >= 0.45)))
+    )
+    if not skip_rot_probe:
+        cand_list = (
+            (("90_ccw", cv2.ROTATE_90_CLOCKWISE), ("90_cw", cv2.ROTATE_90_COUNTERCLOCKWISE), ("180", cv2.ROTATE_180))
+            if w > h
+            else (("180", cv2.ROTATE_180), ("90_ccw", cv2.ROTATE_90_CLOCKWISE), ("90_cw", cv2.ROTATE_90_COUNTERCLOCKWISE))
+        )
+        best_rot_im = None
+        use_fast_probe = max(h, w) > 1050
+        for cand_orient, rot_code in cand_list:
+            rot_im = cv2.rotate(img, rot_code)
+            bc = _run_worker_rapid_boxes(rot_im, max_dim_limit=960) if use_fast_probe else _run_worker_rapid_boxes(rot_im, max_dim_limit=max_dim_limit)
+            scc, kwc, readc, upc, hrc = _score_worker_rapid_boxes(bc)
+            if scc > best_score:
+                best_score = scc
+                best_orient = cand_orient
+                best_boxes = bc
+                best_rot_im = rot_im
+            if kwc >= 3 and readc >= 20 and upc >= 1 and hrc >= 0.60:
+                break
+        if best_rot_im is not None and use_fast_probe:
+            full_bc = _run_worker_rapid_boxes(best_rot_im, max_dim_limit=max_dim_limit)
+            if full_bc:
+                best_boxes = full_bc
+
+    if best_orient != "0" and best_boxes:
+        boxes_out = []
+        for b in best_boxes:
+            x1, y1, x2, y2 = _worker_reading_box_to_image(float(b["x1"]), float(b["y1"]), float(b["x2"]), float(b["y2"]), best_orient)
+            boxes_out.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "text": b["text"]})
+    else:
+        boxes_out = best_boxes
+
+    return {
+        "ok": True,
+        "w": int(w),
+        "h": int(h),
+        "orient": best_orient,
+        "boxes": boxes_out,
+        "elapsedMs": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
 
 
 def _detect_no_mmap_args(llama_server_path: str) -> list[str]:
@@ -780,6 +997,7 @@ class SingleSlotGpuSupervisor:
                 "bankOcrParallelSlots": int(self.bank_ocr_parallel_slots),
                 "bankOcrContextTokens": int(self._resolve_bank_ocr_ctx()),
                 "supportedRoles": ["ocr", "table_helper", "qwen", "bank_ocr"],
+                "rapidOcrReady": _is_worker_rapid_ocr_available(),
                 "llamaServerFound": Path(self.args.llama_server).is_file(),
                 "schedulerMode": "role_grouped",
             }
@@ -1097,6 +1315,32 @@ def create_handler_class(
 
                         threading.Thread(target=_bg_warm, daemon=True, name=f"warmup-{norm_r}").start()
                     self._send_json(202, {"ok": True, "warming": True, "role": norm_r})
+                return
+            if path_only == "/v1/rapidocr/boxes":
+                if not self._check_auth():
+                    return
+                if not _is_worker_rapid_ocr_available():
+                    self._send_json(503, {"ok": False, "error": "rapidocr_not_installed"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    req_json = json.loads(raw.decode("utf-8"))
+                    b64 = str((req_json or {}).get("imageBase64") or "").strip()
+                    if not b64:
+                        self._send_json(400, {"ok": False, "error": "missing_imageBase64"})
+                        return
+                    img_bytes = base64.b64decode(b64)
+                    known_up = bool((req_json or {}).get("knownUpright"))
+                    max_dim = int((req_json or {}).get("maxDimLimit") or 1600)
+                    res = _detect_worker_rapid_boxes_with_orient(
+                        img_bytes,
+                        known_upright=known_up,
+                        max_dim_limit=max_dim,
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                except Exception as rex:
+                    self._send_json(500, {"ok": False, "error": str(rex)})
                 return
             is_bank_ocr_route = path_only in ("/bank-ocr/v1/chat/completions", "/v1/bank-ocr/chat/completions")
             if not is_bank_ocr_route and path_only != "/v1/chat/completions":

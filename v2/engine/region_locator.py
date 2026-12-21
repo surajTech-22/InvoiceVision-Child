@@ -2,10 +2,13 @@
 """Orientation-aware bounding-box locator & real provenance tracker for invoice agents."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import os
 import re
 import threading
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -121,7 +124,8 @@ def _get_rapid_ocr() -> Any:
                     from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
                     try:
-                        _RAPID_OCR_SINGLETON = RapidOCR(use_cls=False, intra_op_num_threads=4, inter_op_num_threads=1)
+                        _threads = min(4, max(2, (os.cpu_count() or 4) // 2))
+                        _RAPID_OCR_SINGLETON = RapidOCR(use_cls=False, intra_op_num_threads=_threads, inter_op_num_threads=1)
                     except TypeError:
                         _RAPID_OCR_SINGLETON = RapidOCR()
                 except Exception:
@@ -237,12 +241,81 @@ def _score_rapid_boxes(boxes: List[Dict[str, Any]]) -> Tuple[Tuple[int, int, int
     return score, kw_hits, readable, upright_bonus, horiz_ratio
 
 
+def _try_remote_rapidocr(
+    img_bgr: Any,
+    cache_dir: Optional[Path] = None,
+    *,
+    known_upright: bool = False,
+    max_dim_limit: int = 1600,
+) -> Optional[Tuple[int, int, List[Dict[str, Any]], str]]:
+    """Offload RapidOCR zone-box detection to the connected LAN GPU worker when it advertises rapidOcrReady."""
+    if img_bgr is None or getattr(img_bgr, "size", 0) == 0:
+        return None
+    try:
+        from hybrid_merger import get_remote_gpu_config
+
+        rcfg = get_remote_gpu_config(cache_dir)
+    except Exception:
+        rcfg = None
+    if not rcfg:
+        return None
+    health = rcfg.get("health") or {}
+    if not bool(health.get("rapidOcrReady")):
+        return None
+    url = str(rcfg.get("url") or "").rstrip("/")
+    if not url:
+        return None
+    try:
+        oh, ow = img_bgr.shape[:2]
+        send_img = img_bgr
+        limit = max(640, int(max_dim_limit or 1600))
+        if max(oh, ow) > limit:
+            scale = float(limit) / float(max(oh, ow))
+            send_img = cv2.resize(
+                img_bgr,
+                (max(1, int(ow * scale)), max(1, int(oh * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok_enc, enc_buf = cv2.imencode(".jpg", send_img, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        if not ok_enc:
+            return None
+        payload = json.dumps(
+            {
+                "imageBase64": base64.b64encode(enc_buf.tobytes()).decode("ascii"),
+                "knownUpright": bool(known_upright),
+                "maxDimLimit": limit,
+            }
+        ).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        api_key = str(rcfg.get("apiKey") or "").strip()
+        if api_key:
+            headers["X-API-Key"] = api_key
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(f"{url}/v1/rapidocr/boxes", data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=45.0) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+        if not data.get("ok"):
+            return None
+        boxes = list(data.get("boxes") or [])
+        orient = str(data.get("orient") or "0")
+        if orient not in ("0", "90_cw", "90_ccw", "180"):
+            orient = "0"
+        if not boxes:
+            return None
+        return ow, oh, boxes, orient
+    except Exception:
+        return None
+
+
 def _detect_word_boxes_with_orient(
     img_path: Path,
     cache_dir: Optional[Path] = None,
     bypass_cache: bool = False,
+    known_upright: bool = False,
 ) -> Tuple[int, int, List[Dict[str, Any]], str]:
-    """Run orientation-aware RapidOCR box detection on CPU with v2 on-disk SHA-256 JSON cache."""
+    """Run orientation-aware RapidOCR box detection (remote LAN GPU worker first, else local CPU) with v2 SHA-256 cache."""
     img = cv2.imread(str(img_path))
     if img is None or img.size == 0:
         return 0, 0, [], "0"
@@ -266,13 +339,30 @@ def _detect_word_boxes_with_orient(
         except Exception:
             cache_file = None
 
+    remote_res = _try_remote_rapidocr(img, cache_dir=cache_dir, known_upright=known_upright)
+    if remote_res is not None:
+        rw, rh, boxes_out, best_orient = remote_res
+        if cache_file is not None and boxes_out:
+            try:
+                cache_file.write_text(
+                    json.dumps({"v": 2, "w": rw, "h": rh, "orient": best_orient, "boxes": boxes_out}),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+        return rw, rh, boxes_out, best_orient
+
     b0 = _run_rapid_boxes(img)
     sc0, kw0, read0, up0, hr0 = _score_rapid_boxes(b0)
     best_orient = "0"
     best_boxes = b0
     best_score = sc0
 
-    if not (kw0 >= 3 and read0 >= 20 and up0 >= 0 and hr0 >= 0.55):
+    skip_rot_probe = bool(
+        (kw0 >= 3 and read0 >= 20 and up0 >= 0 and hr0 >= 0.55)
+        or (known_upright and up0 >= 0 and (kw0 >= 2 or (read0 >= 8 and hr0 >= 0.45)))
+    )
+    if not skip_rot_probe:
         cand_list = (
             (("90_ccw", cv2.ROTATE_90_CLOCKWISE), ("90_cw", cv2.ROTATE_90_COUNTERCLOCKWISE), ("180", cv2.ROTATE_180))
             if w > h
@@ -1381,6 +1471,7 @@ def build_document_line_index(
     *,
     cache_dir: Optional[Path] = None,
     bypass_cache: bool = False,
+    known_upright_pages: Optional[List[bool]] = None,
 ) -> Dict[str, Any]:
     """Scan all pages once with RapidOCR (cached unless bypass_cache=True) and build orientation-aware multi-page line/table index."""
     canon = canonical or {}
@@ -1393,9 +1484,15 @@ def build_document_line_index(
         p_path = Path(raw_p) if raw_p else None
         raw_boxes: List[Dict[str, Any]] = []
         img_w, img_h, det_orient = 0, 0, "0"
+        is_known_up = bool(known_upright_pages[p_idx]) if (known_upright_pages and p_idx < len(known_upright_pages)) else False
         if p_path is not None and p_path.is_file():
             if getattr(_detect_word_boxes, "_is_default_detect_word_boxes", False):
-                img_w, img_h, raw_boxes, det_orient = _detect_word_boxes_with_orient(p_path, cache_dir=cache_dir, bypass_cache=bypass_cache)
+                img_w, img_h, raw_boxes, det_orient = _detect_word_boxes_with_orient(
+                    p_path,
+                    cache_dir=cache_dir,
+                    bypass_cache=bypass_cache,
+                    known_upright=is_known_up,
+                )
             else:
                 img_w, img_h, raw_boxes = _detect_word_boxes(p_path, cache_dir=cache_dir)
         orient = det_orient if det_orient != "0" else _detect_reading_orientation(raw_boxes, canon)
@@ -1432,6 +1529,56 @@ def build_document_line_index(
         "wordBoxesByPage": word_boxes_by_page,
         "orientationByPage": orientation_by_page,
     }
+
+
+def apply_upright_rotation_to_doc_index_page(
+    doc_index: Dict[str, Any],
+    page_idx: int,
+    new_img_path: Path,
+    new_w: int,
+    new_h: int,
+    *,
+    cache_dir: Optional[Path] = None,
+) -> None:
+    """Re-express an indexed rotated page in its freshly rotated upright image frame (0 extra RapidOCR calls)."""
+    pages = doc_index.get("pages") or []
+    if page_idx < 0 or page_idx >= len(pages):
+        return
+    pg = pages[page_idx]
+    r_boxes = pg.get("readingBoxes") or []
+    upright_boxes: List[Dict[str, Any]] = [
+        {
+            "x1": round(max(0.0, min(1.0, float(rb["u1"]))), 4),
+            "y1": round(max(0.0, min(1.0, float(rb["v1"]))), 4),
+            "x2": round(max(0.0, min(1.0, float(rb["u2"]))), 4),
+            "y2": round(max(0.0, min(1.0, float(rb["v2"]))), 4),
+            "text": str(rb.get("text") or ""),
+        }
+        for rb in r_boxes
+        if str(rb.get("text") or "").strip()
+    ]
+    pg["imagePath"] = str(new_img_path)
+    pg["width"] = int(new_w)
+    pg["height"] = int(new_h)
+    pg["orient"] = "0"
+    pg["lockedOrient"] = ""
+    pg["detectedOrientationDeg"] = 0
+    pg["rawBoxes"] = upright_boxes
+    if isinstance(doc_index.get("wordBoxesByPage"), dict):
+        doc_index["wordBoxesByPage"][page_idx] = upright_boxes
+    if isinstance(doc_index.get("orientationByPage"), dict):
+        doc_index["orientationByPage"][page_idx] = 0
+    if cache_dir is not None and upright_boxes and new_img_path.is_file():
+        try:
+            box_cache = Path(cache_dir) / "region_boxes"
+            box_cache.mkdir(parents=True, exist_ok=True)
+            cf = box_cache / f"{_sha256_file(new_img_path)}.json"
+            cf.write_text(
+                json.dumps({"v": 2, "w": int(new_w), "h": int(new_h), "orient": "0", "boxes": upright_boxes}),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
 
 
 def _reorient_document_index(doc_index: Dict[str, Any], canonical: Dict[str, Any]) -> List[Dict[str, Any]]:
