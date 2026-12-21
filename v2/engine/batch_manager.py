@@ -1690,6 +1690,26 @@ class ManagerAgent:
                 "stageHistory": snap.get("stageHistory", []),
             }
 
+            sep_info = detect_separate_invoices_across_pages(
+                pkt.get("page_texts") or [],
+                known_client_gstin=job.client_gstin,
+                direction_hint=job.direction,
+                known_client_name=job.client_name,
+            )
+            separate_detected = bool(sep_info.get("detected"))
+            if separate_detected:
+                sep_summary = str(sep_info.get("summary") or "multiple standalone invoices")
+                sep_msg = (
+                    f"SEPARATE_INVOICES_MERGED: {sep_summary} are separate standalone invoices "
+                    "merged in one scan — unlink/split required."
+                )
+                b_issues = list(audit.get("blocking_issues") or [])
+                if sep_msg not in b_issues:
+                    b_issues.insert(0, sep_msg)
+                audit["blocking_issues"] = b_issues
+                audit["fully_balanced"] = False
+                audit["separate_invoices_detected"] = True
+
             payload = {
                 "schema": "AAH-INVOICEVISION-WORKER-V1",
                 "engineUsed": engine_tag,
@@ -1705,6 +1725,9 @@ class ManagerAgent:
                 "rawOcrText": ctx.raw_ocr_text,
                 "rawTablesHtml": raw_tables,
                 "agentPipelineTrace": trace,
+                "separateInvoicesDetected": separate_detected,
+                "separateInvoiceSummary": str(sep_info.get("summary") or "") if separate_detected else "",
+                "separateInvoicePages": sep_info.get("pages") if separate_detected else [],
             }
 
             work_dir = Path(job.work_dir)
@@ -1712,7 +1735,8 @@ class ManagerAgent:
             cur_audit = payload.get("audit") or {}
             doc_idx = pkt.get("document_index") or {}
             if (
-                job.mode in ("auto", "hybrid")
+                not separate_detected
+                and job.mode in ("auto", "hybrid")
                 and not pkt.get("table_analyzer_ran")
                 and str(ctx.raw_ocr_text or "").strip()
                 and not is_partial_continuation_payload(payload)
@@ -1744,7 +1768,8 @@ class ManagerAgent:
             eff_text_model = job.text_model or self.default_text_model
             eff_qwen_mmproj = job.qwen_mmproj or self.qwen_mmproj
             if (
-                eff_text_model is not None
+                not separate_detected
+                and eff_text_model is not None
                 and eff_text_model.is_file()
                 and str(ctx.raw_ocr_text or "").strip()
                 and not is_partial_continuation_payload(payload)
@@ -1906,6 +1931,162 @@ class ManagerAgent:
             if pkt is None:
                 break
             self._handoff_pool.submit(self._handoff_one_job, pkt)
+
+
+def detect_separate_invoices_across_pages(
+    page_texts: Sequence[str],
+    known_client_gstin: str = "",
+    direction_hint: str = "Auto",
+    known_client_name: str = "",
+) -> Dict[str, Any]:
+    """Detect when a multi-page submission actually contains 2+ separate standalone invoices.
+
+    Prevents merging consecutive bills from the same supplier (e.g. Inv 66420 on 20-11-2026 and
+    Inv 65420 on 17-11-2026) and allows AAH to automatically unlink them back into individual scans.
+    Never triggers on genuine multi-page continuations that share invoice identity or carry page markers
+    without distinct IRNs / seller GSTINs.
+    """
+    pages = [str(p or "").strip() for p in (page_texts or [])]
+    if len(pages) < 2:
+        return {"detected": False, "reasons": [], "summary": "", "pages": []}
+
+    _re_irn = re.compile(r"(?:\bIRN\b[^0-9A-Za-z]{0,12})?([0-9a-fA-F]{64})\b")
+    _re_page_m = re.compile(r"\bPage(?:\s*No\.?)?\s*[:\-]?\s*(\d{1,2})\s*(?:of|/)\s*(\d{1,2})\b", re.IGNORECASE)
+    _re_cont = re.compile(r"\b(?:carry\s*forward|carried\s*forward|brought\s*forward|c/f|b/f|continued\s+(?:on|from)|to\s+be\s+continued|contd\.?)\b", re.IGNORECASE)
+    _re_sl2 = re.compile(r"<tbody[^>]*>\s*<tr[^>]*>\s*<td[^>]*>\s*(\d{1,3})\s*\.?\s*</td>", re.IGNORECASE)
+
+    def _norm_inv(s: str) -> str:
+        return "".join(ch.upper() for ch in str(s or "") if ch.isalnum())
+
+    def _norm_gstin(s: str) -> str:
+        g = "".join(ch.upper() for ch in str(s or "") if ch.isalnum())
+        return g if len(g) == 15 else ""
+
+    page_infos: List[Dict[str, Any]] = []
+    any_multi_page_marker = False
+    for idx, pt in enumerate(pages, 1):
+        if not pt:
+            page_infos.append({"page": idx, "empty": True})
+            continue
+        try:
+            pc = parse_document_text_to_canonical(
+                pt,
+                known_client_gstin=known_client_gstin,
+                direction_hint=direction_hint,
+                known_client_name=known_client_name,
+            )
+        except Exception:
+            pc = {}
+        inv_raw = str(pc.get("invoiceNumber") or "").strip()
+        inv_norm = _norm_inv(inv_raw)
+        inv_date = str(pc.get("invoiceDate") or "").strip()
+        irn = str(pc.get("irn") or "").strip().lower()
+        if len(irn) != 64:
+            m_irn = _re_irn.search(pt)
+            if m_irn:
+                irn = m_irn.group(1).lower()
+            else:
+                irn = ""
+        seller_gstin = _norm_gstin((pc.get("seller") or {}).get("gstin") or "")
+        taxable = float(pc.get("taxableTotal") or 0.0)
+        tax = (
+            float(pc.get("cgstTotal") or 0.0)
+            + float(pc.get("sgstTotal") or 0.0)
+            + float(pc.get("igstTotal") or 0.0)
+            + float(pc.get("cessTotal") or 0.0)
+        )
+        cn = abs(float(pc.get("creditNoteTotal") or 0.0))
+        ptd = abs(float(pc.get("postTaxDiscountTotal") or 0.0))
+        ro = float(pc.get("roundOff") or 0.0)
+        total = float(pc.get("invoiceTotal") or 0.0)
+
+        has_pm = False
+        for m_pm in _re_page_m.finditer(pt):
+            try:
+                if int(m_pm.group(2)) > 1:
+                    has_pm = True
+                    break
+            except Exception:
+                pass
+        if not has_pm and _re_cont.search(pt):
+            has_pm = True
+        if not has_pm and idx > 1:
+            m_sl = _re_sl2.search(pt)
+            if m_sl:
+                try:
+                    if 2 <= int(m_sl.group(1)) <= 500:
+                        has_pm = True
+                except Exception:
+                    pass
+        if has_pm:
+            any_multi_page_marker = True
+
+        standalone_balanced = (
+            not has_pm
+            and total > 0.0
+            and taxable > 0.0
+            and abs((taxable + tax - cn - ptd + ro) - total) <= 2.5
+        )
+        page_infos.append(
+            {
+                "page": idx,
+                "invoiceNumber": inv_raw,
+                "normInvoiceNumber": inv_norm,
+                "invoiceDate": inv_date,
+                "irn": irn,
+                "sellerGstin": seller_gstin,
+                "taxableTotal": round(taxable, 2),
+                "invoiceTotal": round(total, 2),
+                "hasMultiPageMarker": has_pm,
+                "standaloneBalanced": standalone_balanced,
+            }
+        )
+
+    reasons: List[str] = []
+    for i in range(len(page_infos)):
+        a = page_infos[i]
+        if a.get("empty"):
+            continue
+        for j in range(i + 1, len(page_infos)):
+            b = page_infos[j]
+            if b.get("empty"):
+                continue
+            if len(a.get("irn") or "") == 64 and len(b.get("irn") or "") == 64 and a["irn"] != b["irn"]:
+                reasons.append("distinct_irn")
+            if a.get("sellerGstin") and b.get("sellerGstin") and a["sellerGstin"] != b["sellerGstin"]:
+                reasons.append("distinct_seller_gstin")
+            if not any_multi_page_marker:
+                na, nb = a.get("normInvoiceNumber") or "", b.get("normInvoiceNumber") or ""
+                if len(na) >= 2 and len(nb) >= 2 and na != nb:
+                    da, db = a.get("invoiceDate") or "", b.get("invoiceDate") or ""
+                    if da and db and da != db:
+                        reasons.append("distinct_invoice_number_and_date")
+                    if (
+                        a.get("standaloneBalanced")
+                        and b.get("standaloneBalanced")
+                        and abs(float(a.get("invoiceTotal") or 0.0) - float(b.get("invoiceTotal") or 0.0)) > 1.0
+                    ):
+                        reasons.append("distinct_standalone_balanced_totals")
+
+    uniq_reasons = sorted(set(reasons))
+    if not uniq_reasons:
+        return {"detected": False, "reasons": [], "summary": "", "pages": page_infos}
+
+    parts: List[str] = []
+    for p in page_infos:
+        if p.get("empty"):
+            continue
+        inv_lbl = p.get("invoiceNumber") or "?"
+        dt_lbl = p.get("invoiceDate") or "?"
+        tot_lbl = f"{float(p.get('invoiceTotal') or 0.0):.2f}"
+        parts.append(f"Page {p['page']} (Inv {inv_lbl}, {dt_lbl}, {tot_lbl})")
+    summary = " and ".join(parts)
+    return {
+        "detected": True,
+        "reasons": uniq_reasons,
+        "summary": summary,
+        "pages": page_infos,
+    }
 
 
 def run_batch_jobs(

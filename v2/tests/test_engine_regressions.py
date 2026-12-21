@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.26")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.27")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.26")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.27")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.26")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.27")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.26")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.27")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.26")
+                self.assertEqual(health["workerVersion"], "2.10.27")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.26")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.27")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -6416,6 +6416,62 @@ In Words: TWO HUNDRED RUPEES ONLY
         aud = gst_math.audit_invoice_math(bad_ptd)
         self.assertFalse(aud["grand_balanced"])
         self.assertTrue(any("PostTaxDiscount" in m for m in aud["blocking_issues"]))
+
+    def test_v21027_separate_invoices_merged_detection_and_genuine_multipage_preserved(self):
+        from batch_manager import detect_separate_invoices_across_pages
+
+        p1 = """TAX INVOICE
+GANGANANDHI OIL TRADERS
+GSTIN : 29AAMFG4322R1ZQ
+IRN : 4dac0b037b7f84952004c33c1d1a1609ff76af3d09300fe59f3007ed2886c280
+Buyer : BALAJI TRADING CO
+Party GSTIN : 29ABZPB5530G1ZE
+Invoice No : 66420
+Dated : 20/11/2026
+<table><thead><tr><th>Sl.</th><th>Particulars</th><th>HSN/SAC</th><th>GST%</th><th>Quantity</th><th>Rate</th><th>Amount</th></tr></thead><tbody><tr><td>1</td><td>SUNPURE SF 15 LTR/TIN</td><td>15121910</td><td>5</td><td>15 Nos</td><td>2304.76</td><td>34571.43</td></tr><tr><td>2</td><td>ANAND GG OIL</td><td>15155091</td><td>5</td><td>50 NOS</td><td>587.14</td><td>29357.15</td></tr></tbody></table>
+Total 63,928.58
+Add : CGST 1,598.21
+Add : SGST 1,598.21
+Bill Amount 67,125.00"""
+        p2 = """TAX INVOICE
+GANGANANDHI OIL TRADERS
+GSTIN : 29AAMFG4322R1ZQ
+IRN : 6baab44ef48ac366ae97816c53eb8dcff337d5d38901230879f795544ce01a18
+Buyer : BALAJI TRADING CO
+Party GSTIN : 29ABZPB5530G1ZE
+Invoice No : 65420
+Dated : 17/11/2026
+<table><thead><tr><th>Sl.</th><th>Particulars</th><th>HSN/SAC</th><th>GST%</th><th>Quantity</th><th>Rate</th><th>Amount</th></tr></thead><tbody><tr><td>1</td><td>RUCHI GOLD PALM OIL</td><td>15119020</td><td>5</td><td>200 PAC</td><td>411.38</td><td>82276.20</td></tr></tbody></table>
+Total 82,276.20
+Add : CGST 2,056.90
+Add : SGST 2,056.90
+Bill Amount 86,390.00"""
+        res = detect_separate_invoices_across_pages([p1, p2], known_client_gstin="29ABZPB5530G1ZE")
+        self.assertTrue(res["detected"], f"Expected separate invoices to be detected: {res}")
+        self.assertIn("distinct_irn", res["reasons"])
+        self.assertIn("distinct_invoice_number_and_date", res["reasons"])
+        self.assertIn("66420", res["summary"])
+        self.assertIn("65420", res["summary"])
+
+        # Genuine 2-page continuation MUST NOT trigger
+        mp1 = """TAX INVOICE
+ANVI MARKETING
+GSTIN : 29COJPP4766B1ZL
+Invoice No : SR4A513828
+Invoice Date : 16.11.2026
+Page 1 of 2
+<table><thead><tr><th>Sr</th><th>SKU</th><th>Taxable</th><th>CGST</th><th>SGST</th></tr></thead><tbody><tr><td>1</td><td>ITEM A</td><td>5546.24</td><td>138.66</td><td>138.66</td></tr></tbody></table>"""
+        mp2 = """TAX INVOICE
+ANVI MARKETING
+GSTIN : 29COJPP4766B1ZL
+Invoice No : SR4A513828
+Invoice Date : 16.11.2026
+Page 2 of 2
+Net Amount 5823.56
+Round Off 0.44
+Net Amount Payable 5824.00"""
+        res_mp = detect_separate_invoices_across_pages([mp1, mp2], known_client_gstin="29ABZPB5530G1ZE")
+        self.assertFalse(res_mp["detected"], f"Genuine 2-page continuation must NOT be flagged as separate invoices: {res_mp}")
 
 
 if __name__ == "__main__":

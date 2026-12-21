@@ -168,6 +168,12 @@ public sealed class InvoiceExtractionResult
 
     [JsonPropertyName("reocrWarnings")]
     public List<string> ReocrWarnings { get; set; } = [];
+
+    [JsonPropertyName("separateInvoicesDetected")]
+    public bool SeparateInvoicesDetected { get; set; }
+
+    [JsonPropertyName("separateInvoiceSummary")]
+    public string SeparateInvoiceSummary { get; set; } = string.Empty;
 }
 
 public sealed class SupplierMemorySummary

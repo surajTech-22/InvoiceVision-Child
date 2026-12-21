@@ -457,6 +457,14 @@ public static class InvoiceExtractionOrchestrator
             }
         }
 
+        if (root.TryGetProperty("separateInvoicesDetected", out var sepDetEl) && sepDetEl.ValueKind == JsonValueKind.True)
+        {
+            result.SeparateInvoicesDetected = true;
+            result.SeparateInvoiceSummary = ReadStr(root, "separateInvoiceSummary");
+            result.Verification.IsBalanced = false;
+            result.Status = "ActionRequired";
+        }
+
         if (root.TryGetProperty("agentRegions", out var regArr) && regArr.ValueKind == JsonValueKind.Array)
         {
             foreach (var regEl in regArr.EnumerateArray())

@@ -943,7 +943,7 @@ def main() -> int:
         return payload_dict
 
     def _try_two_stage_ai_crosscheck(payload_dict: Dict[str, Any], daemon_port: int = 0) -> bool:
-        if is_partial_continuation_payload(payload_dict):
+        if payload_dict.get("separateInvoicesDetected") or is_partial_continuation_payload(payload_dict):
             return False
         audit_pl = payload_dict.get("audit") or {}
         if mode != "qwen" and not bool(getattr(args, "force_deep", False)) and not audit_pl.get("needs_ai_crosscheck"):
@@ -1021,7 +1021,7 @@ def main() -> int:
         force_deep_flag = bool(getattr(args, "force_deep", False))
         if not force_deep_flag and audit_pl.get("fully_balanced") and not audit_pl.get("missing_invoice_date"):
             return False
-        if is_partial_continuation_payload(payload_dict):
+        if payload_dict.get("separateInvoicesDetected") or is_partial_continuation_payload(payload_dict):
             return False
         qwen_txt_m = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
         qwen_m = Path(args.qwen_model or defaults["qwen_model"])
