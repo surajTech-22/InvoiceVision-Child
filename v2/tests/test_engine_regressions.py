@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.30")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.31")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.30")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.31")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.30")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.31")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.30")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.31")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.30")
+                self.assertEqual(health["workerVersion"], "2.10.31")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.30")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.31")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -6755,6 +6755,152 @@ Invoice NO: E87029
             )
             merged_c = esc_res["canonical"]
             self.assertEqual(merged_c.get("invoiceDate", ""), "", f"Qwen hallucinated 2024-08-05 must be cleared on date-less Page 2: {merged_c}")
+
+    def test_v21031_roundoff_guard_dup_page_merge_continuation_pool_and_6gb_vram(self) -> None:
+        """v2.10.31: block abnormal round-off, flag duplicate same-page merges, skip Qwen on headerless SL>=5 continuation pages, pool AuditorAgent, and disable 6GB VRAM co-residency."""
+        import argparse
+        import threading
+        import time
+        from unittest import mock
+        import batch_manager
+        import gst_math
+        import hybrid_merger
+
+        gpu_dir = Path(__file__).resolve().parents[1] / "gpu_worker"
+        if str(gpu_dir) not in sys.path:
+            sys.path.insert(0, str(gpu_dir))
+        import gpu_worker_server as gws  # noqa: E402
+
+        # 1. Abnormal roundOff (-22476.14 from doubled E89660 rows) must FAIL audit_invoice_math & _audit_child_round_off
+        doubled_inv = {
+            "seller": {"name": "NANDI MARKETING", "gstin": "29AAQFM2308H1Z3"},
+            "buyer": {"name": "BALAJI TRADING CO", "gstin": CLIENT_GSTIN},
+            "invoiceNumber": "E89660",
+            "invoiceDate": "2026-12-07",
+            "taxableTotal": 39067.86,
+            "cgstTotal": 2942.14,
+            "sgstTotal": 2942.14,
+            "igstTotal": 0.0,
+            "roundOff": -22476.14,
+            "invoiceTotal": 22476.00,
+            "rows": [
+                {"description": "COMFORT BLUE 18 ML", "taxable": 19533.93, "gstRate": 15.06, "cgst": 1471.07, "sgst": 1471.07, "lineTotal": 22476.07},
+                {"description": "COMFORT BLUE 18 ML", "taxable": 19533.93, "gstRate": 15.06, "cgst": 1471.07, "sgst": 1471.07, "lineTotal": 22476.07},
+            ],
+        }
+        aud_bad = gst_math.audit_invoice_math(doubled_inv, known_client_gstin=CLIENT_GSTIN)
+        self.assertFalse(aud_bad["fully_balanced"], "Doubled bill masked by -22476.14 roundOff must NOT be Verified")
+        self.assertFalse(aud_bad["grand_balanced"])
+        self.assertTrue(any("round-off" in b.lower() for b in aud_bad["blocking_issues"]))
+        ro_child = gst_math._audit_child_round_off(doubled_inv, {})
+        self.assertFalse(ro_child["passed"])
+        self.assertTrue(len(ro_child["blocking"]) >= 1)
+
+        # 2. detect_separate_invoices_across_pages flags duplicate same-page merge (even when Page 1 of 2 is printed)
+        p1_html = f"""TAX INVOICE Page 1 of 2
+        NANDI MARKETING GSTIN: 29AAQFM2308H1Z3
+        BALAJI TRADING CO GSTIN: {CLIENT_GSTIN}
+        Invoice No: E89660 Date: 07/12/2026
+        <table><thead><tr><th>SL</th><th>HSN No</th><th>Product Name</th><th>Qty</th><th>Rate</th><th>Taxable Amt</th><th>GST %</th><th>CGST Amt</th><th>SGST Amt</th><th>Net Amt</th></tr></thead>
+        <tbody>
+        <tr><td>1</td><td>34025000</td><td>COMFORT BLUE 18 ML SOUTH ED</td><td>10</td><td>2.98</td><td>29.77</td><td>18</td><td>2.68</td><td>2.68</td><td>35.13</td></tr>
+        <tr><td>2</td><td>34025000</td><td>COMFORT ED PINK JACONET 18ML</td><td>10</td><td>3.11</td><td>31.08</td><td>18</td><td>2.80</td><td>2.80</td><td>36.68</td></tr>
+        <tr><td>3</td><td>34025000</td><td>DOMEX SPECL TOILET CLEANING PWD</td><td>60</td><td>7.34</td><td>440.49</td><td>18</td><td>39.64</td><td>39.64</td><td>519.77</td></tr>
+        </tbody></table>"""
+        p1_dup_html = p1_html.replace("Page 1 of 2", "").replace("<td>10</td><td>3.11</td>", "<td>16</td><td>3.11</td>")
+        sep_dup = batch_manager.detect_separate_invoices_across_pages([p1_html, p1_dup_html], known_client_gstin=CLIENT_GSTIN)
+        self.assertTrue(sep_dup["detected"], f"Duplicate same-page photos must be detected: {sep_dup}")
+        self.assertIn("duplicate_same_page_rows", sep_dup["reasons"])
+
+        p2_real_html = f"""TAX INVOICE Page 2 of 2
+        Invoice No: E89660
+        <table><thead><tr><th>SL</th><th>HSN No</th><th>Product Name</th><th>Qty</th><th>Rate</th><th>Taxable Amt</th><th>GST %</th><th>CGST Amt</th><th>SGST Amt</th><th>Net Amt</th></tr></thead>
+        <tbody>
+        <tr><td>21</td><td>34011190</td><td>LUX INTERNATIONAL SOAP 125G</td><td>12</td><td>30.00</td><td>360.00</td><td>18</td><td>32.40</td><td>32.40</td><td>424.80</td></tr>
+        <tr><td>22</td><td>33051090</td><td>SUNSILK BLACK SHAMPOO 180ML</td><td>6</td><td>110.00</td><td>660.00</td><td>18</td><td>59.40</td><td>59.40</td><td>778.80</td></tr>
+        <tr><td>23</td><td>34025000</td><td>SURF EXCEL QUICK WASH 1KG</td><td>4</td><td>180.00</td><td>720.00</td><td>18</td><td>64.80</td><td>64.80</td><td>849.60</td></tr>
+        </tbody></table>"""
+        sep_ok = batch_manager.detect_separate_invoices_across_pages([p1_html, p2_real_html], known_client_gstin=CLIENT_GSTIN)
+        self.assertFalse(sep_ok["detected"], f"Genuine Page 1 + Page 2 continuation must NOT be flagged: {sep_ok}")
+
+        # 3. is_partial_continuation_payload skips heavy Qwen escalation on headerless SL 30 continuation page
+        scan54_pl = {
+            "renderedPageImages": ["p1.png"],
+            "rawOcrText": "<table>\n<thead><tr><th>No</th><th>Product Name</th><th>Taxable Amt</th></tr></thead>\n<tbody>\n<tr><td>30</td><td>VIM LIQUID 190ML POUCH</td><td>19.42</td></tr>\n</tbody></table>",
+            "canonical": {"invoiceNumber": "E87029", "invoiceDate": "", "taxableTotal": 19.42, "cgstTotal": 1.75, "sgstTotal": 1.75, "invoiceTotal": 22.92},
+            "audit": {"row_count": 1, "bad_rows": [], "missing_invoice_date": True, "seller_gstin_valid": True, "blocking_issues": ["Seller and Buyer names collide"]},
+        }
+        self.assertTrue(hybrid_merger.is_partial_continuation_payload(scan54_pl))
+
+        # 4. 6 GB VRAM disables Dual-Small co-residency (prevents WDDM RAM spill) & separates table_helper in scheduler; 12 GB keeps co-residency
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            args = argparse.Namespace(
+                llama_server=str(td_p / "llama.exe"),
+                lighton_model=str(td_p / "ocr.gguf"), lighton_mmproj=str(td_p / "ocr-mm.gguf"),
+                qwen_model=str(td_p / "qwen.gguf"), qwen_mmproj=str(td_p / "qwen-mm.gguf"),
+                table_helper_model=str(td_p / "glm.gguf"), table_helper_mmproj=str(td_p / "glm-mm.gguf"),
+                bank_ocr_model=str(td_p / "bank.gguf"), bank_ocr_mmproj=str(td_p / "bank-mm.gguf"),
+                ocr_ctx=0, ocr_parallel=0, qwen_ctx=0, table_helper_ctx=12288,
+                bank_ocr_ctx=0, bank_ocr_parallel=0,
+                ocr_ngl=99, qwen_ngl=99, table_helper_ngl=99, bank_ocr_ngl=99,
+                threads=8, log_dir=str(td_p / "logs"),
+                auto_download_table_helper=False, auto_download_bank_ocr=False,
+            )
+            with mock.patch.object(gws, "_probe_machine_specs", return_value={"vramGb": 6.0, "ramGb": 7.3, "gpuName": "RTX 3050 6GB"}):
+                sup6 = gws.SingleSlotGpuSupervisor(args)
+            self.assertFalse(sup6.co_residency_enabled)
+            with mock.patch.object(gws, "_probe_machine_specs", return_value={"vramGb": 12.0, "ramGb": 32.0, "gpuName": "RTX 4070 12GB"}):
+                sup12 = gws.SingleSlotGpuSupervisor(args)
+            self.assertTrue(sup12.co_residency_enabled)
+
+            sched6 = gws._GpuRoleScheduler(initial_group="small", max_group_streak=6, ocr_parallel=3, co_resident_small=False)
+            self.assertEqual(gws._vram_group_for_role("ocr", co_resident_small=False), "small")
+            self.assertEqual(gws._vram_group_for_role("table_helper", co_resident_small=False), "table_helper")
+            in_ocr = threading.Event()
+            release_ocr = threading.Event()
+            overlap = []
+            active_roles = set()
+            rlk = threading.Lock()
+            def _run_ocr():
+                with sched6.slot("ocr"):
+                    with rlk:
+                        active_roles.add("ocr")
+                    in_ocr.set()
+                    release_ocr.wait(timeout=2.0)
+                    with rlk:
+                        active_roles.discard("ocr")
+            def _run_th():
+                in_ocr.wait(timeout=2.0)
+                with sched6.slot("table_helper"):
+                    with rlk:
+                        if "ocr" in active_roles:
+                            overlap.append("overlap")
+            t_o = threading.Thread(target=_run_ocr)
+            t_t = threading.Thread(target=_run_th)
+            t_o.start()
+            t_t.start()
+            in_ocr.wait(timeout=2.0)
+            time.sleep(0.05)
+            release_ocr.set()
+            t_o.join(timeout=3.0)
+            t_t.join(timeout=3.0)
+            self.assertEqual(overlap, [], "table_helper must not overlap ocr when co_resident_small=False")
+
+            # 5. ManagerAgent exposes pooled _dispatch_job_pool and _audit_job_pool (eliminating AuditorAgent head-of-line stall)
+            mgr = batch_manager.ManagerAgent(
+                llama_server=td_p / "llama.exe",
+                lighton_model=td_p / "ocr.gguf",
+                lighton_mmproj=td_p / "ocr-mm.gguf",
+                paddlex_cache=td_p / "pdx",
+                cache_dir=td_p / "cache",
+            )
+            try:
+                self.assertTrue(hasattr(mgr, "_dispatch_job_pool"))
+                self.assertTrue(hasattr(mgr, "_audit_job_pool"))
+                self.assertTrue(hasattr(mgr, "_audit_one_job"))
+            finally:
+                mgr.shutdown()
 
 
 if __name__ == "__main__":

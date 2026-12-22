@@ -2079,8 +2079,23 @@ def is_partial_continuation_payload(payload_dict: Dict[str, Any]) -> bool:
         + float(canon_pl.get("igstTotal") or 0.0)
     )
     blk_pl = " ".join(str(b).lower() for b in (audit_pl.get("blocking_issues") or []))
-    m_first_row = re.search(r"<tbody>\s*<tr>\s*<td[^>]*>\s*(\d{1,3})\s*\.?\s*</td>", raw_pl, re.IGNORECASE)
-    is_cont_by_rowno = bool(m_first_row and int(m_first_row.group(1)) >= 2 and inv_tot_pl > max(100.0, tx_tax_pl * 1.5))
+    m_first_row = re.search(r"<tbody[^>]*>\s*<tr[^>]*>\s*<td[^>]*>\s*(\d{1,3})\s*\.?\s*</td>", raw_pl, re.IGNORECASE)
+    first_sl_no = int(m_first_row.group(1)) if m_first_row else 0
+    is_cont_by_rowno = bool(first_sl_no >= 2 and inv_tot_pl > max(100.0, tx_tax_pl * 1.5))
+    # v2.10.31: Headerless Page 2+ continuation (e.g. SL 30 with missing invoice date / seller GSTIN / party collision)
+    # cannot be "fixed" by running 4 band OCRs + Qwen3-VL-4B because the header is physically on Page 1.
+    is_headerless_cont_page = bool(
+        pages_cnt <= 1
+        and audit_pl.get("row_count", 0) >= 1
+        and first_sl_no >= 5
+        and (
+            not audit_pl.get("seller_gstin_valid")
+            or bool(audit_pl.get("missing_invoice_date"))
+            or "collide" in blk_pl
+        )
+    )
+    if is_headerless_cont_page:
+        return True
     has_page2plus = bool(re.search(r"\bpage\s*[2-9]\s*(?:of|/)\s*[2-9]\b", raw_pl, re.IGNORECASE))
     if pages_cnt <= 1 and has_page2plus and (audit_pl.get("row_count", 0) == 0 or not audit_pl.get("fully_balanced")):
         return True

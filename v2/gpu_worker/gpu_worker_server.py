@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.30"
+WORKER_VERSION = "2.10.31"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()
@@ -462,6 +462,11 @@ class SingleSlotGpuSupervisor:
         self.log_dir = Path(args.log_dir).resolve()
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.machine_specs: Dict[str, Any] = _probe_machine_specs()
+        _vram_gb = float(self.machine_specs.get("vramGb") or 0.0)
+        # v2.10.31: On <=6.5 GB VRAM GPUs (e.g. RTX 3050 6 GB), running LightOnOCR (-np 3) + GLM-OCR
+        # simultaneously overflows dedicated VRAM into slow Windows WDDM shared RAM (45-65s/page).
+        # Keep Dual-Small co-residency enabled only on >=7.5 GB GPUs (or unknown 0.0 test environments).
+        self.co_residency_enabled = (_vram_gb <= 0.0) or (_vram_gb >= 7.5)
         self.ocr_parallel_slots: int = _resolve_ocr_parallel_slots(
             float(self.machine_specs.get("vramGb") or 0.0),
             int(getattr(self.args, "ocr_parallel", 0) or 0),
@@ -1076,21 +1081,24 @@ def _normalize_role_name(role: str) -> str:
     return "ocr"
 
 
-def _vram_group_for_role(role: str) -> str:
+def _vram_group_for_role(role: str, *, co_resident_small: bool = True) -> str:
     norm = _normalize_role_name(role)
     if norm == "qwen":
         return "qwen"
     if norm == "bank_ocr":
         return "bank_ocr"
+    if norm == "table_helper" and not co_resident_small:
+        return "table_helper"
     return "small"
 
 
 class _GpuRoleScheduler:
-    """Groups co-resident 'small' requests (ocr + table_helper) together to eliminate 6GB VRAM swap thrashing,
-    allows up to `bank_ocr_parallel` concurrent in-flight requests when 'bank_ocr' owns the GPU,
-    and cycles fairly across exclusive groups ('qwen', 'bank_ocr') so no role starves."""
+    """Groups co-resident 'small' requests (ocr + table_helper on >=7.5GB GPUs) together,
+    separates 'ocr' ('small') and 'table_helper' into dedicated VRAM batches on <=6.5GB GPUs
+    to prevent WDDM shared-RAM thrashing, allows up to `bank_ocr_parallel` concurrent requests,
+    and cycles fairly across exclusive groups so no role starves."""
 
-    _GROUPS = ("small", "qwen", "bank_ocr")
+    _GROUPS = ("small", "table_helper", "qwen", "bank_ocr")
 
     def __init__(
         self,
@@ -1098,16 +1106,19 @@ class _GpuRoleScheduler:
         max_group_streak: int = 6,
         bank_ocr_parallel: int = 1,
         ocr_parallel: int = 1,
+        co_resident_small: bool = True,
     ) -> None:
         self._cond = threading.Condition()
         self._active_count = 0
         self._current_group = initial_group if initial_group in self._GROUPS else "small"
         self._active_group = ""
+        self._co_resident_small = bool(co_resident_small)
         self._waiters: Dict[str, deque[threading.Event]] = {
             g: deque() for g in self._GROUPS
         }
         self._group_concurrency: Dict[str, int] = {
             "small": max(1, min(16, int(ocr_parallel or 1))),
+            "table_helper": 1,
             "qwen": 1,
             "bank_ocr": max(1, min(16, int(bank_ocr_parallel or 1))),
         }
@@ -1179,7 +1190,7 @@ class _GpuRoleScheduler:
             ev.set()
 
     def acquire(self, role: str) -> None:
-        grp = _vram_group_for_role(role)
+        grp = _vram_group_for_role(role, co_resident_small=self._co_resident_small)
         ev = threading.Event()
         with self._cond:
             self._waiters[grp].append(ev)
@@ -1478,6 +1489,7 @@ def main() -> int:
         max_group_streak=6,
         bank_ocr_parallel=sup.bank_ocr_parallel_slots,
         ocr_parallel=sup.ocr_parallel_slots,
+        co_resident_small=sup.co_residency_enabled,
     )
     sup.scheduler = scheduler
 

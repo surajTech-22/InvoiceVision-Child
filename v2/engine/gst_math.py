@@ -1192,13 +1192,19 @@ def audit_invoice_math(
     header_tax_cap_ok = eff_tx <= 0 or eff_tax <= eff_tx * 0.42
 
     post_tax_disc = _get_post_tax_discount(inv)
-    expected_grand = eff_tx + eff_tax + eff_cess - credit_note - post_tax_disc + round_off
+    round_off_valid = abs(round_off) <= 10.0
+    expected_grand_no_ro = eff_tx + eff_tax + eff_cess - credit_note - post_tax_disc
+    expected_grand = expected_grand_no_ro + round_off
     grand_diff = abs(expected_grand - invoice_total) if invoice_total > 0 else 9999.0
     grand_balanced = invoice_total > 0 and (
-        grand_diff <= 1.05 or abs((eff_tx + eff_tax + eff_cess - credit_note - post_tax_disc) - invoice_total) <= 1.05
+        (round_off_valid and grand_diff <= 1.05) or abs(expected_grand_no_ro - invoice_total) <= 1.05
     )
 
     blocking_issues: List[str] = []
+    if not round_off_valid:
+        blocking_issues.append(
+            f"Abnormal round-off ({round_off:+.2f}) exceeds ±10.00 limit — possible duplicated rows or unmapped deduction."
+        )
     if truncated or (raw_text and (raw_text.lower().count("<table") > raw_text.lower().count("</table>") or raw_text.rstrip().endswith("<"))):
         blocking_issues.append("OCR output was truncated mid-table before end of invoice.")
     for m_cap in max_gst_exceeded_msgs:
@@ -1508,10 +1514,16 @@ def _audit_child_discount_charges(inv: Dict[str, Any], meta_ctx: Dict[str, Any])
 
 def _audit_child_round_off(inv: Dict[str, Any], meta_ctx: Dict[str, Any]) -> Dict[str, Any]:
     ro = float(inv.get("roundOff") or 0.0)
+    blocking: List[str] = []
+    warnings: List[str] = []
+    if abs(ro) > 10.0:
+        blocking.append(f"Abnormal round-off ({ro:+.2f}) exceeds ±10.00 limit — possible duplicated rows or unmapped deduction.")
+    elif abs(ro) > 5.0:
+        warnings.append(f"Large round-off ({ro:.2f}).")
     return {
-        "passed": abs(ro) <= 5.0,
-        "blocking": [],
-        "warnings": ([] if abs(ro) <= 5.0 else [f"Large round-off ({ro:.2f})."]),
+        "passed": len(blocking) == 0 and abs(ro) <= 5.0,
+        "blocking": blocking,
+        "warnings": warnings,
         "metrics": {"roundOff": ro},
     }
 

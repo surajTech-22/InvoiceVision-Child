@@ -171,8 +171,10 @@ class ManagerAgent:
         self._table_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="TableAnalyzer")
         self._cache_ocr_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="CacheOCRJob")
         self._ocr_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="VisualOCRChild")
+        self._dispatch_job_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="DispatchJob")
         self.pool = ThreadPoolExecutor(max_workers=max(2, subagent_workers), thread_name_prefix="SubAgent")
-        self._audit_pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="AuditChild")
+        self._audit_job_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="AuditJob")
+        self._audit_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="AuditChild")
         self._handoff_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="FinalHandoff")
         self._ocr_slot_sem = threading.Semaphore(1)
         self._table_slot_sem = threading.Semaphore(1)
@@ -244,7 +246,9 @@ class ManagerAgent:
             self._table_pool,
             self._cache_ocr_pool,
             self._ocr_pool,
+            self._dispatch_job_pool,
             self.pool,
+            self._audit_job_pool,
             self._audit_pool,
             self._handoff_pool,
         ):
@@ -1337,320 +1341,322 @@ class ManagerAgent:
                 finally:
                     self.tracker.agent_finished(ctx.invoice_id, cat)
 
+    def _dispatch_one_job(self, pkt: Dict[str, Any]) -> None:
+        job: BatchJob = pkt["job"]
+        try:
+            self._resolve_prep_futures(pkt)
+            eff_mem_db = None if job.force_deep else job.memory_db
+            ctx = InvoiceWorkContext(
+                invoice_id=job.invoice_id,
+                raw_ocr_text=pkt["combined_ocr"],
+                page_texts=pkt["page_texts"],
+                qr_info=pkt["qr_info"],
+                client_gstin=job.client_gstin,
+                client_name=job.client_name,
+                direction=job.direction,
+                memory_db=eff_mem_db,
+                document_index=pkt.get("document_index"),
+            )
+            initialize_base_parse(ctx)
+            categories = discover_bill_categories(ctx)
+            self.tracker.transition(job.invoice_id, "CATEGORY_DISPATCH", {"dispatchedCategories": categories})
+            self.tracker.transition(job.invoice_id, "PEER_SUBAGENTS")
+            self._run_category_wave(ctx, categories)
+            ctx.canonical = normalize_canonical_dict(
+                ctx.canonical,
+                ctx.raw_ocr_text,
+                (ctx.qr_info or {}).get("einvoice"),
+                qr_upi_meta=(ctx.qr_info or {}).get("upi_meta"),
+                known_client_gstin=job.client_gstin,
+                direction_hint=job.direction,
+                known_client_name=job.client_name,
+                memory_db=str(eff_mem_db or ""),
+            )
+            pkt["ctx"] = ctx
+            pkt["categories"] = categories
+            self._q_audit.put(pkt)
+        except Exception as ex:
+            self._mark_job_failed(pkt, f"Stage3 SubAgents error: {ex}")
+
     def _run_dispatch_stage(self) -> None:
         while True:
             pkt = self._q_dispatch.get()
             if pkt is None:
                 break
-            job: BatchJob = pkt["job"]
-            try:
-                self._resolve_prep_futures(pkt)
-                eff_mem_db = None if job.force_deep else job.memory_db
-                ctx = InvoiceWorkContext(
-                    invoice_id=job.invoice_id,
-                    raw_ocr_text=pkt["combined_ocr"],
-                    page_texts=pkt["page_texts"],
-                    qr_info=pkt["qr_info"],
-                    client_gstin=job.client_gstin,
-                    client_name=job.client_name,
-                    direction=job.direction,
-                    memory_db=eff_mem_db,
-                    document_index=pkt.get("document_index"),
-                )
-                initialize_base_parse(ctx)
-                categories = discover_bill_categories(ctx)
-                self.tracker.transition(job.invoice_id, "CATEGORY_DISPATCH", {"dispatchedCategories": categories})
-                self.tracker.transition(job.invoice_id, "PEER_SUBAGENTS")
-                self._run_category_wave(ctx, categories)
-                ctx.canonical = normalize_canonical_dict(
-                    ctx.canonical,
-                    ctx.raw_ocr_text,
-                    (ctx.qr_info or {}).get("einvoice"),
-                    qr_upi_meta=(ctx.qr_info or {}).get("upi_meta"),
-                    known_client_gstin=job.client_gstin,
-                    direction_hint=job.direction,
-                    known_client_name=job.client_name,
-                    memory_db=str(eff_mem_db or ""),
-                )
-                pkt["ctx"] = ctx
-                pkt["categories"] = categories
-                self._q_audit.put(pkt)
-            except Exception as ex:
-                self._mark_job_failed(pkt, f"Stage3 SubAgents error: {ex}")
+            self._dispatch_job_pool.submit(self._dispatch_one_job, pkt)
 
     # ---------------- Stage 4: Continuous Parallel N->N AuditorAgent ----------------
-    def _run_audit_stage(self) -> None:
-        while True:
-            pkt = self._q_audit.get()
-            if pkt is None:
-                break
-            job: BatchJob = pkt["job"]
-            ctx: InvoiceWorkContext = pkt["ctx"]
-            categories: List[str] = list(pkt.get("categories") or [])
-            try:
-                self.tracker.transition(job.invoice_id, "AUDIT", {"categoryAgentCount": len(categories)})
-                qr_einv = (ctx.qr_info or {}).get("einvoice")
-                qr_upi = (ctx.qr_info or {}).get("upi_meta")
-                is_trunc = bool(pkt.get("ocr_truncated"))
+    def _audit_one_job(self, pkt: Dict[str, Any]) -> None:
+        job: BatchJob = pkt["job"]
+        ctx: InvoiceWorkContext = pkt["ctx"]
+        categories: List[str] = list(pkt.get("categories") or [])
+        try:
+            self.tracker.transition(job.invoice_id, "AUDIT", {"categoryAgentCount": len(categories)})
+            qr_einv = (ctx.qr_info or {}).get("einvoice")
+            qr_upi = (ctx.qr_info or {}).get("upi_meta")
+            is_trunc = bool(pkt.get("ocr_truncated"))
 
-                audit, audit_children = run_parallel_category_audits(
-                    ctx.canonical,
-                    categories,
-                    pool=self._audit_pool,
-                    bus=self.bus,
-                    invoice_id=job.invoice_id,
-                    pass_no=ctx.pass_no,
-                    qr_einvoice=qr_einv,
-                    truncated=is_trunc,
-                )
+            audit, audit_children = run_parallel_category_audits(
+                ctx.canonical,
+                categories,
+                pool=self._audit_pool,
+                bus=self.bus,
+                invoice_id=job.invoice_id,
+                pass_no=ctx.pass_no,
+                qr_einvoice=qr_einv,
+                truncated=is_trunc,
+            )
 
-                # Fast Stage-2 footer-strip child recovery before considering heavier escalation
-                issues_low = " ".join(audit.get("blocking_issues") or []).lower()
-                raw_low = (ctx.raw_ocr_text or "").lower()
-                is_page1_cont = (
-                    len(pkt.get("p2_paths") or []) <= 1
-                    and not is_trunc
-                    and not audit.get("truncated")
-                    and not audit.get("bad_rows")
-                    and float((ctx.canonical or {}).get("invoiceTotal") or 0.0) <= 0.0
-                    and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_low))
+            # Fast Stage-2 footer-strip child recovery before considering heavier escalation
+            issues_low = " ".join(audit.get("blocking_issues") or []).lower()
+            raw_low = (ctx.raw_ocr_text or "").lower()
+            is_page1_cont = (
+                len(pkt.get("p2_paths") or []) <= 1
+                and not is_trunc
+                and not audit.get("truncated")
+                and not audit.get("bad_rows")
+                and float((ctx.canonical or {}).get("invoiceTotal") or 0.0) <= 0.0
+                and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_low))
+            )
+            has_rep_loop = any("repetition_loop" in str(fr).lower() for fr in (pkt.get("finish_reasons") or []))
+            _c_ro = float((ctx.canonical or {}).get("roundOff") or 0.0)
+            _c_tot = float((ctx.canonical or {}).get("invoiceTotal") or 0.0)
+            _c_exp = (
+                float((ctx.canonical or {}).get("taxableTotal") or 0.0)
+                + float((ctx.canonical or {}).get("cgstTotal") or 0.0)
+                + float((ctx.canonical or {}).get("sgstTotal") or 0.0)
+                + float((ctx.canonical or {}).get("igstTotal") or 0.0)
+                + float((ctx.canonical or {}).get("cessTotal") or 0.0)
+                - float((ctx.canonical or {}).get("creditNoteTotal") or 0.0)
+                - abs(float((ctx.canonical or {}).get("postTaxDiscountTotal") or 0.0))
+            )
+            _missing_ro_gap = (
+                not audit.get("grand_balanced")
+                and abs(_c_ro) < 0.001
+                and _c_tot > 0.0
+                and 0.04 <= abs(_c_tot - _c_exp) <= 0.99
+            )
+            if (
+                not audit.get("fully_balanced")
+                and not is_page1_cont
+                and (
+                    is_trunc
+                    or has_rep_loop
+                    or audit.get("truncated")
+                    or "printed grand total" in issues_low
+                    or "truncated mid-table" in issues_low
+                    or ("tax sum" in issues_low and "incl" in raw_low)
+                    or _missing_ro_gap
                 )
-                has_rep_loop = any("repetition_loop" in str(fr).lower() for fr in (pkt.get("finish_reasons") or []))
-                _c_ro = float((ctx.canonical or {}).get("roundOff") or 0.0)
-                _c_tot = float((ctx.canonical or {}).get("invoiceTotal") or 0.0)
-                _c_exp = (
-                    float((ctx.canonical or {}).get("taxableTotal") or 0.0)
-                    + float((ctx.canonical or {}).get("cgstTotal") or 0.0)
-                    + float((ctx.canonical or {}).get("sgstTotal") or 0.0)
-                    + float((ctx.canonical or {}).get("igstTotal") or 0.0)
-                    + float((ctx.canonical or {}).get("cessTotal") or 0.0)
-                    - float((ctx.canonical or {}).get("creditNoteTotal") or 0.0)
-                    - abs(float((ctx.canonical or {}).get("postTaxDiscountTotal") or 0.0))
-                )
-                _missing_ro_gap = (
-                    not audit.get("grand_balanced")
-                    and abs(_c_ro) < 0.001
-                    and _c_tot > 0.0
-                    and 0.04 <= abs(_c_tot - _c_exp) <= 0.99
-                )
-                if (
-                    not audit.get("fully_balanced")
-                    and not is_page1_cont
-                    and (
-                        is_trunc
-                        or has_rep_loop
-                        or audit.get("truncated")
-                        or "printed grand total" in issues_low
-                        or "truncated mid-table" in issues_low
-                        or ("tax sum" in issues_low and "incl" in raw_low)
-                        or _missing_ro_gap
-                    )
-                    and pkt.get("p2_paths")
-                    and (not pkt.get("cache_hit") or has_rep_loop or "printed grand total" in issues_low or _missing_ro_gap)
-                ):
-                    target_img = Path(pkt["p2_paths"][-1])
-                    if (is_trunc or has_rep_loop) and len(ctx.canonical.get("rows") or []) <= 1:
-                        recovered_parts = [
-                            self.repair_vertical_band(
-                                job.invoice_id,
-                                target_img,
-                                Path(job.work_dir),
-                                top_ratio=0.20,
-                                bottom_ratio=0.72,
-                                max_tokens=2200,
-                                prompt="Extract all item rows and table columns accurately from this invoice table section.",
-                                child_name="visual_ocr_items_band_child",
-                            ),
-                            self.repair_vertical_band(
-                                job.invoice_id,
-                                target_img,
-                                Path(job.work_dir),
-                                top_ratio=0.56,
-                                bottom_ratio=1.00,
-                                max_tokens=1800,
-                                prompt="Extract the remaining item rows, Gross/GST Totals, tax summary, grand total, and page number from this invoice bottom section.",
-                                child_name="visual_ocr_footer_band_child",
-                            ),
-                        ]
-                    else:
-                        ft_txt, ft_fr = self.repair_footer_strip_with_meta(
+                and pkt.get("p2_paths")
+                and (not pkt.get("cache_hit") or has_rep_loop or "printed grand total" in issues_low or _missing_ro_gap)
+            ):
+                target_img = Path(pkt["p2_paths"][-1])
+                if (is_trunc or has_rep_loop) and len(ctx.canonical.get("rows") or []) <= 1:
+                    recovered_parts = [
+                        self.repair_vertical_band(
                             job.invoice_id,
                             target_img,
                             Path(job.work_dir),
+                            top_ratio=0.20,
+                            bottom_ratio=0.72,
+                            max_tokens=2200,
+                            prompt="Extract all item rows and table columns accurately from this invoice table section.",
+                            child_name="visual_ocr_items_band_child",
+                        ),
+                        self.repair_vertical_band(
+                            job.invoice_id,
+                            target_img,
+                            Path(job.work_dir),
+                            top_ratio=0.56,
+                            bottom_ratio=1.00,
                             max_tokens=1800,
-                        )
-                        ft_low = ft_txt.lower()
-                        _ft_s = ft_txt.strip()
-                        _ft_trunc_tag = bool(_ft_s.endswith("<") or ft_low.count("<table") > ft_low.count("</table>"))
-                        _need_bottom_retry = (
-                            "repetition_loop" in ft_fr.lower()
-                            or len(_ft_s) < 40
-                            or _ft_trunc_tag
-                            or not any(
-                                k in ft_low
-                                for k in (
-                                    "net amount payable",
-                                    "net payable",
-                                    "grand total",
-                                    "round off",
-                                    "rounding",
-                                    "gross / gst",
-                                    "amount in words",
-                                    "invoice value",
-                                    "bill amount",
-                                    "taxable",
-                                    "cgst",
-                                    "sgst",
-                                    "igst",
-                                )
-                            )
-                        )
-                        if _need_bottom_retry:
-                            bot_txt, _ = self.repair_vertical_band_with_meta(
-                                job.invoice_id,
-                                target_img,
-                                Path(job.work_dir),
-                                top_ratio=0.64,
-                                bottom_ratio=1.00,
-                                max_tokens=1400,
-                                prompt="Extract ONLY the tax summary, Gross/GST totals, Scheme Discount, Round Off, Net Amount Payable, and Amount in Words from this invoice bottom section.",
-                                child_name="visual_ocr_footer_bottom_child",
-                            )
-                            if "repetition_loop" in ft_fr.lower() or not ft_txt.strip():
-                                recovered_parts = [bot_txt] if bot_txt.strip() else ([ft_txt] if ft_txt.strip() else [])
-                            else:
-                                recovered_parts = [ft_txt, bot_txt] if bot_txt.strip() else [ft_txt]
-                        else:
-                            recovered_parts = [ft_txt]
-
-                    cleaned_parts: List[str] = []
-                    for part_txt in recovered_parts:
-                        if not str(part_txt or "").strip():
-                            continue
-                        clean_ft = re.sub(r"<(?:/?t[rdh]|/?tbody|/?thead|/?table)[^>]*$", "", part_txt.strip(), flags=re.IGNORECASE).strip()
-                        if clean_ft.lower().count("<table") > clean_ft.lower().count("</table>"):
-                            clean_ft += "</table>"
-                        cleaned_parts.append(clean_ft)
-
-                    if cleaned_parts:
-                        base_txt = ctx.raw_ocr_text or ""
-                        if base_txt.lower().count("<table") > base_txt.lower().count("</table>"):
-                            base_txt += "</table>\n\n"
-                        joined_recovery = "\n\n".join(cleaned_parts)
-                        # On non-truncated bills, drop any duplicate item table re-read by the footer crop
-                        # so only footer summary totals/tax summary/words append.
-                        if not (is_trunc or has_rep_loop) and "<table" in base_txt.lower():
-                            def _strip_dup_item_tbl(m_tbl: re.Match[str]) -> str:
-                                tbl_html = m_tbl.group(0)
-                                low_t = tbl_html.lower()
-                                is_item = bool(re.search(r"\b(?:item\s*name|description\s*of\s*goods|net\s*price|mrp|sr\.?\s*no|qty)\b", low_t))
-                                is_tax_sum = bool(re.search(r"\b(?:tax\s*summary|hsn\s*(?:code)?/sac)\b", low_t))
-                                return "" if (is_item and not is_tax_sum) else tbl_html
-                            joined_recovery = re.sub(r"<table\b[^>]*>.*?</table>", _strip_dup_item_tbl, joined_recovery, flags=re.IGNORECASE | re.DOTALL).strip()
-                        if joined_recovery:
-                            ctx.raw_ocr_text = base_txt + "\n\n" + joined_recovery
-                            if ctx.page_texts:
-                                ctx.page_texts[-1] = self._close_dangling_html_tables(ctx.page_texts[-1] or "") + "\n\n" + joined_recovery
-                        pkt["ocr_truncated"] = False
-                        is_trunc = False
-                        initialize_base_parse(ctx)
-                        self._run_category_wave(ctx, categories)
-                        ctx.canonical = normalize_canonical_dict(
-                            ctx.canonical,
-                            ctx.raw_ocr_text,
-                            qr_einv,
-                            qr_upi_meta=qr_upi,
-                            known_client_gstin=job.client_gstin,
-                            direction_hint=job.direction,
-                            known_client_name=job.client_name,
-                            memory_db=str(job.memory_db or ""),
-                        )
-                        audit, audit_children = run_parallel_category_audits(
-                            ctx.canonical,
-                            categories,
-                            pool=self._audit_pool,
-                            bus=self.bus,
-                            invoice_id=job.invoice_id,
-                            pass_no=ctx.pass_no,
-                            qr_einvoice=qr_einv,
-                            truncated=False,
-                        )
-                        issues_low = " ".join(audit.get("blocking_issues") or []).lower()
-                        raw_low = (ctx.raw_ocr_text or "").lower()
-                        page_shas = list(pkt.get("page_shas") or [])
-                        if (
-                            len(page_shas) == 1
-                            and len(ctx.page_texts) == 1
-                            and str(ctx.page_texts[0] or "").strip()
-                            and not self._has_unclosed_html_table(ctx.page_texts[0])
-                            and len(ctx.canonical.get("rows") or []) >= 1
-                            and float(ctx.canonical.get("invoiceTotal") or 0.0) > 0.0
-                            and bool(audit.get("fully_balanced"))
-                        ):
-                            try:
-                                _ori_rec0 = str(((pkt.get("prep_records") or [{}])[0] or {}).get("ori_label") or "")
-                                self._write_ocr_cache(
-                                    page_shas[0],
-                                    ctx.page_texts[0],
-                                    "band_recovered",
-                                    False,
-                                    verified_balanced=True,
-                                    ori_label=_ori_rec0,
-                                )
-                            except Exception:
-                                pass
-
-                # Verify whole-rupee Net Payable box via bottom 28% strip if Amount-in-Words is exact whole rupees
-                # while extracted invoiceTotal kept paise and no explicit Round Off line was detected.
-                amt_w = float(audit.get("amount_in_words") or 0.0)
-                inv_t = float(ctx.canonical.get("invoiceTotal") or 0.0)
-                ro_v = float(ctx.canonical.get("roundOff") or 0.0)
-                if (
-                    amt_w > 0.0
-                    and abs(amt_w - round(amt_w)) < 0.001
-                    and 0.04 <= abs(inv_t - amt_w) <= 0.99
-                    and "round off" not in raw_low
-                    and "round-off" not in raw_low
-                    and "rounding" not in raw_low
-                    and pkt.get("p2_paths")
-                ):
-                    np_txt = self.repair_footer_strip(
+                            prompt="Extract the remaining item rows, Gross/GST Totals, tax summary, grand total, and page number from this invoice bottom section.",
+                            child_name="visual_ocr_footer_band_child",
+                        ),
+                    ]
+                else:
+                    ft_txt, ft_fr = self.repair_footer_strip_with_meta(
                         job.invoice_id,
-                        Path(pkt["p2_paths"][-1]),
+                        target_img,
                         Path(job.work_dir),
-                        top_ratio=0.78,
-                        max_tokens=1400,
-                        prompt="Extract only the Tax Summary bottom Total row (especially Net Payable Amt), Round Off, Grand Total, and Amount in words accurately.",
-                        child_name="visual_ocr_net_payable_child",
+                        max_tokens=1800,
                     )
-                    if np_txt.strip():
-                        np_canon = parse_document_text_to_canonical(
-                            np_txt,
-                            qr_einvoice=qr_einv,
-                            known_client_gstin=job.client_gstin,
-                            direction_hint=job.direction,
-                            qr_upi_meta=qr_upi,
-                            known_client_name=job.client_name,
-                            memory_db=str(job.memory_db or ""),
+                    ft_low = ft_txt.lower()
+                    _ft_s = ft_txt.strip()
+                    _ft_trunc_tag = bool(_ft_s.endswith("<") or ft_low.count("<table") > ft_low.count("</table>"))
+                    _need_bottom_retry = (
+                        "repetition_loop" in ft_fr.lower()
+                        or len(_ft_s) < 40
+                        or _ft_trunc_tag
+                        or not any(
+                            k in ft_low
+                            for k in (
+                                "net amount payable",
+                                "net payable",
+                                "grand total",
+                                "round off",
+                                "rounding",
+                                "gross / gst",
+                                "amount in words",
+                                "invoice value",
+                                "bill amount",
+                                "taxable",
+                                "cgst",
+                                "sgst",
+                                "igst",
+                            )
                         )
-                        strip_tot = float(np_canon.get("invoiceTotal") or 0.0)
-                        target_whole = int(round(amt_w))
-                        # Also match printed whole-rupee Net Payable cell (e.g. 23,851.00 or 23851.00) if partial strip header lacked column label
-                        if abs(strip_tot - amt_w) > 0.01:
-                            for m_num in re.finditer(r"(?<![\d.])([0-9][0-9,]*)\.00\b", np_txt):
-                                if int(m_num.group(1).replace(",", "")) == target_whole:
-                                    strip_tot = float(target_whole)
-                                    break
-                        if strip_tot > 0 and abs(strip_tot - amt_w) <= 0.01:
-                            tx_v = float(ctx.canonical.get("taxableTotal") or 0.0)
-                            cg_v = float(ctx.canonical.get("cgstTotal") or 0.0)
-                            sg_v = float(ctx.canonical.get("sgstTotal") or 0.0)
-                            ig_v = float(ctx.canonical.get("igstTotal") or 0.0)
-                            cs_v = float(ctx.canonical.get("cessTotal") or 0.0)
-                            cn_v = float(ctx.canonical.get("creditNoteTotal") or 0.0)
-                            ptd_v = abs(float(ctx.canonical.get("postTaxDiscountTotal") or 0.0))
+                    )
+                    if _need_bottom_retry:
+                        bot_txt, _ = self.repair_vertical_band_with_meta(
+                            job.invoice_id,
+                            target_img,
+                            Path(job.work_dir),
+                            top_ratio=0.64,
+                            bottom_ratio=1.00,
+                            max_tokens=1400,
+                            prompt="Extract ONLY the tax summary, Gross/GST totals, Scheme Discount, Round Off, Net Amount Payable, and Amount in Words from this invoice bottom section.",
+                            child_name="visual_ocr_footer_bottom_child",
+                        )
+                        if "repetition_loop" in ft_fr.lower() or not ft_txt.strip():
+                            recovered_parts = [bot_txt] if bot_txt.strip() else ([ft_txt] if ft_txt.strip() else [])
+                        else:
+                            recovered_parts = [ft_txt, bot_txt] if bot_txt.strip() else [ft_txt]
+                    else:
+                        recovered_parts = [ft_txt]
+
+                cleaned_parts: List[str] = []
+                for part_txt in recovered_parts:
+                    if not str(part_txt or "").strip():
+                        continue
+                    clean_ft = re.sub(r"<(?:/?t[rdh]|/?tbody|/?thead|/?table)[^>]*$", "", part_txt.strip(), flags=re.IGNORECASE).strip()
+                    if clean_ft.lower().count("<table") > clean_ft.lower().count("</table>"):
+                        clean_ft += "</table>"
+                    cleaned_parts.append(clean_ft)
+
+                if cleaned_parts:
+                    base_txt = ctx.raw_ocr_text or ""
+                    if base_txt.lower().count("<table") > base_txt.lower().count("</table>"):
+                        base_txt += "</table>\n\n"
+                    joined_recovery = "\n\n".join(cleaned_parts)
+                    # On non-truncated bills, drop any duplicate item table re-read by the footer crop
+                    # so only footer summary totals/tax summary/words append.
+                    if not (is_trunc or has_rep_loop) and "<table" in base_txt.lower():
+                        def _strip_dup_item_tbl(m_tbl: re.Match[str]) -> str:
+                            tbl_html = m_tbl.group(0)
+                            low_t = tbl_html.lower()
+                            is_item = bool(re.search(r"\b(?:item\s*name|description\s*of\s*goods|net\s*price|mrp|sr\.?\s*no|qty)\b", low_t))
+                            is_tax_sum = bool(re.search(r"\b(?:tax\s*summary|hsn\s*(?:code)?/sac)\b", low_t))
+                            return "" if (is_item and not is_tax_sum) else tbl_html
+                        joined_recovery = re.sub(r"<table\b[^>]*>.*?</table>", _strip_dup_item_tbl, joined_recovery, flags=re.IGNORECASE | re.DOTALL).strip()
+                    if joined_recovery:
+                        ctx.raw_ocr_text = base_txt + "\n\n" + joined_recovery
+                        if ctx.page_texts:
+                            ctx.page_texts[-1] = self._close_dangling_html_tables(ctx.page_texts[-1] or "") + "\n\n" + joined_recovery
+                    pkt["ocr_truncated"] = False
+                    is_trunc = False
+                    initialize_base_parse(ctx)
+                    self._run_category_wave(ctx, categories)
+                    ctx.canonical = normalize_canonical_dict(
+                        ctx.canonical,
+                        ctx.raw_ocr_text,
+                        qr_einv,
+                        qr_upi_meta=qr_upi,
+                        known_client_gstin=job.client_gstin,
+                        direction_hint=job.direction,
+                        known_client_name=job.client_name,
+                        memory_db=str(job.memory_db or ""),
+                    )
+                    audit, audit_children = run_parallel_category_audits(
+                        ctx.canonical,
+                        categories,
+                        pool=self._audit_pool,
+                        bus=self.bus,
+                        invoice_id=job.invoice_id,
+                        pass_no=ctx.pass_no,
+                        qr_einvoice=qr_einv,
+                        truncated=False,
+                    )
+                    issues_low = " ".join(audit.get("blocking_issues") or []).lower()
+                    raw_low = (ctx.raw_ocr_text or "").lower()
+                    page_shas = list(pkt.get("page_shas") or [])
+                    if (
+                        len(page_shas) == 1
+                        and len(ctx.page_texts) == 1
+                        and str(ctx.page_texts[0] or "").strip()
+                        and not self._has_unclosed_html_table(ctx.page_texts[0])
+                        and len(ctx.canonical.get("rows") or []) >= 1
+                        and float(ctx.canonical.get("invoiceTotal") or 0.0) > 0.0
+                        and bool(audit.get("fully_balanced"))
+                    ):
+                        try:
+                            _ori_rec0 = str(((pkt.get("prep_records") or [{}])[0] or {}).get("ori_label") or "")
+                            self._write_ocr_cache(
+                                page_shas[0],
+                                ctx.page_texts[0],
+                                "band_recovered",
+                                False,
+                                verified_balanced=True,
+                                ori_label=_ori_rec0,
+                            )
+                        except Exception:
+                            pass
+
+            # Verify whole-rupee Net Payable box via bottom 28% strip if Amount-in-Words is exact whole rupees
+            # while extracted invoiceTotal kept paise and no explicit Round Off line was detected.
+            amt_w = float(audit.get("amount_in_words") or 0.0)
+            inv_t = float(ctx.canonical.get("invoiceTotal") or 0.0)
+            ro_v = float(ctx.canonical.get("roundOff") or 0.0)
+            if (
+                amt_w > 0.0
+                and abs(amt_w - round(amt_w)) < 0.001
+                and 0.04 <= abs(inv_t - amt_w) <= 0.99
+                and "round off" not in raw_low
+                and "round-off" not in raw_low
+                and "rounding" not in raw_low
+                and pkt.get("p2_paths")
+            ):
+                np_txt = self.repair_footer_strip(
+                    job.invoice_id,
+                    Path(pkt["p2_paths"][-1]),
+                    Path(job.work_dir),
+                    top_ratio=0.78,
+                    max_tokens=1400,
+                    prompt="Extract only the Tax Summary bottom Total row (especially Net Payable Amt), Round Off, Grand Total, and Amount in words accurately.",
+                    child_name="visual_ocr_net_payable_child",
+                )
+                if np_txt.strip():
+                    np_canon = parse_document_text_to_canonical(
+                        np_txt,
+                        qr_einvoice=qr_einv,
+                        known_client_gstin=job.client_gstin,
+                        direction_hint=job.direction,
+                        qr_upi_meta=qr_upi,
+                        known_client_name=job.client_name,
+                        memory_db=str(job.memory_db or ""),
+                    )
+                    strip_tot = float(np_canon.get("invoiceTotal") or 0.0)
+                    target_whole = int(round(amt_w))
+                    # Also match printed whole-rupee Net Payable cell (e.g. 23,851.00 or 23851.00) if partial strip header lacked column label
+                    if abs(strip_tot - amt_w) > 0.01:
+                        for m_num in re.finditer(r"(?<![\d.])([0-9][0-9,]*)\.00\b", np_txt):
+                            if int(m_num.group(1).replace(",", "")) == target_whole:
+                                strip_tot = float(target_whole)
+                                break
+                    if strip_tot > 0 and abs(strip_tot - amt_w) <= 0.01:
+                        tx_v = float(ctx.canonical.get("taxableTotal") or 0.0)
+                        cg_v = float(ctx.canonical.get("cgstTotal") or 0.0)
+                        sg_v = float(ctx.canonical.get("sgstTotal") or 0.0)
+                        ig_v = float(ctx.canonical.get("igstTotal") or 0.0)
+                        cs_v = float(ctx.canonical.get("cessTotal") or 0.0)
+                        cn_v = float(ctx.canonical.get("creditNoteTotal") or 0.0)
+                        ptd_v = abs(float(ctx.canonical.get("postTaxDiscountTotal") or 0.0))
+                        cand_ro_v = round(strip_tot - (tx_v + cg_v + sg_v + ig_v + cs_v - cn_v - ptd_v), 2)
+                        # Only absorb realistic paise/rupee rounding (never swallow doubled rows or huge totals gap as roundOff)
+                        if abs(cand_ro_v) <= 2.00:
                             ctx.canonical["invoiceTotal"] = round(strip_tot, 2)
-                            ctx.canonical["roundOff"] = round(strip_tot - (tx_v + cg_v + sg_v + ig_v + cs_v - cn_v - ptd_v), 2)
+                            ctx.canonical["roundOff"] = cand_ro_v
                             ctx.raw_ocr_text = (ctx.raw_ocr_text or "") + "\n\n<!-- NET PAYABLE VERIFY -->\n" + np_txt.strip()
                             ctx.canonical = normalize_canonical_dict(
                                 ctx.canonical,
@@ -1673,83 +1679,90 @@ class ManagerAgent:
                                 truncated=is_trunc,
                             )
 
-                # Pass 2 targeted self-correction via direct PeerBus CorrectionDirectives + selective re-audit
-                cross_meta = audit.get("cross_verification") or {}
-                if not audit.get("fully_balanced") or not cross_meta.get("stage1Passed", True):
-                    directives: Dict[str, Dict[str, Any]] = {}
-                    issues_blob = " ".join(audit.get("blocking_issues") or []).lower()
-                    suspects = set(cross_meta.get("suspectFields") or [])
-                    if "gstin" in issues_blob or not audit.get("seller_gstin_valid") or "seller.name" in suspects or "seller.gstin" in suspects:
-                        directives["supplier_identity"] = {"reason": "gstin_or_seller_cross_check"}
-                    if not audit.get("buyer_gstin_valid") or "buyer.name" in suspects or "buyer.gstin" in suspects:
-                        directives["buyer_direction"] = {"reason": "buyer_cross_check"}
-                    if "invoiceNumber" in suspects and "invoice_header" in categories:
-                        directives["invoice_header"] = {"reason": "invoice_number_cross_check"}
-                    if audit.get("bad_rows") or not audit.get("slab_match") or not audit.get("tax_match"):
-                        for dc in ("line_items", "hsn_classification", "tax_summary_slab"):
-                            if dc in categories:
-                                directives[dc] = {"reason": "row_or_slab_mismatch"}
-                    if not audit.get("grand_balanced") or not audit.get("words_match") or "invoiceTotal" in suspects:
-                        if "totals_words" in categories:
-                            directives["totals_words"] = {"reason": "grand_total_or_words_mismatch"}
+            # Pass 2 targeted self-correction via direct PeerBus CorrectionDirectives + selective re-audit
+            cross_meta = audit.get("cross_verification") or {}
+            if not audit.get("fully_balanced") or not cross_meta.get("stage1Passed", True):
+                directives: Dict[str, Dict[str, Any]] = {}
+                issues_blob = " ".join(audit.get("blocking_issues") or []).lower()
+                suspects = set(cross_meta.get("suspectFields") or [])
+                if "gstin" in issues_blob or not audit.get("seller_gstin_valid") or "seller.name" in suspects or "seller.gstin" in suspects:
+                    directives["supplier_identity"] = {"reason": "gstin_or_seller_cross_check"}
+                if not audit.get("buyer_gstin_valid") or "buyer.name" in suspects or "buyer.gstin" in suspects:
+                    directives["buyer_direction"] = {"reason": "buyer_cross_check"}
+                if "invoiceNumber" in suspects and "invoice_header" in categories:
+                    directives["invoice_header"] = {"reason": "invoice_number_cross_check"}
+                if audit.get("bad_rows") or not audit.get("slab_match") or not audit.get("tax_match"):
+                    for dc in ("line_items", "hsn_classification", "tax_summary_slab"):
+                        if dc in categories:
+                            directives[dc] = {"reason": "row_or_slab_mismatch"}
+                if not audit.get("grand_balanced") or not audit.get("words_match") or "invoiceTotal" in suspects:
+                    if "totals_words" in categories:
+                        directives["totals_words"] = {"reason": "grand_total_or_words_mismatch"}
 
-                    if directives:
-                        ctx.pass_no = 2
-                        self.tracker.transition(job.invoice_id, "SELF_CORRECT", {"passCount": 2})
-                        for target_agent, d_payload in directives.items():
-                            self.bus.publish("auditor_agent", target_agent, "correction_directive", ctx.invoice_id, d_payload, pass_no=2)
-                        self._run_category_wave(ctx, list(directives.keys()), directives=directives)
-                        ctx.canonical = normalize_canonical_dict(
-                            ctx.canonical,
-                            ctx.raw_ocr_text,
-                            qr_einv,
-                            qr_upi_meta=qr_upi,
-                            known_client_gstin=job.client_gstin,
-                            direction_hint=job.direction,
-                            known_client_name=job.client_name,
-                            memory_db=str(job.memory_db or ""),
-                        )
-                        # Re-audit only the affected categories in parallel and merge into the 1:1 audit children list
-                        re_cats = [c for c in categories if c in directives] or list(directives.keys())
-                        new_audit, updated_children = run_parallel_category_audits(
-                            ctx.canonical,
-                            re_cats,
-                            pool=self._audit_pool,
-                            bus=self.bus,
-                            invoice_id=job.invoice_id,
-                            pass_no=2,
-                            qr_einvoice=qr_einv,
-                            truncated=is_trunc,
-                        )
-                        by_cat = {c["category"]: c for c in updated_children}
-                        merged_children = [by_cat.get(c["category"], c) for c in audit_children]
-                        for c_rec in updated_children:
-                            if all(m["category"] != c_rec["category"] for m in merged_children):
-                                merged_children.append(c_rec)
-                        audit = new_audit
-                        audit["auditAgentCount"] = len(merged_children)
-                        audit["categoryAgentCount"] = len(categories)
-                        audit["perAgentAudit"] = merged_children
-                        audit_children = merged_children
+                if directives:
+                    ctx.pass_no = 2
+                    self.tracker.transition(job.invoice_id, "SELF_CORRECT", {"passCount": 2})
+                    for target_agent, d_payload in directives.items():
+                        self.bus.publish("auditor_agent", target_agent, "correction_directive", ctx.invoice_id, d_payload, pass_no=2)
+                    self._run_category_wave(ctx, list(directives.keys()), directives=directives)
+                    ctx.canonical = normalize_canonical_dict(
+                        ctx.canonical,
+                        ctx.raw_ocr_text,
+                        qr_einv,
+                        qr_upi_meta=qr_upi,
+                        known_client_gstin=job.client_gstin,
+                        direction_hint=job.direction,
+                        known_client_name=job.client_name,
+                        memory_db=str(job.memory_db or ""),
+                    )
+                    # Re-audit only the affected categories in parallel and merge into the 1:1 audit children list
+                    re_cats = [c for c in categories if c in directives] or list(directives.keys())
+                    new_audit, updated_children = run_parallel_category_audits(
+                        ctx.canonical,
+                        re_cats,
+                        pool=self._audit_pool,
+                        bus=self.bus,
+                        invoice_id=job.invoice_id,
+                        pass_no=2,
+                        qr_einvoice=qr_einv,
+                        truncated=is_trunc,
+                    )
+                    by_cat = {c["category"]: c for c in updated_children}
+                    merged_children = [by_cat.get(c["category"], c) for c in audit_children]
+                    for c_rec in updated_children:
+                        if all(m["category"] != c_rec["category"] for m in merged_children):
+                            merged_children.append(c_rec)
+                    audit = new_audit
+                    audit["auditAgentCount"] = len(merged_children)
+                    audit["categoryAgentCount"] = len(categories)
+                    audit["perAgentAudit"] = merged_children
+                    audit_children = merged_children
 
-                self.tracker.record_audit_children(job.invoice_id, audit_children)
-                ctx.audit = audit
-                pkt["audit_children"] = audit_children
-                self.bus.publish(
-                    "auditor_agent",
-                    "final_handoff",
-                    "audit_verdict",
-                    ctx.invoice_id,
-                    {
-                        "fullyBalanced": bool(audit.get("fully_balanced")),
-                        "blockingCount": len(audit.get("blocking_issues") or []),
-                        "auditAgentCount": len(audit_children),
-                    },
-                    pass_no=ctx.pass_no,
-                )
-                self._q_handoff.put(pkt)
-            except Exception as ex:
-                self._mark_job_failed(pkt, f"Stage4 Auditor error: {ex}")
+            self.tracker.record_audit_children(job.invoice_id, audit_children)
+            ctx.audit = audit
+            pkt["audit_children"] = audit_children
+            self.bus.publish(
+                "auditor_agent",
+                "final_handoff",
+                "audit_verdict",
+                ctx.invoice_id,
+                {
+                    "fullyBalanced": bool(audit.get("fully_balanced")),
+                    "blockingCount": len(audit.get("blocking_issues") or []),
+                    "auditAgentCount": len(audit_children),
+                },
+                pass_no=ctx.pass_no,
+            )
+            self._q_handoff.put(pkt)
+        except Exception as ex:
+            self._mark_job_failed(pkt, f"Stage4 Auditor error: {ex}")
+
+    def _run_audit_stage(self) -> None:
+        while True:
+            pkt = self._q_audit.get()
+            if pkt is None:
+                break
+            self._audit_job_pool.submit(self._audit_one_job, pkt)
 
     # ---------------- Stage 5: Dedicated Continuous FinalHandoffAgent ----------------
     def _handoff_one_job(self, pkt: Dict[str, Any]) -> None:
@@ -2155,25 +2168,37 @@ def detect_separate_invoices_across_pages(
         total = float(pc.get("invoiceTotal") or 0.0)
 
         has_pm = False
+        explicit_pages: set[int] = set()
         for m_pm in _re_page_m.finditer(pt):
             try:
-                if int(m_pm.group(2)) > 1:
+                p_num, p_tot = int(m_pm.group(1)), int(m_pm.group(2))
+                if 1 <= p_num <= max(1, p_tot):
+                    explicit_pages.add(p_num)
+                if p_tot > 1:
                     has_pm = True
-                    break
             except Exception:
                 pass
         if not has_pm and _re_cont.search(pt):
             has_pm = True
-        if not has_pm and idx > 1:
-            m_sl = _re_sl2.search(pt)
-            if m_sl:
-                try:
-                    if 2 <= int(m_sl.group(1)) <= 500:
-                        has_pm = True
-                except Exception:
-                    pass
+        first_sl = 0
+        m_sl = _re_sl2.search(pt)
+        if m_sl:
+            try:
+                first_sl = int(m_sl.group(1))
+            except Exception:
+                first_sl = 0
+        if not has_pm and idx > 1 and 2 <= first_sl <= 500:
+            has_pm = True
         if has_pm:
             any_multi_page_marker = True
+
+        desc_keys: List[str] = []
+        for r_item in (pc.get("rows") or []):
+            if not isinstance(r_item, dict):
+                continue
+            d_clean = re.sub(r"[^A-Z0-9]", "", str(r_item.get("description") or "").upper())
+            if len(d_clean) >= 6:
+                desc_keys.append(d_clean[:24])
 
         standalone_balanced = (
             not has_pm
@@ -2192,6 +2217,10 @@ def detect_separate_invoices_across_pages(
                 "taxableTotal": round(taxable, 2),
                 "invoiceTotal": round(total, 2),
                 "hasMultiPageMarker": has_pm,
+                "explicitPages": sorted(explicit_pages),
+                "firstSl": first_sl,
+                "rowCount": len(pc.get("rows") or []),
+                "_descKeySet": set(desc_keys),
                 "standaloneBalanced": standalone_balanced,
             }
         )
@@ -2209,6 +2238,20 @@ def detect_separate_invoices_across_pages(
                 reasons.append("distinct_irn")
             if a.get("sellerGstin") and b.get("sellerGstin") and a["sellerGstin"] != b["sellerGstin"]:
                 reasons.append("distinct_seller_gstin")
+            # Duplicate same-page photo detection (e.g. two photos of Page 1 of E89660 merged together, doubling all rows)
+            sa_d = a.get("_descKeySet") or set()
+            sb_d = b.get("_descKeySet") or set()
+            min_d = min(len(sa_d), len(sb_d))
+            desc_overlap = (len(sa_d & sb_d) / float(min_d)) if min_d > 0 else 0.0
+            exp_a = set(a.get("explicitPages") or [])
+            exp_b = set(b.get("explicitPages") or [])
+            same_exp_page = bool(exp_a and exp_b and (exp_a & exp_b))
+            distinct_exp_page = bool(exp_a and exp_b and not (exp_a & exp_b))
+            if not distinct_exp_page:
+                if min_d >= 3 and desc_overlap >= 0.65:
+                    reasons.append("duplicate_same_page_rows")
+                elif same_exp_page and ((min_d >= 2 and desc_overlap >= 0.40) or (a.get("firstSl") == 1 and b.get("firstSl") == 1 and min_d >= 2)):
+                    reasons.append("duplicate_explicit_page_number")
             if not any_multi_page_marker:
                 na, nb = a.get("normInvoiceNumber") or "", b.get("normInvoiceNumber") or ""
                 if len(na) >= 2 and len(nb) >= 2 and na != nb:
@@ -2221,6 +2264,9 @@ def detect_separate_invoices_across_pages(
                         and abs(float(a.get("invoiceTotal") or 0.0) - float(b.get("invoiceTotal") or 0.0)) > 1.0
                     ):
                         reasons.append("distinct_standalone_balanced_totals")
+
+    for p in page_infos:
+        p.pop("_descKeySet", None)
 
     uniq_reasons = sorted(set(reasons))
     if not uniq_reasons:
