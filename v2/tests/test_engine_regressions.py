@@ -617,6 +617,7 @@ class EngineRegressionTests(unittest.TestCase):
 
     def test_stage2_cross_verify_with_text_ai_repairs_and_verifies(self) -> None:
         import json
+        import os
         import tempfile
         from unittest import mock
         import hybrid_merger
@@ -1467,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.37")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.38")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4364,6 +4365,7 @@ Net Amount Payable 7515.00"""
     def test_v21014_queue_regressions_all_fixes(self) -> None:
         import json
         import sqlite3
+        import os
         import tempfile
         from unittest import mock
         import cv2
@@ -4671,7 +4673,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.37")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.38")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4830,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.37")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.38")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5290,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.37")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.38")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5413,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.37")
+                self.assertEqual(health["workerVersion"], "2.10.38")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5614,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.37")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.38")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -7046,6 +7048,7 @@ Invoice NO: E87029
         """v2.10.34: Fast ConnectionRefused during a 3-5s GPU worker auto-update restart must retry and recover instead of falling back to local CPU."""
         import json
         import os
+        import os
         import tempfile
         from unittest import mock
 
@@ -7085,6 +7088,7 @@ Invoice NO: E87029
 
     def test_v21035_6gb_vram_2slot_skip_non_coresident_glm_and_smart_force_deep(self):
         """v2.10.35: 6 GB GPU uses -np 2 -c 10240, skips non-coresident GLM-OCR swaps, and smart force_deep skips Qwen when fresh LightOnOCR already balanced."""
+        import os
         import tempfile
         from unittest import mock
 
@@ -7166,6 +7170,7 @@ Invoice NO: E87029
 
     def test_v21036_smart_auto_switch_cpu_ocr_overflow_during_remote_qwen(self):
         """v2.10.36: Smart Auto-Switch routes LightOnOCR small crops & 1 overflow page to local CPU while remote GPU is in Qwen, never stacks >1 onto CPU, disables on <11.5GB RAM, and never runs Qwen on CPU."""
+        import os
         import tempfile
         from unittest import mock
 
@@ -7193,14 +7198,18 @@ Invoice NO: E87029
                 qwen_warm_cfg = {"url": "http://192.168.1.11:8081", "apiKey": "", "health": {"activeRole": "qwen", "busyRequests": 0, "ocrParallelSlots": 2}}
                 ocr_busy_cfg = {"url": "http://192.168.1.11:8081", "apiKey": "", "health": {"activeRole": "ocr", "busyRequests": 2, "ocrParallelSlots": 2}}
 
-                # 1. Decision gates on 16 GB RAM host (8.5 GB free)
+                # 1. Decision gates on 16 GB RAM host (8.5 GB free):
+                # v2.10.38: Full pages stay on GPU by default (small_crop=False -> False) so CPU never burns 60-125s/page,
+                # while tiny crops (small_crop=True -> True) still offload to CPU during Qwen, and explicit opt-in works.
                 with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(15.8, 8.5)):
-                    self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
                     self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=True))
                     self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=False))
                     self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=True))
                     self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=False))
                     self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=True))
+                    with mock.patch.dict(os.environ, {"AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
+                        self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
 
                 # 1b. Multi-GPU pool with another free GPU must NEVER fall back to CPU overflow
                 multi_gpu_one_free = {
@@ -7243,19 +7252,25 @@ Invoice NO: E87029
                      mock.patch.object(batch_manager, "get_remote_gpu_config", return_value=qwen_busy_cfg), \
                      mock.patch.object(batch_manager, "RemoteLlamaSession", _FakeRemote), \
                      mock.patch.object(mgr, "_ensure_local_ocr_session", return_value=_FakeLocal()):
-                    r1 = mgr._ocr_single_page_child(1, img_p, "sha1", td_p / "logs", "INV-1", None, bypass_cache=True)
-                    self.assertEqual(r1["text"], "LOCAL_CPU_SMART")
-                    self.assertEqual(len(local_calls), 1)
-                    self.assertEqual(len(remote_calls), 0)
-
-                    # Simulate CPU overflow slot busy -> 2nd concurrent page goes straight to Remote GPU (no CPU stacking!)
-                    mgr._cpu_overflow_lock.acquire()
-                    try:
-                        r2 = mgr._ocr_single_page_child(1, img_p, "sha2", td_p / "logs", "INV-2", None, bypass_cache=True)
-                    finally:
-                        mgr._cpu_overflow_lock.release()
-                    self.assertEqual(r2["text"], "REMOTE_GPU")
+                    # Default (v2.10.38): full page goes straight to Remote GPU (no slow 120s CPU burn)
+                    r0 = mgr._ocr_single_page_child(1, img_p, "sha0", td_p / "logs", "INV-0", None, bypass_cache=True)
+                    self.assertEqual(r0["text"], "REMOTE_GPU")
                     self.assertEqual(len(remote_calls), 1)
+                    self.assertEqual(len(local_calls), 0)
+
+                    # With explicit full-page opt-in: 1st overflows to local CPU, 2nd stays on Remote GPU (no CPU stacking!)
+                    with mock.patch.dict(os.environ, {"AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
+                        r1 = mgr._ocr_single_page_child(1, img_p, "sha1", td_p / "logs", "INV-1", None, bypass_cache=True)
+                        self.assertEqual(r1["text"], "LOCAL_CPU_SMART")
+                        self.assertEqual(len(local_calls), 1)
+
+                        mgr._cpu_overflow_lock.acquire()
+                        try:
+                            r2 = mgr._ocr_single_page_child(1, img_p, "sha2", td_p / "logs", "INV-2", None, bypass_cache=True)
+                        finally:
+                            mgr._cpu_overflow_lock.release()
+                        self.assertEqual(r2["text"], "REMOTE_GPU")
+                        self.assertEqual(len(remote_calls), 2)
             finally:
                 mgr.shutdown()
 
@@ -7338,6 +7353,7 @@ Invoice NO: E87029
 
     def test_v21036_unlimited_cpu_prestage_and_gpu_priority_queue(self):
         """v2.10.36: Unlimited CPU pre-staging prepares invoices on CPU, respects low-RAM guard, skips Stage 1 on reuse, and prioritizes PREP_READY ahead of unprepared jobs."""
+        import os
         import tempfile
         from unittest import mock
         from PIL import Image
@@ -7573,6 +7589,50 @@ Invoice NO: E87029
         bm_src = (Path(__file__).resolve().parents[1] / "engine" / "batch_manager.py").read_text(encoding="utf-8")
         self.assertNotIn('"audit_not_balanced"', bm_src)
         self.assertIn("timeout_s=150", bm_src)
+
+    def test_v21038_permanent_speed_reocr_isolation_and_metro_words_guard(self):
+        """v2.10.38: Guard 3B heals severely corrupted single-row taxableTotal (16.0 vs Amount-in-Words 5078.29 & 18% GST 774.66),
+        escalate_with_qwen enforces 1024px / 120s timeout / 210s multi-page budget, extract_worker skips duplicate Stage 2.5
+        and always ensures parent dir before .json.tmp writes, and C# Region Re-OCR isolates work dirs in Cache\\ReocrWork."""
+        # 1. Guard 3B: Metro 29M31G0003141841 with taxableTotal=16.0, cgst=387.33, sgst=387.33, words=5078.29
+        metro_bad_tx = {
+            "seller": {"name": "Reliance Cash and Carry Limited", "gstin": "29AACCM4684P1ZN"},
+            "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "29M31G0003141841",
+            "invoiceDate": "2026-10-29",
+            "taxableTotal": 16.0,
+            "cgstTotal": 387.33,
+            "sgstTotal": 387.33,
+            "igstTotal": 0.0,
+            "invoiceTotal": 790.66,
+            "rows": [
+                {"description": "Glow & Lovely Cream", "hsnSac": "33041000", "quantity": 1, "rate": 5078.29, "discount": 681.71, "taxable": 16.0, "gstRate": 18.0, "cgst": 1.44, "sgst": 1.44, "igst": 0.0, "lineTotal": 18.88},
+            ],
+        }
+        norm_3b = gst_parser.normalize_canonical_dict(
+            metro_bad_tx,
+            raw_text="Amount in Words: INR Five Thousand Seventy Eight and Twenty Nine Paise Only",
+            known_client_gstin="29ABZPB5530G1ZE",
+            direction_hint="purchase",
+        )
+        self.assertAlmostEqual(norm_3b["taxableTotal"], 4303.63, places=2)
+        self.assertAlmostEqual(norm_3b["invoiceTotal"], 5078.29, places=2)
+        self.assertAlmostEqual(norm_3b["rows"][0]["taxable"], 4303.63, places=2)
+        self.assertAlmostEqual(norm_3b["rows"][0]["cgst"], 387.33, places=2)
+        self.assertTrue(norm_3b["_audit"]["fully_balanced"])
+
+        # 2. Verify Qwen 1024px / 120s timeout / 210s budget & extract_worker duplicate Stage2.5 + mkdir guards
+        v2_root = Path(__file__).resolve().parents[1]
+        hm_src = (v2_root / "engine" / "hybrid_merger.py").read_text(encoding="utf-8")
+        ew_src = (v2_root / "engine" / "extract_worker.py").read_text(encoding="utf-8")
+        orch_src = (v2_root / "src" / "InvoiceVisionChild.Core" / "InvoiceExtractionOrchestrator.cs").read_text(encoding="utf-8")
+        self.assertIn("qwen_max_side = 1024", hm_src)
+        self.assertIn("per_page_timeout_s = 120", hm_src)
+        self.assertIn("total_budget_s = 210.0", hm_src)
+        self.assertIn('stage25Attempted', ew_src)
+        self.assertIn("tmp_out.parent.mkdir(parents=True, exist_ok=True)", ew_src)
+        self.assertIn('"ReocrWork"', orch_src)
+        self.assertIn("snappedRegions", orch_src)
 
 
 if __name__ == "__main__":

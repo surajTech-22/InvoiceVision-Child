@@ -352,11 +352,13 @@ class ManagerAgent:
             return get_remote_gpu_config(self.cache_dir)
 
     def _can_smart_cpu_ocr_overflow(self, rcfg: Optional[Dict[str, Any]], *, small_crop: bool = False) -> bool:
-        """v2.10.36 Smart Auto-Switch: offload LightOnOCR small crops (and at most 1 overflow page)
-        to the Main PC's CPU ONLY while ALL online GPUs in the pool are locked in heavy exclusive
-        'qwen'/'bank_ocr' work — eliminating qwen<->ocr VRAM swaps on 6 GB GPUs without ever
-        running Qwen on CPU or preferring CPU over another free GPU."""
+        """v2.10.38 Smart Auto-Switch: offload ONLY tiny LightOnOCR crops (footer/header strips, ~12-18s)
+        to Main PC CPU while ALL online GPUs are locked in heavy exclusive 'qwen'/'bank_ocr' work —
+        avoiding qwen<->ocr VRAM swaps without ever dumping slow 60-125s full pages onto local CPU
+        (full-page CPU overflow stays OFF unless explicitly enabled via AAH_SMART_CPU_FULLPAGE_OVERFLOW=1)."""
         if not rcfg or os.environ.get("AAH_DISABLE_SMART_CPU_OCR_OVERFLOW", "") == "1":
+            return False
+        if not small_crop and os.environ.get("AAH_SMART_CPU_FULLPAGE_OVERFLOW", "") != "1":
             return False
         # Only use shared warm_daemon (or explicit opt-in) so we never spawn multiple 2 GB local CPU llama-servers.
         if self.daemon_log_dir is None and os.environ.get("AAH_SMART_CPU_OCR_OVERFLOW", "") != "1":
@@ -373,7 +375,7 @@ class ManagerAgent:
         in_heavy = active_r in ("qwen", "bank_ocr") or target_r in ("qwen", "bank_ocr")
         if not in_heavy:
             return False
-        # Full-page CPU overflow only triggers when the remote GPU is actively executing heavy work right now;
+        # Full-page CPU overflow (when explicitly enabled) only triggers when remote GPU is actively executing heavy work;
         # tiny footer/band crops also route to CPU if warm Qwen is resident so we don't evict 3.35 GB Qwen.
         if not small_crop and busy_n <= 0:
             return False
@@ -393,7 +395,9 @@ class ManagerAgent:
                 eff_log_dir = self.daemon_log_dir or log_dir
                 eff_log_dir.mkdir(parents=True, exist_ok=True)
                 eff_ctx = 8192 if self.llama_parallel <= 1 else (16384 * self.llama_parallel)
-                eff_threads = max(4, min(self.threads, 8))
+                # Leave >=2 CPU cores free for Windows/AAH UI and Stage-1 pre-staging
+                cpu_cnt = os.cpu_count() or 8
+                eff_threads = max(2, min(self.threads, max(2, cpu_cnt - 2), 6))
                 sess = LlamaServerSession(
                     str(self.llama_server),
                     str(self.lighton_model),
@@ -2630,6 +2634,8 @@ class ManagerAgent:
                     and not (_has_visual_qwen and _table_math_broken)
                     and should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical"), trace=trace)
                 ):
+                    if isinstance(trace, dict):
+                        trace["stage25Attempted"] = True
                     try:
                         self._run_text_or_remote(
                             eff_text_model,
@@ -2666,6 +2672,8 @@ class ManagerAgent:
                     and not (job.mode == "hybrid" and need_esc)
                     and (job.mode == "qwen" or bool(cur_audit.get("needs_ai_crosscheck")))
                 ):
+                    if isinstance(trace, dict):
+                        trace["stage25Attempted"] = True
                     try:
                         self._run_text_or_remote(
                             eff_text_model,
@@ -3185,6 +3193,7 @@ def serve_warm_daemon(
                         2,
                     )
                     tmp_out = out_p.with_suffix(".json.tmp")
+                    tmp_out.parent.mkdir(parents=True, exist_ok=True)
                     tmp_out.write_text(json.dumps(wo, indent=2, ensure_ascii=False), encoding="utf-8")
                     os.replace(tmp_out, out_p)
                     body = json.dumps({"ok": True, "engineUsed": wo["engineUsed"], "balanced": bool((wo["audit"] or {}).get("fully_balanced"))}).encode("utf-8")
@@ -3232,6 +3241,7 @@ def serve_warm_daemon(
                     )
                     wo["elapsedSec"] = round(float(wo.get("elapsedSec") or 0.0) + (time.perf_counter() - t_xv0), 2)
                     tmp_out = out_p.with_suffix(".json.tmp")
+                    tmp_out.parent.mkdir(parents=True, exist_ok=True)
                     tmp_out.write_text(json.dumps(wo, indent=2, ensure_ascii=False), encoding="utf-8")
                     os.replace(tmp_out, out_p)
                     xv_meta = (wo.get("audit") or {}).get("two_stage_verification") or {}
@@ -3288,6 +3298,7 @@ def serve_warm_daemon(
                     if res.get("fullyBalanced") or res.get("improved") or not res.get("skipped"):
                         wo["elapsedSec"] = round(float(wo.get("elapsedSec") or 0.0) + (time.perf_counter() - t_tx0), 2)
                         tmp_out = out_p.with_suffix(".json.tmp")
+                        tmp_out.parent.mkdir(parents=True, exist_ok=True)
                         tmp_out.write_text(json.dumps(wo, indent=2, ensure_ascii=False), encoding="utf-8")
                         os.replace(tmp_out, out_p)
                     body = json.dumps(

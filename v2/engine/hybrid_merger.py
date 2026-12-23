@@ -1814,22 +1814,37 @@ def escalate_with_qwen(
     qwen_dir.mkdir(parents=True, exist_ok=True)
     log_dir = work_dir / "logs"
     qwen_replies: List[str] = []
+    # v2.10.38: Use 1024px max side (saves ~40% Qwen vision tokens & prevents 6 GB VRAM WDDM spill),
+    # smart per-page max_tokens (1800 single / 1400 multi-page), 120s per-page timeout, and 210s total
+    # multi-page budget so a 3-page invoice can NEVER stall for 8 minutes (497s).
+    qwen_max_side = 1024
+    per_page_max_tokens = 1800 if len(p2_paths) <= 1 else 1400
+    per_page_timeout_s = 120
+    total_budget_s = 210.0
+    t_qwen_start = time.monotonic()
     with _vision_server_ctx(llama_server, qwen_model, qwen_mmproj, log_dir, threads=threads, server_session=server_session) as srv:
         for idx, p2_img in enumerate(p2_paths, 1):
+            if idx > 1 and (time.monotonic() - t_qwen_start) >= total_budget_s:
+                break
             if progress_cb:
                 progress_cb(70 + int(22 * idx / max(1, len(p2_paths))), f"Qwen3-VL-4B verifying page {idx}/{len(p2_paths)}...")
             bgr = cv2.imread(str(p2_img))
             q_img = p2_img
-            if bgr is not None and max(bgr.shape[:2]) > 1280:
+            if bgr is not None and max(bgr.shape[:2]) > qwen_max_side:
                 q_img = qwen_dir / p2_img.name
-                cv2.imwrite(str(q_img), resize_max_side(bgr, 1280))
-            reply = srv.chat_image(
-                img_to_data_url(str(q_img)),
-                qwen_prompt,
-                max_tokens=2400,
-                timeout_s=600,
-                json_schema=QWEN_INVOICE_JSON_SCHEMA,
-            )
+                cv2.imwrite(str(q_img), resize_max_side(bgr, qwen_max_side))
+            try:
+                reply = srv.chat_image(
+                    img_to_data_url(str(q_img)),
+                    qwen_prompt,
+                    max_tokens=per_page_max_tokens,
+                    timeout_s=per_page_timeout_s,
+                    json_schema=QWEN_INVOICE_JSON_SCHEMA,
+                )
+            except Exception:
+                if qwen_replies or canon_lighton is not None:
+                    break
+                raise
             qwen_replies.append(reply)
 
     raw_replies = [strip_repetitive_terms_loop(str(r or "")) for r in qwen_replies]

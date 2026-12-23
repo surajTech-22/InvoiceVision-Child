@@ -530,8 +530,42 @@ public partial class MainWindow : Window
         }
         _currentResult.UserApproved = !hasErrors;
         AgentCalculationEngine.BuildOrRefreshAgentViews(_currentResult);
+
+        // v2.10.38: If launched from AAH and the live Queue\SCAN-...\ folder was already removed/rejected/confirmed
+        // in AAH while this window was open, save safely to Cache\SavedCopies instead of recreating a phantom Queue dir.
+        var launchedFromAah = _launch.ClientId > 0 || !string.IsNullOrWhiteSpace(_launch.ScanId);
+        var aahScanFolderMissing = false;
+        if (launchedFromAah && !string.IsNullOrWhiteSpace(target))
+        {
+            try
+            {
+                var targetDir = Path.GetDirectoryName(Path.GetFullPath(target));
+                var scanDir = !string.IsNullOrWhiteSpace(targetDir) &&
+                              Path.GetFileName(targetDir).Equals("ChildHandoff", StringComparison.OrdinalIgnoreCase)
+                    ? Path.GetDirectoryName(targetDir)
+                    : targetDir;
+                if (!string.IsNullOrWhiteSpace(scanDir) && !Directory.Exists(scanDir))
+                {
+                    aahScanFolderMissing = true;
+                    var fallbackDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "InvoiceVisionChild",
+                        "Cache",
+                        "SavedCopies");
+                    Directory.CreateDirectory(fallbackDir);
+                    var safeName = string.IsNullOrWhiteSpace(_currentResult.InvoiceNumber)
+                        ? (_launch.ScanId ?? "invoice")
+                        : _currentResult.InvoiceNumber;
+                    foreach (var bad in Path.GetInvalidFileNameChars())
+                        safeName = safeName.Replace(bad, '_');
+                    target = Path.Combine(fallbackDir, $"{safeName}_{DateTime.Now:yyyyMMdd_HHmmss}.json");
+                }
+            }
+            catch { }
+        }
+
         InvoiceExtractionOrchestrator.WriteJsonAtomically(target, _currentResult);
-        if (!hasErrors)
+        if (!hasErrors && !aahScanFolderMissing)
         {
             try
             {
@@ -557,10 +591,21 @@ public partial class MainWindow : Window
         }
         _lastSavedResultPath = target;
 
-        var launchedFromAah = _launch.ClientId > 0 || !string.IsNullOrWhiteSpace(_launch.ScanId);
         if (launchedFromAah)
         {
             var timeTag = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            if (aahScanFolderMissing)
+            {
+                VerifyBannerText.Text = $"⚠ Scan already removed from AAH queue · Saved local copy ({timeTag})";
+                StatusFooterText.Text = $"This scan was already confirmed or rejected in AAH. Saved local copy to {target} (use AAH ✕ Rejected → Restore if needed).";
+                MessageBox.Show(
+                    this,
+                    $"This scan was already confirmed or removed from AAH's active queue while InvoiceVision was open.\n\nA backup copy was safely saved to:\n{target}\n\nIf you rejected it by mistake, open AAH's ✕ Rejected history drawer and click Restore.",
+                    "Scan Already Removed in AAH",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                return;
+            }
             VerifyBannerText.Text = $"✓ Saved & passed to AAH ({timeTag}) · Score {_currentResult.Verification.Score}/100 ({_currentResult.InvoiceTotal:N2})";
             StatusFooterText.Text = _currentResult.PendingLearnedLabels.Count > 0
                 ? $"Saved & passed to AAH ({timeTag}) · {_currentResult.PendingLearnedLabels.Count} pending label(s) will save for supplier + globally on Confirm in AAH: {target}"

@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.37"
+WORKER_VERSION = "2.10.38"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()
@@ -1209,8 +1209,8 @@ class _GpuRoleScheduler:
             other = self._next_other_with_waiters(cur)
             chosen = ""
             cur_conc = self._group_concurrency.get(cur, 1)
-            # v2.10.33: Cap exclusive 'qwen' streak to 1 when faster OCR/table work is waiting so
-            # back-to-back 60-90s Qwen escalations never starve 3-slot LightOnOCR bills for 4-5 minutes.
+            # v2.10.33/38: Cap exclusive 'qwen' streak to 1 when faster OCR/table work is waiting so
+            # back-to-back Qwen escalations never starve fast LightOnOCR bills.
             if cur == "qwen":
                 streak_cap = 1
             elif cur in ("bank_ocr", "small") and cur_conc > 1:

@@ -760,6 +760,7 @@ def main() -> int:
         if not res_reg.get("ok"):
             raise RuntimeError(f"User region re-OCR failed: {res_reg.get('reason', 'unknown')}")
         tmp_out = eff_out.with_suffix(".json.tmp")
+        tmp_out.parent.mkdir(parents=True, exist_ok=True)
         tmp_out.write_text(json.dumps(wo, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp_out, eff_out)
         emit_progress(args.progress, 100, f"Region Re-OCR updated: {', '.join(res_reg.get('regionsUpdated') or [])}")
@@ -853,6 +854,19 @@ def main() -> int:
         audit_pl = payload_dict.get("audit") or {}
         raw_pl = str(payload_dict.get("rawOcrText") or "").strip()
         trace_pl = payload_dict.get("agentPipelineTrace") if isinstance(payload_dict.get("agentPipelineTrace"), dict) else None
+        # v2.10.38: Never re-run Stage 2.5 TextAI if daemon already attempted it, or when visual Qwen3-VL-4B
+        # is available and table/tax/slab math is broken (eliminates wasted 70-120s extra Qwen pass).
+        if trace_pl and (trace_pl.get("stage25Attempted") or trace_pl.get("stage25TextAi")):
+            return False
+        mmproj_chk = Path(getattr(args, "qwen_mmproj", "") or defaults["qwen_mmproj"])
+        table_math_broken = bool(
+            not audit_pl.get("taxable_match")
+            or not audit_pl.get("tax_match")
+            or not audit_pl.get("slab_match")
+            or bool(audit_pl.get("bad_rows"))
+        )
+        if mmproj_chk.is_file() and table_math_broken:
+            return False
         if not should_attempt_stage25_text_ai(audit_pl, raw_pl, payload_dict.get("canonical"), trace=trace_pl):
             return False
         q_txt = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
@@ -910,6 +924,7 @@ def main() -> int:
                     _refresh_payload_agent_regions(payload_dict)
                 payload_dict["elapsedSec"] = round(float(payload_dict.get("elapsedSec") or 0.0) + (time.perf_counter() - t_tx0), 2)
                 tmp_path = out_path.with_suffix(".json.tmp")
+                tmp_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_path.write_text(json.dumps(payload_dict, indent=2, ensure_ascii=False), encoding="utf-8")
                 os.replace(tmp_path, out_path)
             return bool(res.get("fullyBalanced"))
@@ -938,6 +953,7 @@ def main() -> int:
         _refresh_payload_agent_regions(payload_dict)
         payload_dict["elapsedSec"] = round(float(payload_dict.get("elapsedSec") or 0.0) + (time.perf_counter() - t_esc0), 2)
         tmp_path = out_path.with_suffix(".json.tmp")
+        tmp_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path.write_text(json.dumps(payload_dict, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp_path, out_path)
         return payload_dict
@@ -1008,6 +1024,7 @@ def main() -> int:
             _refresh_payload_agent_regions(payload_dict)
             payload_dict["elapsedSec"] = round(float(payload_dict.get("elapsedSec") or 0.0) + (time.perf_counter() - t_xv0), 2)
             tmp_path = out_path.with_suffix(".json.tmp")
+            tmp_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path.write_text(json.dumps(payload_dict, indent=2, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp_path, out_path)
             return True
@@ -1358,6 +1375,7 @@ def main() -> int:
 
     tmp_path = out_path.with_suffix(".json.tmp")
     result = run_extraction(args)
+    tmp_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp_path, out_path)
     emit_progress(args.progress, 100, f"Done in {result['elapsedSec']}s ({result['engineUsed']})")

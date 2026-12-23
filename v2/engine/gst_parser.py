@@ -5646,6 +5646,30 @@ def normalize_canonical_dict(
                 _r0["taxable"] = taxable_total
                 _r0["lineTotal"] = inv_total
 
+        # Guard 3B (v2.10.38): Single-row severely corrupted tiny taxableTotal (e.g. Metro 29M31G0003141841
+        # where OCR put '16.0' into taxableTotal while header tax=774.66 and Amount-in-Words=5078.29
+        # reconcile to exact 18% GST: 5078.29 - 774.66 = 4303.63, 4303.63 * 18% = 774.66!)
+        if len(norm_rows) == 1:
+            _raw_3b = raw_text or str((obj.get("_meta") or {}).get("raw_text") or "")
+            _words_3b = float((obj.get("_meta") or {}).get("amount_in_words") or 0.0)
+            if _words_3b <= 0.0 and _raw_3b:
+                _words_3b = float(extract_amount_in_words(_raw_3b) or 0.0)
+            _r0b = norm_rows[0]
+            _hdr_tax_3b = round2(cgst_total + sgst_total + igst_total)
+            _r0b_rt = float(_r0b["gstRate"])
+            if _words_3b > 100.0 and _hdr_tax_3b > 0.01 and _r0b_rt > 0.0 and (taxable_total <= 0.0 or _hdr_tax_3b > taxable_total * 0.42):
+                _cand_tx_3b = round2(_words_3b - _hdr_tax_3b - cess_total + credit_note + post_tax_disc_hdr)
+                if _cand_tx_3b > 50.0 and abs(_cand_tx_3b * _r0b_rt / 100.0 - _hdr_tax_3b) <= max(0.50, _cand_tx_3b * 0.008):
+                    taxable_total = _cand_tx_3b
+                    inv_total = round2(_words_3b)
+                    round_off = 0.0
+                    _r0b["taxable"] = _cand_tx_3b
+                    _r0b["cgst"] = cgst_total
+                    _r0b["sgst"] = sgst_total
+                    _r0b["igst"] = igst_total
+                    _r0b["cess"] = cess_total
+                    _r0b["lineTotal"] = inv_total
+
         # Guard 4 (v2.10.37): OCR 3% -> 5% (or single-row GST slab typo) auto-snap when header totals are exact & unique standard slab reconciles row tax sum to <= 0.10 (e.g. Intelligent Retail G768726013523)
         if norm_rows:
             _hdr_tax_now = round2(cgst_total + sgst_total + igst_total)

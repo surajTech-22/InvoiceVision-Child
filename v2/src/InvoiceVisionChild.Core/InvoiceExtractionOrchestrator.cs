@@ -720,11 +720,31 @@ public static class InvoiceExtractionOrchestrator
         if (!runtime.HasPython || !File.Exists(runtime.WorkerScript))
             throw new InvalidOperationException("InvoiceVision OCR worker runtime is missing.");
 
-        var workDir = string.IsNullOrWhiteSpace(baseRequest.WorkDirectory)
-            ? Path.Combine(
-                string.IsNullOrWhiteSpace(baseRequest.OutputPath) ? Path.GetTempPath() : Path.GetDirectoryName(Path.GetFullPath(baseRequest.OutputPath))!,
-                "reocr_" + Guid.NewGuid().ToString("N")[..8])
-            : Path.Combine(Path.GetFullPath(baseRequest.WorkDirectory), "reocr_" + Guid.NewGuid().ToString("N")[..8]);
+        // v2.10.38: Always isolate reocr_* work directories inside InvoiceVisionChild's own Cache\ReocrWork
+        // (NEVER inside AAH's mutable Queue\SCAN-...\ChildHandoff folder) AND snapshot page images locally so
+        // rejecting/confirming/moving a scan in AAH while Region Re-OCR runs can NEVER cause FileNotFoundError!
+        var reocrRoot = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "InvoiceVisionChild",
+            "Cache",
+            "ReocrWork");
+        Directory.CreateDirectory(reocrRoot);
+        try
+        {
+            var cutoffUtc = DateTime.UtcNow.AddHours(-24);
+            foreach (var oldDir in Directory.EnumerateDirectories(reocrRoot, "reocr_*"))
+            {
+                try
+                {
+                    if (Directory.GetLastWriteTimeUtc(oldDir) < cutoffUtc)
+                        Directory.Delete(oldDir, recursive: true);
+                }
+                catch { }
+            }
+        }
+        catch { }
+
+        var workDir = Path.Combine(reocrRoot, "reocr_" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(workDir);
 
         var imgPaths = current.PreprocessedPageImages.Where(File.Exists).ToList();
@@ -733,7 +753,77 @@ public static class InvoiceExtractionOrchestrator
         if (imgPaths.Count == 0)
             imgPaths = current.SourceFiles.Select(s => s.Path).Where(File.Exists).ToList();
         if (imgPaths.Count == 0)
-            throw new InvalidOperationException("No page images are available to crop for region re-OCR.");
+            throw new InvalidOperationException("No page images are available to crop for region re-OCR (the scan may have been removed in AAH).");
+
+        // Snapshot page images into isolated workDir\pages so concurrent AAH queue moves cannot break cropping
+        var snapPagesDir = Path.Combine(workDir, "pages");
+        Directory.CreateDirectory(snapPagesDir);
+        var snappedImgPaths = new List<string>(imgPaths.Count);
+        var snappedMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (var pi = 0; pi < imgPaths.Count; pi++)
+        {
+            var srcImg = imgPaths[pi];
+            var ext = Path.GetExtension(srcImg);
+            if (string.IsNullOrWhiteSpace(ext)) ext = ".png";
+            var dstImg = Path.Combine(snapPagesDir, $"page_{pi + 1:D3}{ext}");
+            try
+            {
+                File.Copy(srcImg, dstImg, overwrite: true);
+                snappedImgPaths.Add(dstImg);
+                snappedMap[srcImg] = dstImg;
+            }
+            catch
+            {
+                snappedImgPaths.Add(srcImg);
+            }
+        }
+        imgPaths = snappedImgPaths;
+        var snappedRegions = regions.Select(r =>
+        {
+            if (string.IsNullOrWhiteSpace(r.ImagePath)) return r;
+            if (snappedMap.TryGetValue(r.ImagePath, out var mappedPath))
+            {
+                return new AgentRegionReocrItem
+                {
+                    AgentName = r.AgentName,
+                    PageIndex = r.PageIndex,
+                    X1 = r.X1,
+                    Y1 = r.Y1,
+                    X2 = r.X2,
+                    Y2 = r.Y2,
+                    UserHint = r.UserHint,
+                    DiscountMode = r.DiscountMode,
+                    ImagePath = mappedPath,
+                    DetectedOrientationDeg = r.DetectedOrientationDeg
+                };
+            }
+            if (File.Exists(r.ImagePath))
+            {
+                try
+                {
+                    var ext = Path.GetExtension(r.ImagePath);
+                    if (string.IsNullOrWhiteSpace(ext)) ext = ".png";
+                    var extraDst = Path.Combine(snapPagesDir, $"reg_{Guid.NewGuid().ToString("N")[..6]}{ext}");
+                    File.Copy(r.ImagePath, extraDst, overwrite: true);
+                    snappedMap[r.ImagePath] = extraDst;
+                    return new AgentRegionReocrItem
+                    {
+                        AgentName = r.AgentName,
+                        PageIndex = r.PageIndex,
+                        X1 = r.X1,
+                        Y1 = r.Y1,
+                        X2 = r.X2,
+                        Y2 = r.Y2,
+                        UserHint = r.UserHint,
+                        DiscountMode = r.DiscountMode,
+                        ImagePath = extraDst,
+                        DetectedOrientationDeg = r.DetectedOrientationDeg
+                    };
+                }
+                catch { }
+            }
+            return r;
+        }).ToList();
 
         var reqPath = Path.Combine(workDir, "reocr_request.json");
         var outJsonPath = Path.Combine(workDir, "reocr_worker_output.json");
@@ -825,7 +915,7 @@ public static class InvoiceExtractionOrchestrator
             Canonical = canonMap,
             EngineUsed = current.EngineUsed ?? string.Empty,
             RawOcrText = current.RawOcrText ?? string.Empty,
-            Regions = regions.ToList(),
+            Regions = snappedRegions,
             ExistingRegions = current.AgentRegions.ToList()
         };
         WriteJsonAtomically(reqPath, reocrReq);
