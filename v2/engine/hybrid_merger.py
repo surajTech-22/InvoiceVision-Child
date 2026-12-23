@@ -419,8 +419,11 @@ def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str
     if api_key:
         hdrs["X-API-Key"] = api_key
 
-    def _probe_url(target_url: str, attempts: int = 2) -> Optional[Dict[str, Any]]:
-        for att in range(attempts):
+    def _probe_url(target_url: str, attempts: int = 2, max_fast_refused: int = 6) -> Optional[Dict[str, Any]]:
+        att = 0
+        max_att = max(1, int(attempts))
+        while att < max_att:
+            t0 = time.monotonic()
             try:
                 resp = requests.get(f"{target_url}/health", headers=hdrs, timeout=timeout_h)
                 if resp.status_code == 200:
@@ -429,9 +432,21 @@ def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str
                     except Exception:
                         hdata = {}
                     return hdata if isinstance(hdata, dict) else {}
+            except requests.exceptions.ConnectionError:
+                elapsed = time.monotonic() - t0
+                # v2.10.34: A fast ConnectionRefused (<0.65s) means the LAN GPU host is alive
+                # and its worker is momentarily restarting (e.g. auto-update). Grace-retry up to
+                # ~6s so we never fall back to slow 10-minute local CPU during a 4s GPU restart.
+                if elapsed < 0.65 and max_att < max_fast_refused:
+                    max_att = max_fast_refused
+                att += 1
+                if att < max_att:
+                    time.sleep(1.0 if elapsed < 0.65 else 0.35)
+                continue
             except Exception:
                 pass
-            if att + 1 < attempts:
+            att += 1
+            if att < max_att:
                 time.sleep(0.35)
         return None
 
@@ -506,14 +521,26 @@ class RemoteLlamaSession:
 
     def is_alive(self) -> bool:
         hdrs = {"X-API-Key": self.api_key} if self.api_key else {}
-        for attempt in range(2):
+        att = 0
+        max_att = 2
+        while att < max_att:
+            t0 = time.monotonic()
             try:
                 r = requests.get(f"{self.base_url}/health", headers=hdrs, timeout=3.0)
                 if r.status_code == 200:
                     return True
+            except requests.exceptions.ConnectionError:
+                elapsed = time.monotonic() - t0
+                if elapsed < 0.65 and max_att < 6:
+                    max_att = 6
+                att += 1
+                if att < max_att:
+                    time.sleep(1.0 if elapsed < 0.65 else 0.35)
+                continue
             except Exception:
                 pass
-            if attempt == 0:
+            att += 1
+            if att < max_att:
                 time.sleep(0.35)
         return False
 

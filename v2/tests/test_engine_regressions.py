@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.33")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.34")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.33")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.34")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.33")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.34")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.33")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.34")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.33")
+                self.assertEqual(health["workerVersion"], "2.10.34")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.33")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.34")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -7041,6 +7041,47 @@ Invoice NO: E87029
                 self.assertFalse(mock_glm.called, "GLM-OCR must be skipped on Page 1 of 2 with clean item rows")
             finally:
                 mgr.shutdown()
+
+    def test_v21034_remote_gpu_restart_grace_retries_fast_connection_refused(self):
+        """v2.10.34: Fast ConnectionRefused during a 3-5s GPU worker auto-update restart must retry and recover instead of falling back to local CPU."""
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cfg_p = td_p / "remote_gpu.json"
+            cfg_p.write_text(json.dumps({
+                "enabled": True,
+                "url": "http://192.168.1.11:8081",
+                "hostName": "Suraj",
+                "healthTimeoutSec": 2.0,
+            }), encoding="utf-8")
+
+            calls = []
+
+            class _FakeOk:
+                status_code = 200
+
+                def json(self):
+                    return {"ok": True, "workerVersion": "2.10.34", "hostName": "Suraj"}
+
+            def _fake_get(url, headers=None, timeout=None):
+                calls.append(url)
+                if len(calls) <= 3:
+                    raise hybrid_merger.requests.exceptions.ConnectionError("WinError 10061 connection refused")
+                return _FakeOk()
+
+            hybrid_merger._REMOTE_GPU_NEGATIVE_CACHE.clear()
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": "", "AAH_REMOTE_GPU_URL": ""}), \
+                 mock.patch.object(hybrid_merger.requests, "get", side_effect=_fake_get), \
+                 mock.patch.object(hybrid_merger.time, "sleep", return_value=None):
+                resolved = hybrid_merger.get_remote_gpu_config(cache_dir=td_p / "Cache")
+
+            self.assertIsNotNone(resolved, "Must recover onto Suraj GPU after 3 fast ConnectionRefused retries")
+            self.assertEqual(resolved["url"], "http://192.168.1.11:8081")
+            self.assertEqual(len(calls), 4)
 
 
 if __name__ == "__main__":
