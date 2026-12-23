@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.38")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.39")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4673,7 +4673,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.38")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.39")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4830,7 +4830,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.38")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.39")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5290,7 +5290,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.38")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.39")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5413,7 +5413,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.38")
+                self.assertEqual(health["workerVersion"], "2.10.39")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5614,7 +5614,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.38")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.39")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -7199,17 +7199,21 @@ Invoice NO: E87029
                 ocr_busy_cfg = {"url": "http://192.168.1.11:8081", "apiKey": "", "health": {"activeRole": "ocr", "busyRequests": 2, "ocrParallelSlots": 2}}
 
                 # 1. Decision gates on 16 GB RAM host (8.5 GB free):
-                # v2.10.38: Full pages stay on GPU by default (small_crop=False -> False) so CPU never burns 60-125s/page,
-                # while tiny crops (small_crop=True -> True) still offload to CPU during Qwen, and explicit opt-in works.
+                # v2.10.39: Local CPU LightOnOCR overflow stays OFF by default for ALL calls when remote GPU is online
+                # (so 1,255-token band crops & full pages NEVER burn 60-125s + 3 GB RAM on Main PC CPU);
+                # explicit opt-in via AAH_SMART_CPU_OCR_OVERFLOW=1 (+ FULLPAGE for full pages) still works cleanly.
                 with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(15.8, 8.5)):
                     self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
-                    self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=True))
-                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=False))
-                    self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=True))
-                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=False))
-                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=True))
-                    with mock.patch.dict(os.environ, {"AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
-                        self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=True))
+                    with mock.patch.dict(os.environ, {"AAH_SMART_CPU_OCR_OVERFLOW": "1"}):
+                        self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
+                        self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=True))
+                        self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=False))
+                        self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=True))
+                        self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=False))
+                        self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=True))
+                        with mock.patch.dict(os.environ, {"AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
+                            self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
 
                 # 1b. Multi-GPU pool with another free GPU must NEVER fall back to CPU overflow
                 multi_gpu_one_free = {
@@ -7218,12 +7222,14 @@ Invoice NO: E87029
                     "health": {"activeRole": "qwen", "busyRequests": 1, "ocrParallelSlots": 2},
                     "poolSummary": {"onlineCount": 2, "totalOcrSlots": 6, "allBusyHeavy": False},
                 }
-                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(15.8, 8.5)):
+                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(15.8, 8.5)), \
+                     mock.patch.dict(os.environ, {"AAH_SMART_CPU_OCR_OVERFLOW": "1", "AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
                     self.assertFalse(mgr._can_smart_cpu_ocr_overflow(multi_gpu_one_free, small_crop=False))
                     self.assertFalse(mgr._can_smart_cpu_ocr_overflow(multi_gpu_one_free, small_crop=True))
 
                 # 2. Low-RAM laptop (7.3 GB) automatically disables smart CPU overflow
-                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(7.3, 2.8)):
+                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(7.3, 2.8)), \
+                     mock.patch.dict(os.environ, {"AAH_SMART_CPU_OCR_OVERFLOW": "1", "AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
                     self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=True))
                     self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
 
@@ -7259,7 +7265,7 @@ Invoice NO: E87029
                     self.assertEqual(len(local_calls), 0)
 
                     # With explicit full-page opt-in: 1st overflows to local CPU, 2nd stays on Remote GPU (no CPU stacking!)
-                    with mock.patch.dict(os.environ, {"AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
+                    with mock.patch.dict(os.environ, {"AAH_SMART_CPU_OCR_OVERFLOW": "1", "AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
                         r1 = mgr._ocr_single_page_child(1, img_p, "sha1", td_p / "logs", "INV-1", None, bypass_cache=True)
                         self.assertEqual(r1["text"], "LOCAL_CPU_SMART")
                         self.assertEqual(len(local_calls), 1)

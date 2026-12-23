@@ -352,16 +352,15 @@ class ManagerAgent:
             return get_remote_gpu_config(self.cache_dir)
 
     def _can_smart_cpu_ocr_overflow(self, rcfg: Optional[Dict[str, Any]], *, small_crop: bool = False) -> bool:
-        """v2.10.38 Smart Auto-Switch: offload ONLY tiny LightOnOCR crops (footer/header strips, ~12-18s)
-        to Main PC CPU while ALL online GPUs are locked in heavy exclusive 'qwen'/'bank_ocr' work —
-        avoiding qwen<->ocr VRAM swaps without ever dumping slow 60-125s full pages onto local CPU
-        (full-page CPU overflow stays OFF unless explicitly enabled via AAH_SMART_CPU_FULLPAGE_OVERFLOW=1)."""
+        """v2.10.39: Never overflow LightOnOCR (neither full pages nor half-page vertical band crops,
+        which still carry ~1,255 vision tokens and burn 60-90s + 3 GB RAM on Main PC CPU vs 6-10s on
+        Remote GPU) onto local CPU while a remote GPU is online. Local CPU stays dedicated to fast
+        Stage-1 pre-staging and offline fallback only (explicit opt-in: AAH_SMART_CPU_OCR_OVERFLOW=1)."""
         if not rcfg or os.environ.get("AAH_DISABLE_SMART_CPU_OCR_OVERFLOW", "") == "1":
             return False
-        if not small_crop and os.environ.get("AAH_SMART_CPU_FULLPAGE_OVERFLOW", "") != "1":
+        if os.environ.get("AAH_SMART_CPU_OCR_OVERFLOW", "") != "1":
             return False
-        # Only use shared warm_daemon (or explicit opt-in) so we never spawn multiple 2 GB local CPU llama-servers.
-        if self.daemon_log_dir is None and os.environ.get("AAH_SMART_CPU_OCR_OVERFLOW", "") != "1":
+        if not small_crop and os.environ.get("AAH_SMART_CPU_FULLPAGE_OVERFLOW", "") != "1":
             return False
         pool_sum = rcfg.get("poolSummary") if isinstance(rcfg.get("poolSummary"), dict) else None
         if pool_sum and int(pool_sum.get("onlineCount") or 1) > 1 and not bool(pool_sum.get("allBusyHeavy")):
