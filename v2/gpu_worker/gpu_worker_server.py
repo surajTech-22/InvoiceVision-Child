@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.32"
+WORKER_VERSION = "2.10.33"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()
@@ -1150,11 +1150,14 @@ class _GpuRoleScheduler:
             other = self._next_other_with_waiters(cur)
             chosen = ""
             cur_conc = self._group_concurrency.get(cur, 1)
-            streak_cap = (
-                max(self._max_group_streak, cur_conc * 4)
-                if cur in ("bank_ocr", "small") and cur_conc > 1
-                else self._max_group_streak
-            )
+            # v2.10.33: Cap exclusive 'qwen' streak to 1 when faster OCR/table work is waiting so
+            # back-to-back 60-90s Qwen escalations never starve 3-slot LightOnOCR bills for 4-5 minutes.
+            if cur == "qwen":
+                streak_cap = 1
+            elif cur in ("bank_ocr", "small") and cur_conc > 1:
+                streak_cap = max(self._max_group_streak, cur_conc * 4)
+            else:
+                streak_cap = self._max_group_streak
             if self._waiters[cur] and (not other or self._group_streak < streak_cap):
                 chosen = cur
             elif other:
@@ -1174,11 +1177,12 @@ class _GpuRoleScheduler:
             return
         max_conc = self._group_concurrency.get(grp, 1)
         other = self._next_other_with_waiters(grp)
-        streak_cap = (
-            max(self._max_group_streak, max_conc * 4)
-            if grp in ("bank_ocr", "small") and max_conc > 1
-            else self._max_group_streak
-        )
+        if grp == "qwen":
+            streak_cap = 1
+        elif grp in ("bank_ocr", "small") and max_conc > 1:
+            streak_cap = max(self._max_group_streak, max_conc * 4)
+        else:
+            streak_cap = self._max_group_streak
         while (
             self._active_count < max_conc
             and self._waiters[grp]

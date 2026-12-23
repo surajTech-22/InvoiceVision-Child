@@ -1262,7 +1262,15 @@ def main() -> int:
                     if out_path.is_file():
                         d_out = json.loads(out_path.read_text(encoding="utf-8"))
                         if _needs_qwen_escalation(d_out):
-                            if _try_stage25_text_ai(d_out, daemon_port=port):
+                            _daud = d_out.get("audit") or {}
+                            _qwen_mm_chk = Path(args.qwen_mmproj or defaults["qwen_mmproj"])
+                            _tbl_broken = bool(
+                                not _daud.get("taxable_match")
+                                or not _daud.get("tax_match")
+                                or not _daud.get("slab_match")
+                                or bool(_daud.get("bad_rows"))
+                            )
+                            if (not (_qwen_mm_chk.is_file() and _tbl_broken)) and _try_stage25_text_ai(d_out, daemon_port=port):
                                 _try_two_stage_ai_crosscheck(d_out, daemon_port=port)
                                 emit_progress(args.progress, 100, f"Done in {d_out.get('elapsedSec', 0)}s ({d_out.get('engineUsed', 'TextAI')})")
                                 return 0

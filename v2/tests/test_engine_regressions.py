@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.32")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.33")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.32")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.33")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.32")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.33")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.32")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.33")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.32")
+                self.assertEqual(health["workerVersion"], "2.10.33")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.32")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.33")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -6944,6 +6944,103 @@ Invoice NO: E87029
             persisted = json.loads(cfg_p.read_text(encoding="utf-8"))
             self.assertEqual(persisted["url"], "http://192.168.1.11:8081")
             self.assertEqual(persisted["hostName"], "Suraj")
+
+    def test_v21033_speed_gates_page1_cont_glm_skip_qwen_yield(self) -> None:
+        """v2.10.33: Page 1 of 2 inferred-total skips footer band re-OCR, GLM-OCR skips non-table disagreements, and Qwen yields after 1 request when OCR is waiting."""
+        import threading
+        import time
+        from unittest import mock
+        import batch_manager
+        import gpu_worker_server as gws
+
+        # 1. _GpuRoleScheduler yields from 'qwen' after 1 request when 'ocr' is waiting (no 5-minute OCR starvation!)
+        sched = gws._GpuRoleScheduler(initial_group="qwen", max_group_streak=6, ocr_parallel=3, co_resident_small=False)
+        order = []
+        lk = threading.Lock()
+        q1_entered = threading.Event()
+        release_q1 = threading.Event()
+
+        def _q1():
+            with sched.slot("qwen"):
+                with lk:
+                    order.append("qwen_1")
+                q1_entered.set()
+                release_q1.wait(timeout=2.0)
+
+        def _worker(tag, role):
+            def _fn():
+                with sched.slot(role):
+                    time.sleep(0.01)
+                    with lk:
+                        order.append(tag)
+            return threading.Thread(target=_fn)
+
+        t_q1 = threading.Thread(target=_q1)
+        t_q1.start()
+        self.assertTrue(q1_entered.wait(timeout=1.0))
+        t_q2 = _worker("qwen_2", "qwen")
+        t_o1 = _worker("ocr_1", "ocr")
+        t_q2.start()
+        time.sleep(0.02)
+        t_o1.start()
+        time.sleep(0.02)
+        release_q1.set()
+        for t in (t_q1, t_q2, t_o1):
+            t.join(timeout=3.0)
+        self.assertEqual(order, ["qwen_1", "ocr_1", "qwen_2"], f"Qwen must yield after 1 call when OCR is waiting: {order}")
+
+        # 2. _table_one_job skips GLM-OCR on Page 1 of 2 continuation bill (inferred total only, no table error)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            img_p = td_p / "p1of2.png"
+            img_p.write_bytes(b"png")
+            p1_html = f"""Page 1 of 2
+            TAX INVOICE
+            NANDI MARKETING
+            GSTIN: 29AAQFM2308H1Z3
+            BALAJI TRADING CO
+            GSTIN: {CLIENT_GSTIN}
+            Bill No: E87029
+            Bill Date: 30/11/2026
+            <table>
+              <thead><tr><th>SL</th><th>HSN No</th><th>Product Name</th><th>Qty</th><th>Rate</th><th>Taxable Amt</th><th>GST %</th><th>CGST Amt</th><th>SGST Amt</th><th>Net Amt</th></tr></thead>
+              <tbody><tr><td>1</td><td>34025000</td><td>CMFT FAB CONDITIONER 210ML</td><td>10</td><td>100.00</td><td>1000.00</td><td>18</td><td>90.00</td><td>90.00</td><td>1180.00</td></tr></tbody>
+            </table>"""
+            mgr = batch_manager.ManagerAgent(
+                llama_server=td_p / "llama.exe",
+                lighton_model=td_p / "ocr.gguf",
+                lighton_mmproj=td_p / "mm.gguf",
+                paddlex_cache=td_p / "pdx",
+                cache_dir=td_p / "cache",
+            )
+            try:
+                job = batch_manager.BatchJob(
+                    invoice_id="P1OF2-SKIP",
+                    input_paths=[img_p],
+                    output_path=td_p / "out.json",
+                    work_dir=td_p / "work",
+                    mode="hybrid",
+                    client_gstin=CLIENT_GSTIN,
+                )
+                pkt = {
+                    "job": job,
+                    "p2_paths": [img_p],
+                    "page_shas": ["p1of2sha"],
+                    "page_texts": [p1_html],
+                    "combined_ocr": p1_html,
+                    "ocr_truncated": False,
+                    "finish_reasons": ["stop"],
+                    "has_cached_override": False,
+                    "qr_info": {},
+                    "document_index": {},
+                }
+                while not mgr._q_dispatch.empty():
+                    mgr._q_dispatch.get_nowait()
+                with mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages") as mock_glm:
+                    mgr._table_one_job(pkt)
+                self.assertFalse(mock_glm.called, "GLM-OCR must be skipped on Page 1 of 2 with clean item rows")
+            finally:
+                mgr.shutdown()
 
 
 if __name__ == "__main__":

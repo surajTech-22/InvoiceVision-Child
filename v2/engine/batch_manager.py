@@ -1206,22 +1206,38 @@ class ManagerAgent:
                                     )
                             except Exception:
                                 pass
+                        _pre_partial = is_partial_continuation_payload({
+                            "rawOcrText": combined_str,
+                            "canonical": pre_canon or {},
+                            "audit": pre_audit or {},
+                            "renderedPageImages": [str(p) for p in p2_paths],
+                        })
+                        _pre_needs_tbl = should_attempt_table_helper(pre_audit, combined_str, pre_canon)
                         if (
-                            pre_audit.get("fully_balanced")
-                            and int(pre_audit.get("row_count") or 0) > 0
-                            and pre_audit.get("taxable_match")
-                            and pre_audit.get("tax_match")
-                            and pre_audit.get("grand_balanced")
-                            and not pre_audit.get("bad_rows")
-                            and pre_audit.get("seller_gstin_valid")
-                            and not pre_audit.get("missing_invoice_date")
+                            (
+                                pre_audit.get("fully_balanced")
+                                and int(pre_audit.get("row_count") or 0) > 0
+                                and pre_audit.get("taxable_match")
+                                and pre_audit.get("tax_match")
+                                and pre_audit.get("grand_balanced")
+                                and not pre_audit.get("bad_rows")
+                                and pre_audit.get("seller_gstin_valid")
+                                and not pre_audit.get("missing_invoice_date")
+                            )
+                            or _pre_partial
+                            or (not _pre_needs_tbl and int(pre_audit.get("row_count") or 0) > 0)
                         ):
+                            _skip_reason = (
+                                "partial_continuation_page"
+                                if _pre_partial
+                                else ("lighton_already_balanced" if pre_audit.get("fully_balanced") else "table_not_disagreeing")
+                            )
                             self.tracker.record_child_agent(
                                 job.invoice_id,
                                 "TABLE_ANALYZER",
                                 "glm_primary_table_skipped_clean",
                                 0.0,
-                                detail={"adopted": False, "reason": "lighton_already_balanced"},
+                                detail={"adopted": False, "reason": _skip_reason},
                             )
                             self._q_dispatch.put(pkt)
                             return
@@ -1415,7 +1431,10 @@ class ManagerAgent:
                 and not is_trunc
                 and not audit.get("truncated")
                 and not audit.get("bad_rows")
-                and float((ctx.canonical or {}).get("invoiceTotal") or 0.0) <= 0.0
+                and (
+                    float((ctx.canonical or {}).get("invoiceTotal") or 0.0) <= 0.0
+                    or "printed grand total was not found" in issues_low
+                )
                 and bool(re.search(r"\b(?:cont\.?\s*page\s*\d+|page\s*1\s*(?:of|/)\s*[2-9]|carry\s*forward|to\s+be\s+continued)\b", raw_low))
             )
             has_rep_loop = any("repetition_loop" in str(fr).lower() for fr in (pkt.get("finish_reasons") or []))
@@ -1935,7 +1954,10 @@ class ManagerAgent:
             ):
                 cur_audit = payload.get("audit") or {}
                 reg = classify_disagreement_regions(cur_audit, payload.get("canonical"), str(ctx.raw_ocr_text or ""))
-                if job.mode in ("auto", "hybrid") and (reg.get("header") or reg.get("footer")):
+                # v2.10.33: Only run Targeted RegionReOCR (hdr/ftr crop) when the table itself does NOT disagree;
+                # if table rows/tax/slabs are broken, header/footer crops cannot fix the bill and full visual Qwen
+                # will run anyway — skipping redundant 100-188s extra Qwen passes.
+                if job.mode in ("auto", "hybrid") and (reg.get("header") or reg.get("footer")) and not reg.get("table"):
                     try:
                         reg_res = self._run_text_or_remote(
                             eff_text_model,
@@ -1969,7 +1991,21 @@ class ManagerAgent:
                     or not cur_audit.get("buyer_gstin_valid")
                     or bool(cur_audit.get("missing_invoice_date"))
                 )
-                if job.mode == "hybrid" and need_esc and (job.force_deep or should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical"), trace=trace)):
+                _has_visual_qwen = bool(eff_qwen_mmproj is not None and eff_qwen_mmproj.is_file())
+                _table_math_broken = bool(
+                    not cur_audit.get("taxable_match")
+                    or not cur_audit.get("tax_match")
+                    or not cur_audit.get("slab_match")
+                    or bool(cur_audit.get("bad_rows"))
+                )
+                # v2.10.33: When visual Qwen3-VL-4B is available and table/tax/slab math is broken,
+                # skip text-only Stage 2.5 (~70s) and let full visual Qwen solve the bill in ONE pass.
+                if (
+                    job.mode == "hybrid"
+                    and need_esc
+                    and not (_has_visual_qwen and _table_math_broken and not job.force_deep)
+                    and (job.force_deep or should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical"), trace=trace))
+                ):
                     try:
                         self._run_text_or_remote(
                             eff_text_model,
