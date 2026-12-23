@@ -352,41 +352,8 @@ class ManagerAgent:
             return get_remote_gpu_config(self.cache_dir)
 
     def _can_smart_cpu_ocr_overflow(self, rcfg: Optional[Dict[str, Any]], *, small_crop: bool = False) -> bool:
-        """v2.10.39: Never overflow LightOnOCR (neither full pages nor half-page vertical band crops,
-        which still carry ~1,255 vision tokens and burn 60-90s + 3 GB RAM on Main PC CPU vs 6-10s on
-        Remote GPU) onto local CPU while a remote GPU is online. Local CPU stays dedicated to fast
-        Stage-1 pre-staging and offline fallback only (explicit opt-in: AAH_SMART_CPU_OCR_OVERFLOW=1)."""
-        if not rcfg or os.environ.get("AAH_DISABLE_SMART_CPU_OCR_OVERFLOW", "") == "1":
-            return False
-        if os.environ.get("AAH_SMART_CPU_OCR_OVERFLOW", "") != "1":
-            return False
-        if not small_crop and os.environ.get("AAH_SMART_CPU_FULLPAGE_OVERFLOW", "") != "1":
-            return False
-        pool_sum = rcfg.get("poolSummary") if isinstance(rcfg.get("poolSummary"), dict) else None
-        if pool_sum and int(pool_sum.get("onlineCount") or 1) > 1 and not bool(pool_sum.get("allBusyHeavy")):
-            return False
-        health = rcfg.get("health") or {}
-        if not isinstance(health, dict):
-            return False
-        active_r = str(health.get("activeRole") or "").strip().lower()
-        target_r = str(health.get("targetRole") or "").strip().lower()
-        busy_n = int(health.get("busyRequests") or 0)
-        in_heavy = active_r in ("qwen", "bank_ocr") or target_r in ("qwen", "bank_ocr")
-        if not in_heavy:
-            return False
-        # Full-page CPU overflow (when explicitly enabled) only triggers when remote GPU is actively executing heavy work;
-        # tiny footer/band crops also route to CPU if warm Qwen is resident so we don't evict 3.35 GB Qwen.
-        if not small_crop and busy_n <= 0:
-            return False
-        if not (self.llama_server.is_file() and self.lighton_model.is_file() and self.lighton_mmproj.is_file()):
-            return False
-        total_gb, avail_gb = self._probe_local_memory_gb()
-        if total_gb < 11.5:
-            return False
-        already_warm = self._ocr_session is not None and self._ocr_session.is_alive()
-        if not already_warm and avail_gb < 3.2:
-            return False
-        return True
+        """v2.10.40: CPU AutoSwitch permanently removed — Remote GPU handles 100% of OCR whenever online."""
+        return False
 
     def _ensure_local_ocr_session(self, log_dir: Path) -> LlamaServerSession:
         with self._server_lock:
@@ -432,21 +399,17 @@ class ManagerAgent:
     def _ensure_ocr_session(self, log_dir: Path, *, exclude_urls: Optional[set[str]] = None) -> Any:
         rcfg = self._pick_gpu_for_role("ocr", exclude_urls=exclude_urls)
         if rcfg:
-            # v2.10.35/36: Always reclaim local CPU Qwen immediately when Remote GPU is healthy.
-            # Keep local CPU LightOnOCR warm for up to 120s only if actively used by Smart Auto-Switch overflow;
-            # otherwise reclaim its RAM immediately too.
+            # v2.10.40: Always reclaim any local CPU Qwen or LightOnOCR session immediately when Remote GPU is healthy.
             if self._text_session is not None:
                 try:
                     self._close_text_session()
                 except Exception:
                     pass
             if self._ocr_session is not None:
-                idle_sec = (time.monotonic() - self._local_ocr_last_used) if self._local_ocr_last_used > 0.0 else 9999.0
-                if idle_sec >= 120.0 and not self._cpu_overflow_lock.locked():
-                    try:
-                        self._close_ocr_session()
-                    except Exception:
-                        pass
+                try:
+                    self._close_ocr_session()
+                except Exception:
+                    pass
             sess = RemoteLlamaSession(str(rcfg["url"]), role="ocr", api_key=str(rcfg.get("apiKey") or ""))
             try:
                 sess._is_remote_gpu_session = True  # type: ignore[attr-defined]
@@ -1340,78 +1303,59 @@ class ManagerAgent:
         ocr_route = "remote_gpu"
         if self._is_remote_session(srv):
             rcfg_cur = getattr(srv, "_remote_gpu_cfg", None)
-            # v2.10.36 Smart Auto-Switch: If remote GPU is busy executing Qwen/BankOCR and local CPU
-            # LightOnOCR overflow slot is free, run this 1 page locally on CPU so we gain +1 parallel
-            # lane without interrupting or swapping the remote GPU out of Qwen.
-            if self._can_smart_cpu_ocr_overflow(rcfg_cur, small_crop=False) and self._cpu_overflow_lock.acquire(blocking=False):
-                ocr_route = "local_cpu_smart_overflow"
+            remote_slots = max(1, min(16, int(getattr(srv, "_remote_ocr_slots", 1) or 1)))
+            node_url = str(getattr(srv, "_remote_gpu_url", "") or getattr(srv, "base_url", "")).strip().rstrip("/")
+            pool_sum = (rcfg_cur or {}).get("poolSummary") if isinstance(rcfg_cur, dict) else None
+            self._last_ocr_parallel_slots = int((pool_sum or {}).get("totalOcrSlots") or remote_slots)
+            tried_urls: set[str] = set()
+            cur_srv = srv
+            cur_slots = remote_slots
+            cur_url = node_url
+            res = None
+            for _attempt in range(4):
                 try:
+                    with self._remote_ocr_inference_slot(cur_slots, node_url=cur_url):
+                        res = cur_srv.chat_image_stream(
+                            img_to_data_url(str(p2_img)),
+                            eff_prompt,
+                            max_tokens=3072,
+                            timeout_s=300,
+                            **extra_kwargs,
+                        )
+                    break
+                except Exception as ex:
+                    msg = str(ex or "").lower()
+                    is_net_err = isinstance(ex, (requests.RequestException, ConnectionError, TimeoutError, OSError)) or any(
+                        tok in msg for tok in ("connection", "timed out", "timeout", "unreachable", "refused", "reset by peer", "winerror 100")
+                    )
+                    if not is_net_err:
+                        raise
+                    if cur_url:
+                        tried_urls.add(cur_url)
+                        mark_remote_gpu_unhealthy(cur_url, cooldown_sec=3.0)
+                    alt_srv = self._ensure_ocr_session(log_dir, exclude_urls=tried_urls)
+                    if self._is_remote_session(alt_srv):
+                        cur_srv = alt_srv
+                        cur_slots = max(1, min(16, int(getattr(alt_srv, "_remote_ocr_slots", 1) or 1)))
+                        cur_url = str(getattr(alt_srv, "_remote_gpu_url", "") or getattr(alt_srv, "base_url", "")).strip().rstrip("/")
+                        ocr_route = "remote_gpu_failover"
+                        continue
+                    if not _should_fallback_to_local_cpu(ex, self.cache_dir):
+                        raise
+                    ocr_route = "local_cpu_fallback"
+                    self._last_ocr_parallel_slots = self.llama_parallel
                     with self._lighton_inference_slot():
                         srv_local = self._ensure_local_ocr_session(log_dir)
                         res = srv_local.chat_image_stream(
                             img_to_data_url(str(p2_img)),
                             eff_prompt,
-                            max_tokens=2048,
-                            timeout_s=150,
+                            max_tokens=3072,
+                            timeout_s=300,
                             **extra_kwargs,
                         )
-                    self._local_ocr_last_used = time.monotonic()
-                finally:
-                    self._cpu_overflow_lock.release()
-            else:
-                remote_slots = max(1, min(16, int(getattr(srv, "_remote_ocr_slots", 1) or 1)))
-                node_url = str(getattr(srv, "_remote_gpu_url", "") or getattr(srv, "base_url", "")).strip().rstrip("/")
-                pool_sum = (rcfg_cur or {}).get("poolSummary") if isinstance(rcfg_cur, dict) else None
-                self._last_ocr_parallel_slots = int((pool_sum or {}).get("totalOcrSlots") or remote_slots)
-                tried_urls: set[str] = set()
-                cur_srv = srv
-                cur_slots = remote_slots
-                cur_url = node_url
-                res = None
-                for _attempt in range(4):
-                    try:
-                        with self._remote_ocr_inference_slot(cur_slots, node_url=cur_url):
-                            res = cur_srv.chat_image_stream(
-                                img_to_data_url(str(p2_img)),
-                                eff_prompt,
-                                max_tokens=4096,
-                                timeout_s=600,
-                                **extra_kwargs,
-                            )
-                        break
-                    except Exception as ex:
-                        msg = str(ex or "").lower()
-                        is_net_err = isinstance(ex, (requests.RequestException, ConnectionError, TimeoutError, OSError)) or any(
-                            tok in msg for tok in ("connection", "timed out", "timeout", "unreachable", "refused", "reset by peer", "winerror 100")
-                        )
-                        if not is_net_err:
-                            raise
-                        if cur_url:
-                            tried_urls.add(cur_url)
-                            mark_remote_gpu_unhealthy(cur_url, cooldown_sec=3.0)
-                        alt_srv = self._ensure_ocr_session(log_dir, exclude_urls=tried_urls)
-                        if self._is_remote_session(alt_srv):
-                            cur_srv = alt_srv
-                            cur_slots = max(1, min(16, int(getattr(alt_srv, "_remote_ocr_slots", 1) or 1)))
-                            cur_url = str(getattr(alt_srv, "_remote_gpu_url", "") or getattr(alt_srv, "base_url", "")).strip().rstrip("/")
-                            ocr_route = "remote_gpu_failover"
-                            continue
-                        if not _should_fallback_to_local_cpu(ex, self.cache_dir):
-                            raise
-                        ocr_route = "local_cpu_fallback"
-                        self._last_ocr_parallel_slots = self.llama_parallel
-                        with self._lighton_inference_slot():
-                            srv_local = self._ensure_local_ocr_session(log_dir)
-                            res = srv_local.chat_image_stream(
-                                img_to_data_url(str(p2_img)),
-                                eff_prompt,
-                                max_tokens=4096,
-                                timeout_s=600,
-                                **extra_kwargs,
-                            )
-                        break
-                if res is None:
-                    raise RuntimeError("No available GPU or local OCR session responded")
+                    break
+            if res is None:
+                raise RuntimeError("No available GPU or local OCR session responded")
         else:
             ocr_route = "local_cpu"
             self._last_ocr_parallel_slots = self.llama_parallel
@@ -1465,12 +1409,35 @@ class ManagerAgent:
         srv = self._ensure_ocr_session(work_dir / "logs")
         band_route = "remote_gpu"
         if self._is_remote_session(srv):
-            rcfg_band = getattr(srv, "_remote_gpu_cfg", None)
-            # v2.10.36 Smart Auto-Switch: Route tiny footer/band crops (~150-350 tokens, ~18-25s on CPU)
-            # locally whenever remote GPU has Qwen resident — avoiding ~95s wait + 2 VRAM swaps on Suraj!
-            if self._can_smart_cpu_ocr_overflow(rcfg_band, small_crop=True) and self._cpu_overflow_lock.acquire(blocking=False):
-                band_route = "local_cpu_smart_overflow"
-                try:
+            remote_slots = max(1, min(16, int(getattr(srv, "_remote_ocr_slots", 1) or 1)))
+            node_url = str(getattr(srv, "_remote_gpu_url", "") or getattr(srv, "base_url", "")).strip().rstrip("/")
+            try:
+                with self._remote_ocr_inference_slot(remote_slots, node_url=node_url):
+                    res = srv.chat_image_stream(
+                        img_to_data_url(str(cropped)),
+                        eff_prompt,
+                        max_tokens=max_tokens,
+                        timeout_s=180,
+                    )
+            except Exception as ex:
+                if node_url:
+                    mark_remote_gpu_unhealthy(node_url, cooldown_sec=3.0)
+                alt_srv = self._ensure_ocr_session(work_dir / "logs", exclude_urls={node_url} if node_url else None)
+                if self._is_remote_session(alt_srv):
+                    band_route = "remote_gpu_failover"
+                    alt_slots = max(1, min(16, int(getattr(alt_srv, "_remote_ocr_slots", 1) or 1)))
+                    alt_url = str(getattr(alt_srv, "_remote_gpu_url", "") or getattr(alt_srv, "base_url", "")).strip().rstrip("/")
+                    with self._remote_ocr_inference_slot(alt_slots, node_url=alt_url):
+                        res = alt_srv.chat_image_stream(
+                            img_to_data_url(str(cropped)),
+                            eff_prompt,
+                            max_tokens=max_tokens,
+                            timeout_s=180,
+                        )
+                else:
+                    if not _should_fallback_to_local_cpu(ex, self.cache_dir):
+                        raise
+                    band_route = "local_cpu_fallback"
                     with self._lighton_inference_slot():
                         srv_local = self._ensure_local_ocr_session(work_dir / "logs")
                         res = srv_local.chat_image_stream(
@@ -1479,47 +1446,6 @@ class ManagerAgent:
                             max_tokens=max_tokens,
                             timeout_s=180,
                         )
-                    self._local_ocr_last_used = time.monotonic()
-                finally:
-                    self._cpu_overflow_lock.release()
-            else:
-                remote_slots = max(1, min(16, int(getattr(srv, "_remote_ocr_slots", 1) or 1)))
-                node_url = str(getattr(srv, "_remote_gpu_url", "") or getattr(srv, "base_url", "")).strip().rstrip("/")
-                try:
-                    with self._remote_ocr_inference_slot(remote_slots, node_url=node_url):
-                        res = srv.chat_image_stream(
-                            img_to_data_url(str(cropped)),
-                            eff_prompt,
-                            max_tokens=max_tokens,
-                            timeout_s=180,
-                        )
-                except Exception as ex:
-                    if node_url:
-                        mark_remote_gpu_unhealthy(node_url, cooldown_sec=3.0)
-                    alt_srv = self._ensure_ocr_session(work_dir / "logs", exclude_urls={node_url} if node_url else None)
-                    if self._is_remote_session(alt_srv):
-                        band_route = "remote_gpu_failover"
-                        alt_slots = max(1, min(16, int(getattr(alt_srv, "_remote_ocr_slots", 1) or 1)))
-                        alt_url = str(getattr(alt_srv, "_remote_gpu_url", "") or getattr(alt_srv, "base_url", "")).strip().rstrip("/")
-                        with self._remote_ocr_inference_slot(alt_slots, node_url=alt_url):
-                            res = alt_srv.chat_image_stream(
-                                img_to_data_url(str(cropped)),
-                                eff_prompt,
-                                max_tokens=max_tokens,
-                                timeout_s=180,
-                            )
-                    else:
-                        if not _should_fallback_to_local_cpu(ex, self.cache_dir):
-                            raise
-                        band_route = "local_cpu_fallback"
-                        with self._lighton_inference_slot():
-                            srv_local = self._ensure_local_ocr_session(work_dir / "logs")
-                            res = srv_local.chat_image_stream(
-                                img_to_data_url(str(cropped)),
-                                eff_prompt,
-                                max_tokens=max_tokens,
-                                timeout_s=180,
-                            )
         else:
             band_route = "local_cpu"
             with self._lighton_inference_slot():
@@ -2601,6 +2527,9 @@ class ManagerAgent:
                             ),
                             mmproj_path=eff_qwen_mmproj,
                         )
+                        if isinstance(trace, dict):
+                            trace["qwenPassUsed"] = True
+                            trace["qwenTargetedRan"] = True
                         if isinstance(reg_res, dict) and reg_res.get("improved"):
                             ctx.raw_ocr_text = str(payload.get("rawOcrText") or ctx.raw_ocr_text)
                     except Exception as reg_ex:
@@ -2625,16 +2554,19 @@ class ManagerAgent:
                     or not cur_audit.get("slab_match")
                     or bool(cur_audit.get("bad_rows"))
                 )
-                # v2.10.33/35: When visual Qwen3-VL-4B is available and table/tax/slab math is broken,
-                # skip text-only Stage 2.5 (~70-185s) even on force_deep so full visual Qwen solves the bill in ONE pass.
+                # v2.10.33/35/40: Max ONE Qwen pass per invoice — skip text-only Stage 2.5 (~45-120s) whenever
+                # Targeted RegionReOCR already ran OR when visual Qwen3-VL-4B is available and table math is broken.
+                _qwen_already_used = bool(isinstance(trace, dict) and trace.get("qwenPassUsed"))
                 if (
                     job.mode == "hybrid"
                     and need_esc
+                    and not _qwen_already_used
                     and not (_has_visual_qwen and _table_math_broken)
                     and should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical"), trace=trace)
                 ):
                     if isinstance(trace, dict):
                         trace["stage25Attempted"] = True
+                        trace["qwenPassUsed"] = True
                     try:
                         self._run_text_or_remote(
                             eff_text_model,
@@ -2664,10 +2596,12 @@ class ManagerAgent:
                         or bool(cur_audit.get("missing_invoice_date"))
                     )
 
-                # Skip redundant GPU swap on 100% Stage-1-agreed balanced bills; only swap when needs_ai_crosscheck is True.
+                # Skip redundant GPU swap on 100% Stage-1-agreed balanced bills or when a Qwen pass already ran.
                 two_stg = cur_audit.get("two_stage_verification") or {}
+                _qwen_used_s2 = bool(isinstance(trace, dict) and trace.get("qwenPassUsed"))
                 if (
                     not two_stg.get("stage2AiCrossChecked")
+                    and not _qwen_used_s2
                     and not (job.mode == "hybrid" and need_esc)
                     and (job.mode == "qwen" or bool(cur_audit.get("needs_ai_crosscheck")))
                 ):

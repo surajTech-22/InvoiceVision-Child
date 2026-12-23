@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.39")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.40")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4673,7 +4673,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.39")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.40")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4830,7 +4830,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.39")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.40")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5290,7 +5290,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.39")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.40")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5413,7 +5413,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.39")
+                self.assertEqual(health["workerVersion"], "2.10.40")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5614,7 +5614,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.39")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.40")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -7198,43 +7198,17 @@ Invoice NO: E87029
                 qwen_warm_cfg = {"url": "http://192.168.1.11:8081", "apiKey": "", "health": {"activeRole": "qwen", "busyRequests": 0, "ocrParallelSlots": 2}}
                 ocr_busy_cfg = {"url": "http://192.168.1.11:8081", "apiKey": "", "health": {"activeRole": "ocr", "busyRequests": 2, "ocrParallelSlots": 2}}
 
-                # 1. Decision gates on 16 GB RAM host (8.5 GB free):
-                # v2.10.39: Local CPU LightOnOCR overflow stays OFF by default for ALL calls when remote GPU is online
-                # (so 1,255-token band crops & full pages NEVER burn 60-125s + 3 GB RAM on Main PC CPU);
-                # explicit opt-in via AAH_SMART_CPU_OCR_OVERFLOW=1 (+ FULLPAGE for full pages) still works cleanly.
+                # 1. v2.10.40: CPU AutoSwitch permanently removed — _can_smart_cpu_ocr_overflow ALWAYS returns False
+                # and OCR always stays on the Remote GPU whenever online (zero local CPU llama-server overflow).
                 with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(15.8, 8.5)):
                     self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
                     self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=True))
-                    with mock.patch.dict(os.environ, {"AAH_SMART_CPU_OCR_OVERFLOW": "1"}):
-                        self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
-                        self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=True))
-                        self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=False))
-                        self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=True))
-                        self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=False))
-                        self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=True))
-                        with mock.patch.dict(os.environ, {"AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
-                            self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=False))
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=True))
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=False))
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=True))
 
-                # 1b. Multi-GPU pool with another free GPU must NEVER fall back to CPU overflow
-                multi_gpu_one_free = {
-                    "url": "http://192.168.1.11:8081",
-                    "apiKey": "",
-                    "health": {"activeRole": "qwen", "busyRequests": 1, "ocrParallelSlots": 2},
-                    "poolSummary": {"onlineCount": 2, "totalOcrSlots": 6, "allBusyHeavy": False},
-                }
-                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(15.8, 8.5)), \
-                     mock.patch.dict(os.environ, {"AAH_SMART_CPU_OCR_OVERFLOW": "1", "AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
-                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(multi_gpu_one_free, small_crop=False))
-                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(multi_gpu_one_free, small_crop=True))
-
-                # 2. Low-RAM laptop (7.3 GB) automatically disables smart CPU overflow
-                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(7.3, 2.8)), \
-                     mock.patch.dict(os.environ, {"AAH_SMART_CPU_OCR_OVERFLOW": "1", "AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
-                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=True))
-                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
-
-                # 3. End-to-end _ocr_single_page_child routes to local CPU when single remote GPU is busy in Qwen,
-                #    and routes a 2nd concurrent call back to remote GPU when CPU overflow slot is held.
+                # 2. End-to-end _ocr_single_page_child ALWAYS routes to Remote GPU (never local CPU when remote GPU is online)
                 local_calls = []
                 remote_calls = []
 
@@ -7258,25 +7232,12 @@ Invoice NO: E87029
                      mock.patch.object(batch_manager, "get_remote_gpu_config", return_value=qwen_busy_cfg), \
                      mock.patch.object(batch_manager, "RemoteLlamaSession", _FakeRemote), \
                      mock.patch.object(mgr, "_ensure_local_ocr_session", return_value=_FakeLocal()):
-                    # Default (v2.10.38): full page goes straight to Remote GPU (no slow 120s CPU burn)
                     r0 = mgr._ocr_single_page_child(1, img_p, "sha0", td_p / "logs", "INV-0", None, bypass_cache=True)
+                    r1 = mgr._ocr_single_page_child(1, img_p, "sha1", td_p / "logs", "INV-1", None, bypass_cache=True)
                     self.assertEqual(r0["text"], "REMOTE_GPU")
-                    self.assertEqual(len(remote_calls), 1)
+                    self.assertEqual(r1["text"], "REMOTE_GPU")
+                    self.assertEqual(len(remote_calls), 2)
                     self.assertEqual(len(local_calls), 0)
-
-                    # With explicit full-page opt-in: 1st overflows to local CPU, 2nd stays on Remote GPU (no CPU stacking!)
-                    with mock.patch.dict(os.environ, {"AAH_SMART_CPU_OCR_OVERFLOW": "1", "AAH_SMART_CPU_FULLPAGE_OVERFLOW": "1"}):
-                        r1 = mgr._ocr_single_page_child(1, img_p, "sha1", td_p / "logs", "INV-1", None, bypass_cache=True)
-                        self.assertEqual(r1["text"], "LOCAL_CPU_SMART")
-                        self.assertEqual(len(local_calls), 1)
-
-                        mgr._cpu_overflow_lock.acquire()
-                        try:
-                            r2 = mgr._ocr_single_page_child(1, img_p, "sha2", td_p / "logs", "INV-2", None, bypass_cache=True)
-                        finally:
-                            mgr._cpu_overflow_lock.release()
-                        self.assertEqual(r2["text"], "REMOTE_GPU")
-                        self.assertEqual(len(remote_calls), 2)
             finally:
                 mgr.shutdown()
 
@@ -7591,10 +7552,10 @@ Invoice NO: E87029
         aud_so = gst_math.audit_invoice_math(summary_only, known_client_gstin="29ABZPB5530G1ZE", direction_hint="purchase")
         self.assertTrue(aud_so["fully_balanced"])
 
-        # 8. batch_manager.py must NOT skip read-only supplier memory with "audit_not_balanced" & must cap CPU overflow timeout
+        # 8. batch_manager.py must NOT skip read-only supplier memory with "audit_not_balanced" & CPU AutoSwitch removed
         bm_src = (Path(__file__).resolve().parents[1] / "engine" / "batch_manager.py").read_text(encoding="utf-8")
         self.assertNotIn('"audit_not_balanced"', bm_src)
-        self.assertIn("timeout_s=150", bm_src)
+        self.assertNotIn('"local_cpu_smart_overflow"', bm_src)
 
     def test_v21038_permanent_speed_reocr_isolation_and_metro_words_guard(self):
         """v2.10.38: Guard 3B heals severely corrupted single-row taxableTotal (16.0 vs Amount-in-Words 5078.29 & 18% GST 774.66),
@@ -7639,6 +7600,56 @@ Invoice NO: E87029
         self.assertIn("tmp_out.parent.mkdir(parents=True, exist_ok=True)", ew_src)
         self.assertIn('"ReocrWork"', orch_src)
         self.assertIn("snappedRegions", orch_src)
+
+    def test_v21040_single_qwen_pass_client_name_collision_heal_and_3072_cap(self):
+        """v2.10.40: Instant 0ms Buyer/Seller client-name collision heal (G788728613623 -> Green without 144s Qwen chain),
+        max 1 Qwen pass per bill, --client-name propagation, and 3072-token LightOnOCR loop cap."""
+        # 1. G788728613623-style Buyer name collision with Seller when buyer.gstin == known_client_gstin
+        colliding_inv = {
+            "seller": {"name": "Intelligent Retail Pvt.Ltd.", "gstin": "29AACCM4684P1ZN"},
+            "buyer": {"name": "INTELLIGENT RETAIL PRIVATE LIMITED", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "G788728613623",
+            "invoiceDate": "2026-08-10",
+            "taxableTotal": 980.92,
+            "cgstTotal": 62.08,
+            "sgstTotal": 62.08,
+            "igstTotal": 0.0,
+            "roundOff": -0.08,
+            "invoiceTotal": 1105.0,
+            "rows": [
+                {"description": "Biscuits Pack", "hsnSac": "19053100", "quantity": 10, "rate": 40.311, "taxable": 403.11, "gstRate": 5.0, "cgst": 10.08, "sgst": 10.08, "igst": 0.0, "lineTotal": 423.27},
+                {"description": "Soap Pack", "hsnSac": "34011190", "quantity": 10, "rate": 57.781, "taxable": 577.81, "gstRate": 18.0, "cgst": 52.00, "sgst": 52.00, "igst": 0.0, "lineTotal": 681.81},
+            ],
+        }
+        norm_col = gst_parser.normalize_canonical_dict(
+            colliding_inv,
+            known_client_gstin="29ABZPB5530G1ZE",
+            known_client_name="Balaji Trading Co",
+            direction_hint="purchase",
+        )
+        self.assertEqual(norm_col["buyer"]["name"], "Balaji Trading Co")
+        self.assertTrue(norm_col["_audit"]["fully_balanced"])
+        self.assertFalse(any("collide" in str(b).lower() for b in (norm_col["_audit"].get("blocking_issues") or [])))
+
+        # Even without known_client_name, colliding buyer.name is cleared cleanly so it never false-blocks
+        norm_col_noname = gst_parser.normalize_canonical_dict(
+            colliding_inv,
+            known_client_gstin="29ABZPB5530G1ZE",
+            direction_hint="purchase",
+        )
+        self.assertNotEqual(norm_col_noname["buyer"]["name"], "INTELLIGENT RETAIL PRIVATE LIMITED")
+        self.assertFalse(any("collide" in str(b).lower() for b in (norm_col_noname["_audit"].get("blocking_issues") or [])))
+
+        # 2. Verify max-1-Qwen pass guard, 3072-token LightOnOCR cap & --client-name propagation
+        v2_root = Path(__file__).resolve().parents[1]
+        bm_src = (v2_root / "engine" / "batch_manager.py").read_text(encoding="utf-8")
+        ew_src = (v2_root / "engine" / "extract_worker.py").read_text(encoding="utf-8")
+        orch_src = (v2_root / "src" / "InvoiceVisionChild.Core" / "InvoiceExtractionOrchestrator.cs").read_text(encoding="utf-8")
+        self.assertIn("max_tokens=3072", bm_src)
+        self.assertIn('trace["qwenPassUsed"] = True', bm_src)
+        self.assertIn('trace_pl.get("qwenPassUsed") and table_clean', ew_src)
+        self.assertIn('"--client-name"', ew_src)
+        self.assertIn('"--client-name"', orch_src)
 
 
 if __name__ == "__main__":

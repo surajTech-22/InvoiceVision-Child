@@ -111,6 +111,11 @@ public static class InvoiceExtractionOrchestrator
             psi.ArgumentList.Add("--client-gstin");
             psi.ArgumentList.Add(request.ClientGstin);
         }
+        if (!string.IsNullOrWhiteSpace(request.ClientName))
+        {
+            psi.ArgumentList.Add("--client-name");
+            psi.ArgumentList.Add(request.ClientName);
+        }
         if (!string.IsNullOrWhiteSpace(request.DirectionHint))
         {
             psi.ArgumentList.Add("--direction");

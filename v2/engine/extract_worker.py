@@ -601,6 +601,7 @@ def main() -> int:
     parser.add_argument("--cache-dir", help="Optional shared directory for SHA-256 OCR cache and warm daemon socket")
     parser.add_argument("--mode", default="auto", choices=["auto", "fast", "hybrid", "qwen"])
     parser.add_argument("--client-gstin", default="")
+    parser.add_argument("--client-name", default="")
     parser.add_argument("--direction", default="Auto")
     parser.add_argument("--llama-server")
     parser.add_argument("--lighton-model")
@@ -856,7 +857,7 @@ def main() -> int:
         trace_pl = payload_dict.get("agentPipelineTrace") if isinstance(payload_dict.get("agentPipelineTrace"), dict) else None
         # v2.10.38: Never re-run Stage 2.5 TextAI if daemon already attempted it, or when visual Qwen3-VL-4B
         # is available and table/tax/slab math is broken (eliminates wasted 70-120s extra Qwen pass).
-        if trace_pl and (trace_pl.get("stage25Attempted") or trace_pl.get("stage25TextAi")):
+        if trace_pl and (trace_pl.get("stage25Attempted") or trace_pl.get("stage25TextAi") or trace_pl.get("qwenPassUsed")):
             return False
         mmproj_chk = Path(getattr(args, "qwen_mmproj", "") or defaults["qwen_mmproj"])
         table_math_broken = bool(
@@ -1039,6 +1040,19 @@ def main() -> int:
             return False
         if payload_dict.get("separateInvoicesDetected") or is_partial_continuation_payload(payload_dict):
             return False
+        # v2.10.40: Max ONE Qwen pass per invoice — if Targeted RegionReOCR already ran on a bill whose
+        # table/tax/slab/grand math is ALREADY balanced, never chain a 2nd full-page Qwen3-VL-4B pass!
+        trace_pl = payload_dict.get("agentPipelineTrace") if isinstance(payload_dict.get("agentPipelineTrace"), dict) else {}
+        table_clean = bool(
+            int(audit_pl.get("row_count") or 0) > 0
+            and audit_pl.get("taxable_match")
+            and audit_pl.get("tax_match")
+            and audit_pl.get("slab_match")
+            and audit_pl.get("grand_balanced")
+            and not audit_pl.get("bad_rows")
+        )
+        if trace_pl.get("qwenPassUsed") and table_clean:
+            return False
         qwen_txt_m = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
         qwen_m = Path(args.qwen_model or defaults["qwen_model"])
         qwen_mm = Path(args.qwen_mmproj or defaults["qwen_mmproj"])
@@ -1067,6 +1081,7 @@ def main() -> int:
                     "workDir": str(Path(args.work_dir).resolve() if args.work_dir else Path(tempfile.mkdtemp(prefix="aah_ivc2_"))),
                     "mode": mode,
                     "clientGstin": args.client_gstin,
+                    "clientName": getattr(args, "client_name", "") or "",
                     "direction": args.direction,
                     "memoryDb": args.memory_db,
                     "cachedOcrJson": args.cached_ocr_json,
@@ -1343,6 +1358,7 @@ def main() -> int:
             work_dir=Path(args.work_dir).resolve() if args.work_dir else Path(tempfile.mkdtemp(prefix="aah_ivc2_")),
             mode=mode,
             client_gstin=args.client_gstin,
+            client_name=getattr(args, "client_name", "") or "",
             direction=args.direction,
             memory_db=Path(args.memory_db) if args.memory_db else None,
             cached_ocr_json=Path(args.cached_ocr_json) if args.cached_ocr_json else None,

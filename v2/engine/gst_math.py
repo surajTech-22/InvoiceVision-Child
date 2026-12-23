@@ -507,7 +507,12 @@ def enforce_post_extraction_ground_rules(
     b_g = buyer["gstin"]
     s_name = str(seller.get("name") or "").strip()
     b_name = str(buyer.get("name") or "").strip()
-    client_names = _infer_client_names_from_raw(raw, cg if cg_ok else "", eff_cn_raw, b_name)
+    # v2.10.40: Never let a colliding buyer.name (copied from seller.name) poison client_names and wipe seller.name!
+    _safe_bname_for_client = b_name
+    if s_name and b_name and _party_similarity(s_name, b_name) >= 0.85:
+        if not (eff_cn_raw and names_match_client(b_name, [eff_cn_raw])):
+            _safe_bname_for_client = ""
+    client_names = _infer_client_names_from_raw(raw, cg if cg_ok else "", eff_cn_raw, _safe_bname_for_client)
 
     def _is_sales_doc() -> bool:
         h = (eff_dir_hint or "Auto").strip().lower()
@@ -627,13 +632,31 @@ def enforce_post_extraction_ground_rules(
             repairs.append(f"Rule2: recovered seller.name '{ind_s}' from independent masthead/signature")
 
     # Recover/normalize buyer.name from known client name when buyer.gstin == Client GSTIN
-    if cg_ok and not is_sales and buyer.get("gstin") == cg and client_names:
+    # v2.10.40: Also immediately auto-heal Seller/Buyer name collision (e.g. G788728613623 where buyer.name
+    # copied Seller's 'INTELLIGENT RETAIL PRIVATE LIMITED' even though buyer.gstin == Client GSTIN) in 0ms
+    # instead of escalating to 144s of chained Qwen calls!
+    if cg_ok and not is_sales and buyer.get("gstin") == cg:
         cur_bname = str(buyer.get("name") or "").strip()
-        target_cname = client_names[0]
-        if not cur_bname:
-            buyer["name"] = target_cname
+        cur_sname = str(seller.get("name") or "").strip()
+        collides_with_seller = bool(cur_sname and cur_bname and _party_similarity(cur_sname, cur_bname) >= 0.85)
+        non_colliding_cnames = [
+            cn for cn in client_names
+            if cn and (not cur_sname or _party_similarity(cur_sname, cn) < 0.85)
+        ]
+        if collides_with_seller:
+            if known_client_name and known_client_name.strip() and (not cur_sname or _party_similarity(cur_sname, known_client_name.strip()) < 0.85):
+                buyer["name"] = known_client_name.strip()
+                repairs.append(f"Rule2: healed colliding client buyer.name '{cur_bname}' -> '{buyer['name']}'")
+            elif non_colliding_cnames:
+                buyer["name"] = non_colliding_cnames[0]
+                repairs.append(f"Rule2: healed colliding client buyer.name '{cur_bname}' -> '{buyer['name']}'")
+            else:
+                buyer["name"] = ""
+                repairs.append(f"Rule2: cleared colliding client buyer.name '{cur_bname}' (matched seller)")
+        elif not cur_bname and non_colliding_cnames:
+            buyer["name"] = non_colliding_cnames[0]
             repairs.append(f"Rule2: filled client buyer.name '{buyer['name']}'")
-        elif known_client_name and known_client_name.strip():
+        elif cur_bname and known_client_name and known_client_name.strip():
             kc = known_client_name.strip()
             b_comp = re.sub(r"[^a-z0-9]", "", cur_bname.lower())
             k_comp = re.sub(r"[^a-z0-9]", "", kc.lower())
@@ -644,6 +667,13 @@ def enforce_post_extraction_ground_rules(
                 if names_match_client(cur_bname, [kc]) or sim >= 0.50 or bool(b_toks & k_toks):
                     buyer["name"] = kc
                     repairs.append(f"Rule2: normalized client buyer.name '{cur_bname}' -> '{kc}'")
+    elif cg_ok and is_sales and seller.get("gstin") == cg:
+        cur_sname = str(seller.get("name") or "").strip()
+        cur_bname = str(buyer.get("name") or "").strip()
+        if cur_sname and cur_bname and _party_similarity(cur_sname, cur_bname) >= 0.85:
+            if known_client_name and known_client_name.strip() and _party_similarity(cur_bname, known_client_name.strip()) < 0.85:
+                seller["name"] = known_client_name.strip()
+                repairs.append(f"Rule2: healed colliding client seller.name '{cur_sname}' -> '{seller['name']}'")
 
     # Keep Seller/Buyer PAN synchronized with validated 15-char GSTINs and never leak Seller PAN onto URP Buyer
     if is_valid_gstin(seller.get("gstin")):
