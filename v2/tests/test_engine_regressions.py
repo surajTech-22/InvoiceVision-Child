@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.31")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.32")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.31")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.32")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.31")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.32")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.31")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.32")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.31")
+                self.assertEqual(health["workerVersion"], "2.10.32")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.31")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.32")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 3)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -6901,6 +6901,49 @@ Invoice NO: E87029
                 self.assertTrue(hasattr(mgr, "_audit_one_job"))
             finally:
                 mgr.shutdown()
+
+    def test_v21032_remote_gpu_ipv4_dhcp_auto_heal(self) -> None:
+        """v2.10.32: get_remote_gpu_config auto-persists hostName and heals DHCP IP changes strictly via IPv4."""
+        import json
+        import os
+        from unittest import mock
+        import hybrid_merger
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            td_p = Path(td)
+            cfg_p = td_p / "remote_gpu.json"
+            cache_dir = td_p / "Cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cfg_p.write_text(
+                json.dumps({"enabled": True, "url": "http://192.168.1.17:8081", "hostName": "Suraj", "healthTimeoutSec": 1.5}),
+                encoding="utf-8",
+            )
+            hybrid_merger._REMOTE_GPU_NEGATIVE_CACHE.clear()
+
+            class _RespOk:
+                status_code = 200
+                def json(self):
+                    return {"ok": True, "hostName": "Suraj", "workerVersion": "2.10.32", "gpuName": "RTX 3050 6GB"}
+
+            probed = []
+            def _fake_get(u, headers=None, timeout=None):
+                probed.append(u)
+                if "192.168.1.11:8081" in u:
+                    return _RespOk()
+                raise TimeoutError("old DHCP IP timed out")
+
+            with mock.patch.dict(os.environ, {"AAH_REMOTE_GPU_URL": "", "LOCALAPPDATA": str(td_p / "empty_local")}, clear=False), \
+                 mock.patch.object(hybrid_merger, "_resolve_ipv4_for_host", side_effect=lambda h: "192.168.1.11" if h.lower() == "suraj" else h), \
+                 mock.patch.object(hybrid_merger.requests, "get", side_effect=_fake_get):
+                got = hybrid_merger.get_remote_gpu_config(cache_dir=cache_dir)
+
+            self.assertIsNotNone(got, "DHCP auto-heal must recover remote GPU on new IPv4 192.168.1.11")
+            self.assertEqual(got["url"], "http://192.168.1.11:8081")
+            self.assertEqual(got["hostName"], "Suraj")
+            self.assertTrue(any("192.168.1.11:8081/health" in u for u in probed))
+            persisted = json.loads(cfg_p.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["url"], "http://192.168.1.11:8081")
+            self.assertEqual(persisted["hostName"], "Suraj")
 
 
 if __name__ == "__main__":

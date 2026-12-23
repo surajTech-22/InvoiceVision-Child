@@ -308,9 +308,77 @@ def img_to_data_url(image_path: str) -> str:
 _REMOTE_GPU_NEGATIVE_CACHE: Dict[str, float] = {}
 
 
+def _resolve_ipv4_for_host(host: str) -> Optional[str]:
+    """Resolve a LAN hostname strictly to an IPv4 address (skipping Windows IPv6 link-local records)."""
+    import ipaddress
+    import socket
+
+    h = str(host or "").strip().strip("[]")
+    if not h:
+        return None
+    try:
+        ip = ipaddress.ip_address(h)
+        return str(ip) if ip.version == 4 else None
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(h, None, socket.AF_INET, socket.SOCK_STREAM)
+        ips = [str(info[4][0]) for info in infos if info and len(info) >= 5 and info[4]]
+        for ip_s in ips:
+            if not ip_s.startswith("127."):
+                return ip_s
+        return ips[0] if ips else None
+    except Exception:
+        return None
+
+
+def _build_ipv4_url_for_host(base_url: str, ipv4: str) -> str:
+    from urllib.parse import urlparse
+
+    parsed = urlparse(base_url)
+    scheme = parsed.scheme or "http"
+    port = parsed.port
+    return f"{scheme}://{ipv4}:{port}" if port else f"{scheme}://{ipv4}"
+
+
+def _persist_remote_gpu_config(cfg_path: Optional[Path], url: str, host_name: str = "") -> None:
+    if cfg_path is None:
+        return
+    try:
+        cur: Dict[str, Any] = {}
+        if cfg_path.is_file():
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                cur = loaded
+        changed = False
+        clean_url = str(url or "").strip().rstrip("/")
+        if clean_url and str(cur.get("url") or "").strip().rstrip("/") != clean_url:
+            cur["url"] = clean_url
+            changed = True
+        clean_host = str(host_name or "").strip()
+        if clean_host and str(cur.get("hostName") or "").strip() != clean_host:
+            cur["hostName"] = clean_host
+            changed = True
+        if not changed:
+            return
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cfg_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+        os.replace(tmp, cfg_path)
+    except Exception:
+        pass
+
+
 def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
-    """Resolve optional LAN GPU worker configuration from env or remote_gpu.json and probe /health quickly."""
+    """Resolve optional LAN GPU worker configuration from env or remote_gpu.json and probe /health quickly.
+
+    v2.10.32: Automatically persists the worker's hostName and heals DHCP IP changes by resolving
+    hostName strictly to IPv4 (AF_INET) whenever the cached IP times out, avoiding Windows IPv6 stalls.
+    """
+    from urllib.parse import urlparse
+
     cfg: Optional[Dict[str, Any]] = None
+    cfg_path: Optional[Path] = None
     env_url = str(os.environ.get("AAH_REMOTE_GPU_URL") or "").strip()
     if env_url:
         cfg = {
@@ -332,6 +400,7 @@ def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str
                     raw_cfg = json.loads(cp.read_text(encoding="utf-8-sig"))
                     if isinstance(raw_cfg, dict) and raw_cfg.get("enabled") and str(raw_cfg.get("url") or "").strip():
                         cfg = raw_cfg
+                        cfg_path = cp
                         break
                 except Exception:
                     continue
@@ -344,29 +413,72 @@ def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str
     dead_until = _REMOTE_GPU_NEGATIVE_CACHE.get(url, 0.0)
     if dead_until > now:
         return None
-    timeout_h = min(6.0, max(3.0, float(cfg.get("healthTimeoutSec") or 2.0)))
+    timeout_h = min(6.0, max(2.0, float(cfg.get("healthTimeoutSec") or 2.0)))
     hdrs: Dict[str, str] = {}
     api_key = str(cfg.get("apiKey") or "").strip()
     if api_key:
         hdrs["X-API-Key"] = api_key
-    for attempt in range(3):
-        try:
-            resp = requests.get(f"{url}/health", headers=hdrs, timeout=timeout_h)
-            if resp.status_code == 200:
+
+    def _probe_url(target_url: str, attempts: int = 2) -> Optional[Dict[str, Any]]:
+        for att in range(attempts):
+            try:
+                resp = requests.get(f"{target_url}/health", headers=hdrs, timeout=timeout_h)
+                if resp.status_code == 200:
+                    try:
+                        hdata = resp.json()
+                    except Exception:
+                        hdata = {}
+                    return hdata if isinstance(hdata, dict) else {}
+            except Exception:
+                pass
+            if att + 1 < attempts:
+                time.sleep(0.35)
+        return None
+
+    parsed_orig = urlparse(url)
+    orig_host = str(parsed_orig.hostname or "").strip()
+    saved_host = str(cfg.get("hostName") or "").strip()
+
+    # If configured URL itself uses a hostname (e.g. http://Suraj:8081), prefer its IPv4 address first
+    probe_primary_url = url
+    if orig_host:
+        resolved_orig_v4 = _resolve_ipv4_for_host(orig_host)
+        if resolved_orig_v4 and resolved_orig_v4 != orig_host:
+            probe_primary_url = _build_ipv4_url_for_host(url, resolved_orig_v4)
+
+    hdata = _probe_url(probe_primary_url, attempts=2)
+    if hdata is not None:
+        _REMOTE_GPU_NEGATIVE_CACHE.pop(url, None)
+        reported_host = str(hdata.get("hostName") or saved_host or "").strip()
+        if cfg_path is not None and reported_host:
+            _persist_remote_gpu_config(cfg_path, probe_primary_url, reported_host)
+        cfg_out = dict(cfg)
+        cfg_out["url"] = probe_primary_url
+        cfg_out["apiKey"] = api_key
+        if reported_host:
+            cfg_out["hostName"] = reported_host
+        cfg_out["health"] = hdata
+        return cfg_out
+
+    # DHCP auto-heal: if configured IP timed out and a saved hostName resolves to a different IPv4, probe it!
+    if saved_host:
+        healed_v4 = _resolve_ipv4_for_host(saved_host)
+        if healed_v4 and healed_v4 != orig_host:
+            healed_url = _build_ipv4_url_for_host(url, healed_v4)
+            healed_health = _probe_url(healed_url, attempts=2)
+            if healed_health is not None:
                 _REMOTE_GPU_NEGATIVE_CACHE.pop(url, None)
+                _REMOTE_GPU_NEGATIVE_CACHE.pop(healed_url, None)
+                reported_host = str(healed_health.get("hostName") or saved_host).strip()
+                if cfg_path is not None:
+                    _persist_remote_gpu_config(cfg_path, healed_url, reported_host)
                 cfg_out = dict(cfg)
-                cfg_out["url"] = url
+                cfg_out["url"] = healed_url
                 cfg_out["apiKey"] = api_key
-                try:
-                    hdata = resp.json()
-                    cfg_out["health"] = hdata if isinstance(hdata, dict) else {}
-                except Exception:
-                    cfg_out["health"] = {}
+                cfg_out["hostName"] = reported_host
+                cfg_out["health"] = healed_health
                 return cfg_out
-        except Exception:
-            pass
-        if attempt < 2:
-            time.sleep(0.4)
+
     _REMOTE_GPU_NEGATIVE_CACHE[url] = now + 3.0
     return None
 
