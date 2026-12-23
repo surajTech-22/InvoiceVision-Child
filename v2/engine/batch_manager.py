@@ -1348,8 +1348,8 @@ class ManagerAgent:
                         res = srv_local.chat_image_stream(
                             img_to_data_url(str(p2_img)),
                             eff_prompt,
-                            max_tokens=4096,
-                            timeout_s=600,
+                            max_tokens=2048,
+                            timeout_s=150,
                             **extra_kwargs,
                         )
                     self._local_ocr_last_used = time.monotonic()
@@ -2433,14 +2433,24 @@ class ManagerAgent:
             }
             saved_agents: List[str] = []
             if job.memory_db:
-                if audit.get("fully_balanced") and not job.force_deep:
-                    # v2.10.25: Read-only supplier memory lookup only; NEVER auto-write
-                    # agent_memory or auto_verified_batch layout rules before explicit user Confirm in AAH.
+                if not job.force_deep:
+                    # v2.10.37: Always run READ-ONLY confirmed supplier memory lookup (never auto-writes
+                    # unconfirmed rules!) even before an invoice is balanced so repeated suppliers'
+                    # verified GSTIN/name/HSN/rate rules can actually heal yellow Review bills!
                     memory_meta = apply_supplier_memory(canon, str(job.memory_db), client_gstin=job.client_gstin)
-                elif job.force_deep:
-                    memory_meta["skippedReason"] = "force_deep_rerun_bypassed_unconfirmed_memory"
+                    if memory_meta.get("appliedRules") and not audit.get("fully_balanced"):
+                        audit = audit_invoice_math(
+                            canon,
+                            raw_text=ctx.raw_ocr_text or "",
+                            qr_einvoice=(pkt.get("qr_info") or {}).get("einvoice"),
+                            known_client_gstin=job.client_gstin,
+                            direction_hint=job.direction,
+                            known_client_name=job.client_name,
+                            qr_upi_meta=qr_upi_h,
+                        )
+                        canon.pop("_audit", None)
                 else:
-                    memory_meta["skippedReason"] = "audit_not_balanced"
+                    memory_meta["skippedReason"] = "force_deep_rerun_bypassed_unconfirmed_memory"
 
             elapsed = round(time.perf_counter() - float(pkt["started"]), 2)
             engine_tag = "LightOnOCR-2-1B-P2-Cached" if pkt.get("cache_hit") else "LightOnOCR-2-1B-P2"

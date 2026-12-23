@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.36")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.37")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.36")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.37")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.36")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.37")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.36")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.37")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.36")
+                self.assertEqual(health["workerVersion"], "2.10.37")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.36")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.37")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -7409,6 +7409,170 @@ Invoice NO: E87029
                 self.assertEqual(order, ["PRESTAGED_A", "PRESTAGED_B", "NORMAL_FIRST", "NORMAL_SECOND"])
             finally:
                 mgr.shutdown()
+
+    def test_v21037_repeated_supplier_yellow_fixes(self):
+        """v2.10.37: Half-rate 2.5%->5% normalization, 3%->5% OCR slab snap (non-bullion only),
+        false creditNote==invoiceTotal clear, bogus tiny invoiceTotal recovery, Metro Cable Value
+        tax-summary recognition, single-row taxable/invoiceTotal guard, summary-only accounting balance,
+        and read-only confirmed supplier memory execution before fully_balanced."""
+        # 1. Half-rate 2.5% CGST+SGST -> 5.0% (Sri Gangadhareshwara I/26-27/029060)
+        half_rate_inv = {
+            "seller": {"name": "Sri Gangadhareshwara Traders", "gstin": "29AACCM4684P1ZN"},
+            "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "I/26-27/029060",
+            "invoiceDate": "2026-08-14",
+            "taxableTotal": 11880.02,
+            "cgstTotal": 173.67,
+            "sgstTotal": 173.67,
+            "igstTotal": 0.0,
+            "creditNoteTotal": 225.0,
+            "roundOff": -0.36,
+            "invoiceTotal": 12002.0,
+            "rows": [
+                {"description": "ITEM A", "hsnSac": "1905", "quantity": 10, "rate": 694.68, "taxable": 6946.80, "gstRate": 2.5, "cgst": 173.67, "sgst": 173.67, "igst": 0.0, "lineTotal": 7294.14},
+                {"description": "ITEM B", "hsnSac": "1006", "quantity": 5, "rate": 986.644, "taxable": 4933.22, "gstRate": 0.0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "lineTotal": 4933.22},
+            ],
+        }
+        norm_hr = gst_parser.normalize_canonical_dict(half_rate_inv, known_client_gstin="29ABZPB5530G1ZE", direction_hint="purchase")
+        self.assertEqual(norm_hr["rows"][0]["gstRate"], 5.0)
+        self.assertTrue(norm_hr["_audit"]["fully_balanced"])
+        self.assertFalse(any("2.5" in str(e) for e in (norm_hr["_audit"].get("bad_rows") or [])))
+
+        # 2. OCR 3% -> 5% snap on FMCG/retail (Intelligent Retail G768726013523), while Gold/Bullion 3% stays 3%
+        fmcg_3pct = {
+            "seller": {"name": "Intelligent Retail Pvt Ltd", "gstin": "29AACCM4684P1ZN"},
+            "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "G768726013523",
+            "invoiceDate": "2026-08-10",
+            "taxableTotal": 980.92,
+            "cgstTotal": 62.08,
+            "sgstTotal": 62.08,
+            "igstTotal": 0.0,
+            "roundOff": -0.08,
+            "invoiceTotal": 1105.0,
+            "rows": [
+                {"description": "Biscuits Pack", "hsnSac": "19053100", "quantity": 10, "rate": 40.311, "taxable": 403.11, "gstRate": 3.0, "cgst": 6.05, "sgst": 6.05, "igst": 0.0, "lineTotal": 415.21},
+                {"description": "Soap Pack", "hsnSac": "34011190", "quantity": 10, "rate": 57.781, "taxable": 577.81, "gstRate": 18.0, "cgst": 52.00, "sgst": 52.00, "igst": 0.0, "lineTotal": 681.81},
+            ],
+        }
+        norm_3 = gst_parser.normalize_canonical_dict(fmcg_3pct, known_client_gstin="29ABZPB5530G1ZE", direction_hint="purchase")
+        self.assertEqual(norm_3["rows"][0]["gstRate"], 5.0)
+        self.assertTrue(norm_3["_audit"]["fully_balanced"])
+
+        gold_3pct = {
+            "seller": {"name": "Sri Gold Bullion", "gstin": "29AACCM4684P1ZN"},
+            "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "GLD-01",
+            "invoiceDate": "2026-08-10",
+            "taxableTotal": 10000.0,
+            "cgstTotal": 250.0,
+            "sgstTotal": 250.0,
+            "igstTotal": 0.0,
+            "invoiceTotal": 10500.0,
+            "rows": [
+                {"description": "22K Gold Ornament", "hsnSac": "71131910", "quantity": 1, "rate": 10000.0, "taxable": 10000.0, "gstRate": 3.0, "cgst": 150.0, "sgst": 150.0, "igst": 0.0, "lineTotal": 10300.0},
+            ],
+        }
+        norm_gold = gst_parser.normalize_canonical_dict(gold_3pct, known_client_gstin="29ABZPB5530G1ZE", direction_hint="purchase")
+        self.assertEqual(norm_gold["rows"][0]["gstRate"], 3.0)
+
+        # 3. Guard 1: False creditNoteTotal equal to Net Payable (Amazon ABTMK-26-I020521)
+        false_cn = {
+            "seller": {"name": "Amazon Distributors Pvt Ltd", "gstin": "29AACCM4684P1ZN"},
+            "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "ABTMK-26-I020521",
+            "invoiceDate": "2026-08-12",
+            "taxableTotal": 8856.02,
+            "cgstTotal": 797.04,
+            "sgstTotal": 797.04,
+            "igstTotal": 0.0,
+            "creditNoteTotal": 10450.0,
+            "roundOff": 0.0,
+            "invoiceTotal": 10450.0,
+            "rows": [
+                {"description": "Detergent Pack", "hsnSac": "34025000", "quantity": 10, "rate": 885.602, "taxable": 8856.02, "gstRate": 18.0, "cgst": 797.04, "sgst": 797.04, "igst": 0.0, "lineTotal": 10450.10},
+            ],
+        }
+        norm_cn = gst_parser.normalize_canonical_dict(false_cn, known_client_gstin="29ABZPB5530G1ZE", direction_hint="purchase")
+        self.assertEqual(norm_cn["creditNoteTotal"], 0.0)
+        self.assertAlmostEqual(norm_cn["roundOff"], -0.10, places=2)
+        self.assertTrue(norm_cn["_audit"]["fully_balanced"])
+
+        # 4. Guard 2: Bogus tiny invoiceTotal (160.0 Credit Note grabbed instead of 14422.0 / 14262.0) + truncated header tax
+        tiny_tot = {
+            "seller": {"name": "Amazon Distributors Pvt Ltd", "gstin": "29AACCM4684P1ZN"},
+            "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "ABTMK-26-1042438",
+            "invoiceDate": "2026-08-12",
+            "taxableTotal": 12531.81,
+            "cgstTotal": 92.65,
+            "sgstTotal": 92.65,
+            "igstTotal": 0.0,
+            "creditNoteTotal": 160.0,
+            "roundOff": 0.0,
+            "invoiceTotal": 160.0,
+            "rows": [
+                {"description": "Item 18%", "hsnSac": "34025000", "quantity": 10, "rate": 985.394, "taxable": 9853.94, "gstRate": 18.0, "cgst": 886.85, "sgst": 886.85, "igst": 0.0, "lineTotal": 11627.64},
+                {"description": "Item 5%", "hsnSac": "09023020", "quantity": 10, "rate": 267.787, "taxable": 2677.87, "gstRate": 5.0, "cgst": 66.95, "sgst": 66.95, "igst": 0.0, "lineTotal": 2811.77},
+            ],
+        }
+        norm_tiny = gst_parser.normalize_canonical_dict(
+            tiny_tot,
+            raw_text="Total Invoice Value: 14,439.00  Credit Note: 160.00  Net Payable: 14,279.00",
+            known_client_gstin="29ABZPB5530G1ZE",
+            direction_hint="purchase",
+        )
+        self.assertAlmostEqual(norm_tiny["invoiceTotal"], 14279.0, places=2)
+        self.assertAlmostEqual(norm_tiny["cgstTotal"] + norm_tiny["sgstTotal"], 1907.60, places=1)
+        self.assertTrue(norm_tiny["_audit"]["fully_balanced"])
+
+        # 5. Metro "Cable Value" OCR typo recognized as tax summary (NOT item table)
+        cable_hdr = ["METRO", "Cable Value", "CGST Rate (%)", "CGST Amt (Rs.)", "SGST /UTGST Rate (%)", "SGST Amt (Rs.)", "Total Tax Value (Rs.)"]
+        self.assertFalse(gst_parser._is_item_table_header(cable_hdr))
+        self.assertTrue(gst_parser._is_tax_summary_table([cable_hdr, ["Cash and Carry", "725.00", "9.00", "65.25", "9.00", "65.25", "130.50"]]))
+
+        # 6. Guard 3: Single-row Metro 29M31G0003141841 where invoiceTotal copied taxable 4303.63 instead of 5078.29
+        metro_1r = {
+            "seller": {"name": "Reliance Cash and Carry Limited", "gstin": "29AACCM4684P1ZN"},
+            "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "29M31G0003141841",
+            "invoiceDate": "2026-10-29",
+            "taxableTotal": 3528.97,
+            "cgstTotal": 387.33,
+            "sgstTotal": 387.33,
+            "igstTotal": 0.0,
+            "invoiceTotal": 4303.63,
+            "rows": [
+                {"description": "Glow & Lovely Cream", "hsnSac": "33041000", "quantity": 1, "rate": 5760.0, "discount": 681.71, "taxable": 4303.63, "gstRate": 18.0, "cgst": 387.33, "sgst": 387.33, "igst": 0.0, "lineTotal": 5078.29},
+            ],
+        }
+        norm_m1 = gst_parser.normalize_canonical_dict(metro_1r, known_client_gstin="29ABZPB5530G1ZE", direction_hint="purchase")
+        self.assertAlmostEqual(norm_m1["taxableTotal"], 4303.63, places=2)
+        self.assertAlmostEqual(norm_m1["invoiceTotal"], 5078.29, places=2)
+        self.assertTrue(norm_m1["_audit"]["fully_balanced"])
+
+        # 7. Summary-only balanced Accounting Invoice (rows==0, exact gstSlabs, Metro 29M3100003397363)
+        summary_only = {
+            "seller": {"name": "Metro Cash and Carry", "gstin": "29AACCM4684P1ZN"},
+            "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "29M3100003397363",
+            "invoiceDate": "2026-08-19",
+            "taxableTotal": 14400.00,
+            "cgstTotal": 360.00,
+            "sgstTotal": 360.00,
+            "igstTotal": 0.0,
+            "roundOff": 0.0,
+            "invoiceTotal": 15120.00,
+            "rows": [],
+            "gstSlabs": [{"gstRate": 5.0, "taxable": 14400.00, "cgst": 360.00, "sgst": 360.00, "igst": 0.0, "cess": 0.0, "combinedTax": 720.00}],
+        }
+        aud_so = gst_math.audit_invoice_math(summary_only, known_client_gstin="29ABZPB5530G1ZE", direction_hint="purchase")
+        self.assertTrue(aud_so["fully_balanced"])
+
+        # 8. batch_manager.py must NOT skip read-only supplier memory with "audit_not_balanced" & must cap CPU overflow timeout
+        bm_src = (Path(__file__).resolve().parents[1] / "engine" / "batch_manager.py").read_text(encoding="utf-8")
+        self.assertNotIn('"audit_not_balanced"', bm_src)
+        self.assertIn("timeout_s=150", bm_src)
 
 
 if __name__ == "__main__":

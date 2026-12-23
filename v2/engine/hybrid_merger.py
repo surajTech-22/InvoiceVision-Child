@@ -576,7 +576,7 @@ def get_remote_gpu_pool(cache_dir: Optional[Path] = None, *, force_refresh: bool
                 cfg_path = cp
                 if raw_cfg.get("autoDetectLocalGpu") is True or isinstance(raw_cfg.get("nodes"), list):
                     auto_detect_local_flag = True
-                default_timeout_h = min(6.0, max(2.0, float(raw_cfg.get("healthTimeoutSec") or 2.0)))
+                default_timeout_h = min(6.0, max(3.5, float(raw_cfg.get("healthTimeoutSec") or 3.5)))
                 top_key = str(raw_cfg.get("apiKey") or "").strip()
                 nodes_list = raw_cfg.get("nodes")
                 if isinstance(nodes_list, list):
@@ -651,7 +651,7 @@ def get_remote_gpu_pool(cache_dir: Optional[Path] = None, *, force_refresh: bool
         api_key = str(entry.get("apiKey") or "").strip()
         saved_host = str(entry.get("hostName") or "").strip()
         is_auto_local = bool(entry.get("autoLocalProbe"))
-        timeout_h = 0.45 if is_auto_local else min(6.0, max(2.0, float(entry.get("healthTimeoutSec") or 2.0)))
+        timeout_h = 0.45 if is_auto_local else min(6.0, max(3.5, float(entry.get("healthTimeoutSec") or 3.5)))
 
         with _get_gpu_cache_lock():
             if not force_refresh:
@@ -5567,6 +5567,8 @@ def run_user_region_reocr(
             corrections.append(f"discount_charges ({d_mode}) = {eff_disc:.2f}{net_note} updated from {len(chosen_entries)} cropped region(s)")
 
         qr_info = wo.get("qrInfo") or {}
+        from gst_math import normalize_half_gst_rates
+        normalize_half_gst_rates(cand_canon)
         enforce_post_extraction_ground_rules(
             cand_canon,
             raw_text=new_raw,
@@ -5574,6 +5576,7 @@ def run_user_region_reocr(
             direction_hint=direction,
             memory_db=memory_db,
         )
+        normalize_half_gst_rates(cand_canon)
         if memory_db:
             cand_mem = apply_supplier_memory(cand_canon, memory_db, client_gstin=client_gstin)
             wo["supplierMemory"] = cand_mem

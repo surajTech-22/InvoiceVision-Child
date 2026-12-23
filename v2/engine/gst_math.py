@@ -139,6 +139,73 @@ def is_supported_gst_rate(rate: float) -> bool:
     return any(abs(rate - r) <= 0.05 for r in SUPPORTED_GST_RATES)
 
 
+def normalize_half_gst_rates(inv: Dict[str, Any]) -> bool:
+    """Auto-double split CGST/SGST half-rates (e.g. 2.5% -> 5%, 6% -> 12%, 9% -> 18%, 14% -> 28%)
+    when the doubled rate is a valid Indian GST slab and matches the extracted CGST+SGST tax."""
+    changed = False
+    for r in (inv.get("rows") or []):
+        if not isinstance(r, dict):
+            continue
+        tx = float(r.get("taxable") or 0.0)
+        rate = float(r.get("gstRate") or 0.0)
+        cg = float(r.get("cgst") or 0.0)
+        sg = float(r.get("sgst") or 0.0)
+        ig = float(r.get("igst") or 0.0)
+        tax = cg + sg + ig
+        if tx <= 0.0 or rate <= 0.0 or tax <= 0.01:
+            continue
+        doubled = round2(rate * 2.0)
+        if not is_supported_gst_rate(doubled):
+            continue
+        exp_cur = tx * (rate / 100.0)
+        exp_dbl = tx * (doubled / 100.0)
+        tol = max(0.50, tx * 0.008)
+        is_split_local = (ig <= 0.01 and cg > 0.0 and sg > 0.0 and abs(cg - sg) <= 0.25)
+        if (not is_supported_gst_rate(rate) or is_split_local) and abs(exp_dbl - tax) <= tol and abs(exp_dbl - tax) + 0.15 < abs(exp_cur - tax):
+            r["gstRate"] = doubled
+            changed = True
+
+    slabs = inv.get("gstSlabs")
+    if isinstance(slabs, list) and slabs:
+        merged: Dict[float, Dict[str, float]] = {}
+        slab_changed = False
+        for s in slabs:
+            if not isinstance(s, dict):
+                continue
+            s_tx = float(s.get("taxable") or 0.0)
+            s_rate = float(s.get("gstRate") or 0.0)
+            s_cg = float(s.get("cgst") or 0.0)
+            s_sg = float(s.get("sgst") or 0.0)
+            s_ig = float(s.get("igst") or 0.0)
+            s_cs = float(s.get("cess") or 0.0)
+            s_tax = s_cg + s_sg + s_ig
+            eff_rate = round2(s_rate)
+            if s_tx > 0.0 and s_rate > 0.0 and s_tax > 0.01:
+                doubled = round2(s_rate * 2.0)
+                if is_supported_gst_rate(doubled):
+                    exp_cur = s_tx * (s_rate / 100.0)
+                    exp_dbl = s_tx * (doubled / 100.0)
+                    tol = max(0.50, s_tx * 0.008)
+                    is_split_local = (s_ig <= 0.01 and s_cg > 0.0 and s_sg > 0.0 and abs(s_cg - s_sg) <= 0.25)
+                    if (not is_supported_gst_rate(s_rate) or is_split_local) and abs(exp_dbl - s_tax) <= tol and abs(exp_dbl - s_tax) + 0.15 < abs(exp_cur - s_tax):
+                        eff_rate = doubled
+                        slab_changed = True
+                        changed = True
+            b = merged.setdefault(
+                eff_rate,
+                {"gstRate": eff_rate, "taxable": 0.0, "cgst": 0.0, "sgst": 0.0, "igst": 0.0, "cess": 0.0, "combinedTax": 0.0},
+            )
+            b["taxable"] = round2(b["taxable"] + s_tx)
+            b["cgst"] = round2(b["cgst"] + s_cg)
+            b["sgst"] = round2(b["sgst"] + s_sg)
+            b["igst"] = round2(b["igst"] + s_ig)
+            b["cess"] = round2(b["cess"] + s_cs)
+            b["combinedTax"] = round2(b["cgst"] + b["sgst"] + b["igst"] + b["cess"])
+        if slab_changed:
+            inv["gstSlabs"] = [merged[k] for k in sorted(merged.keys())]
+    return changed
+
+
 PARTY_NOISE_PREFIX_RE = re.compile(
     r"^(?:page\s*(?:no\.?)?\s*\d*|print\s+copy|pan(?:\s+no)?|fssai(?:\s+(?:no|lic|exp))?|food\s+license|essai(?:\s+lic)?|"
     r"gst(?:\s*(?:no|num|number))?|gstin(?:/uin)?|gstn(?:\s+no)?|state(?:\s+name|\s+code)?|"
@@ -1294,11 +1361,16 @@ def audit_invoice_math(
     missing_invoice_date = not bool(str(inv.get("invoiceDate") or "").strip())
     html_complete = not (truncated or (raw_text and (raw_text.lower().count("<table") > raw_text.lower().count("</table>") or raw_text.rstrip().endswith("<"))))
     words_match = True if not (amount_in_words and amount_in_words > 0 and invoice_total > 0) else abs(amount_in_words - invoice_total) <= 1.05
+    summary_only_balanced = (
+        len(rows) == 0
+        and len(slabs) > 0
+        and taxable_total > 0.0
+        and slab_match
+        and abs(sum(float(s.get("taxable") or 0.0) for s in slabs) - taxable_total) <= max(0.50, 0.001 * taxable_total)
+        and abs(sum(float(s.get("cgst") or 0.0) + float(s.get("sgst") or 0.0) + float(s.get("igst") or 0.0) for s in slabs) - tax_sum) <= max(0.50, 0.002 * max(tax_sum, 1.0))
+    )
     fully_balanced_val = (
-        len(rows) > 0
-        and len(bad_rows) == 0
-        and taxable_match
-        and tax_match
+        ((len(rows) > 0 and len(bad_rows) == 0 and taxable_match and tax_match) or summary_only_balanced)
         and slab_match
         and grand_balanced
         and words_match

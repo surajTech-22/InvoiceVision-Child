@@ -604,6 +604,11 @@ def _is_item_table_header(header_row: List[str]) -> bool:
         "cgst 2.5" in joined
         or ("taxable value" in joined and "central gst" in joined)
         or (
+            any(k in joined for k in ("cable value", "axable value", "taxble value"))
+            and any(k in joined for k in ("cgst", "sgst", "utgst", "total tax"))
+            and not any(k in joined for k in ("qty", "quantity", "mrp", "sku", "pack", "product", "item"))
+        )
+        or (
             has_hsn
             and "taxable" in joined
             and not has_desc
@@ -660,7 +665,7 @@ def _is_tax_summary_table(rows_mat: List[List[str]]) -> bool:
     if ("gst%" in joined and ("taxable rs" in joined or "sale val" in joined)) or ("class" in joined and "total gst" in joined and ("taxable" in joined or "sgst" in joined or "cgst" in joined)):
         return True
     if (
-        ("taxable" in joined_hdr or "taxa." in joined_hdr)
+        ("taxable" in joined_hdr or "taxa." in joined_hdr or "cable value" in joined_hdr or "axable value" in joined_hdr or "taxble value" in joined_hdr)
         and any(k in joined_hdr for k in ("cgst", "sgst", "utgst", "igst", "total tax"))
         and not any(re.search(rf"\b{k}\b", joined_hdr) for k in ("product", "item", "description", "particulars", "goods", "service", "qty", "quantity", "pcs", "units", "mrp", "sku", "pack"))
     ):
@@ -5570,6 +5575,122 @@ def normalize_canonical_dict(
             igst_total = r_ig
             cess_total = r_cs
     if inv_total > 0.0 and taxable_total > 0.0:
+        # Guard 1 (v2.10.37): False creditNoteTotal equal to Net Payable / Invoice Total when gross ALREADY matches invoiceTotal (e.g. ABTMK-26-I020521)
+        if credit_note > 0.0 and abs(credit_note - inv_total) <= 1.50:
+            _gross_no_cn = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total - post_tax_disc_hdr)
+            if abs(_gross_no_cn - inv_total) <= 1.50 and abs((_gross_no_cn - credit_note) - inv_total) > 2.0:
+                credit_note = 0.0
+                if abs(inv_total - _gross_no_cn) <= 1.00:
+                    round_off = round2(inv_total - _gross_no_cn)
+
+        # Guard 2 (v2.10.37): Bogus tiny invoiceTotal (< 25% of expected gross, e.g. grabbed Credit Note ₹160 or discount ₹171 instead of ₹14,262 / ₹17,890)
+        _eff_row_tx_g = round2(sum(r["taxable"] for r in norm_rows)) if norm_rows else taxable_total
+        _eff_row_tax_g = round2(sum(r["cgst"] + r["sgst"] + r["igst"] for r in norm_rows)) if norm_rows else round2(cgst_total + sgst_total + igst_total)
+        _hdr_tax_g = round2(cgst_total + sgst_total + igst_total)
+        _rows_clean_gst = bool(norm_rows) and all(
+            r["taxable"] <= 0.0
+            or abs(round2(r["taxable"] * r["gstRate"] / 100.0) - round2(r["cgst"] + r["sgst"] + r["igst"])) <= max(0.50, r["taxable"] * 0.008)
+            for r in norm_rows
+        )
+        _best_tx_g = _eff_row_tx_g if (_rows_clean_gst and _eff_row_tx_g > 0.0) else taxable_total
+        _best_tax_g = _eff_row_tax_g if (_rows_clean_gst and _eff_row_tax_g > _hdr_tax_g + 1.0) else _hdr_tax_g
+        _exp_gross_g = round2(_best_tx_g + _best_tax_g + cess_total - post_tax_disc_hdr)
+        _exp_net_g = round2(_exp_gross_g - credit_note)
+        if _exp_gross_g > 100.0 and inv_total < _exp_gross_g * 0.25:
+            _raw_search_txt = raw_text or str((obj.get("_meta") or {}).get("raw_text") or "")
+            _printed_match = 0.0
+            if _raw_search_txt:
+                for _m_num in re.findall(r"(?<![A-Za-z0-9/])([0-9][0-9,]{1,10}(?:\.\d{1,2})?)(?![A-Za-z0-9/])", _raw_search_txt):
+                    _cv = clean_num(_m_num)
+                    if _cv > 100.0 and (abs(_cv - _exp_net_g) <= 1.50 or abs(_cv - _exp_gross_g) <= 1.50):
+                        _printed_match = round2(_cv)
+                        if abs(_cv - _exp_net_g) <= 1.50:
+                            break
+            if _printed_match > 0.0:
+                if _rows_clean_gst and _eff_row_tax_g > _hdr_tax_g + 1.0:
+                    taxable_total = _eff_row_tx_g
+                    cgst_total = round2(sum(r["cgst"] for r in norm_rows))
+                    sgst_total = round2(sum(r["sgst"] for r in norm_rows))
+                    igst_total = round2(sum(r["igst"] for r in norm_rows))
+                inv_total = _printed_match
+                if abs(_printed_match - _exp_gross_g) <= 1.50 and abs(_printed_match - _exp_net_g) > 2.0:
+                    credit_note = 0.0
+                _recomp_g = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total - credit_note - post_tax_disc_hdr)
+                if abs(inv_total - _recomp_g) <= 1.00:
+                    round_off = round2(inv_total - _recomp_g)
+
+        # Guard 3 (v2.10.37): Single-row taxable vs invoiceTotal confusion (e.g. Metro 29M31G0003141841 where Qwen put taxable 4303.63 into invoiceTotal instead of 5078.29, or genuine tax-inclusive row)
+        if len(norm_rows) == 1 and abs(norm_rows[0]["taxable"] - inv_total) <= 0.50:
+            _r0 = norm_rows[0]
+            _r0_tx = float(_r0["taxable"])
+            _r0_rt = float(_r0["gstRate"])
+            _r0_tax = round2(_r0["cgst"] + _r0["sgst"] + _r0["igst"])
+            _hdr_tax_3 = round2(cgst_total + sgst_total + igst_total)
+            _tol_3 = max(0.50, _r0_tx * 0.008)
+            _r0_tax_matches_r0 = _r0_rt > 0.0 and _r0_tax > 0.01 and abs(_r0_tx * _r0_rt / 100.0 - _r0_tax) <= _tol_3
+            _hdr_tax_matches_tx = _r0_rt > 0.0 and _hdr_tax_3 > 0.01 and abs(taxable_total * _r0_rt / 100.0 - _hdr_tax_3) <= max(0.50, taxable_total * 0.008)
+            _exp_tot_3 = round2(_r0_tx + _r0_tax + _r0["cess"] - credit_note - post_tax_disc_hdr)
+            if _r0_tax_matches_r0 and not _hdr_tax_matches_tx and abs(_r0["lineTotal"] - _exp_tot_3) <= 0.50:
+                taxable_total = _r0_tx
+                cgst_total = _r0["cgst"]
+                sgst_total = _r0["sgst"]
+                igst_total = _r0["igst"]
+                cess_total = _r0["cess"]
+                inv_total = _exp_tot_3
+                round_off = 0.0
+            elif (
+                _hdr_tax_matches_tx
+                and 0.0 < taxable_total < inv_total - 0.50
+                and abs(round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total + round_off - credit_note - post_tax_disc_hdr) - inv_total) <= 1.05
+            ):
+                _r0["taxable"] = taxable_total
+                _r0["lineTotal"] = inv_total
+
+        # Guard 4 (v2.10.37): OCR 3% -> 5% (or single-row GST slab typo) auto-snap when header totals are exact & unique standard slab reconciles row tax sum to <= 0.10 (e.g. Intelligent Retail G768726013523)
+        if norm_rows:
+            _hdr_tax_now = round2(cgst_total + sgst_total + igst_total)
+            _row_tx_now = round2(sum(r["taxable"] for r in norm_rows))
+            _row_tax_now = round2(sum(r["cgst"] + r["sgst"] + r["igst"] for r in norm_rows))
+            _hdr_bal_now = abs(round2(taxable_total + _hdr_tax_now + cess_total + round_off - credit_note - post_tax_disc_hdr) - inv_total) <= 1.05
+            if (
+                _hdr_bal_now
+                and _hdr_tax_now > 0.0
+                and abs(_row_tx_now - taxable_total) <= 0.50
+                and abs(_row_tax_now - _hdr_tax_now) > 0.50
+            ):
+                _is_igst_doc_n = igst_total > 0.01 and cgst_total <= 0.01 and sgst_total <= 0.01
+                _bullion_kw = ("gold", "silver", "jewel", "bullion", "diamond", "ornament", "7113", "7108", "7106")
+                _snap_matches: List[Tuple[int, float, float]] = []
+                for _ri, _rw in enumerate(norm_rows):
+                    _rtx = float(_rw["taxable"])
+                    if _rtx <= 0.0 or bool(_rw.get("lockGstRate")):
+                        continue
+                    _cur_rt = float(_rw["gstRate"])
+                    _cur_rtax = round2(_rw["cgst"] + _rw["sgst"] + _rw["igst"])
+                    _desc_l = (str(_rw.get("description") or "") + " " + str(_rw.get("hsnSac") or "")).lower()
+                    if _cur_rt == 3.0 and any(bk in _desc_l for bk in _bullion_kw):
+                        continue
+                    for _cand_std in (0.0, 5.0, 12.0, 18.0, 28.0):
+                        if abs(_cand_std - _cur_rt) <= 0.05:
+                            continue
+                        _new_rtax = round2(_rtx * _cand_std / 100.0) if _is_igst_doc_n else round2(2.0 * round2(_rtx * _cand_std / 200.0))
+                        if abs((_row_tax_now - _cur_rtax + _new_rtax) - _hdr_tax_now) <= 0.12:
+                            _snap_matches.append((_ri, _cand_std, _new_rtax))
+                if len(_snap_matches) == 1:
+                    _si, _srate, _stax = _snap_matches[0]
+                    _srw = norm_rows[_si]
+                    _srw["gstRate"] = _srate
+                    if _is_igst_doc_n:
+                        _srw["igst"] = _stax
+                        _srw["cgst"] = 0.0
+                        _srw["sgst"] = 0.0
+                    else:
+                        _shalf = round2(_stax / 2.0)
+                        _srw["cgst"] = _shalf
+                        _srw["sgst"] = _shalf
+                        _srw["igst"] = 0.0
+                    _srw["lineTotal"] = round2(_srw["taxable"] + _srw["cgst"] + _srw["sgst"] + _srw["igst"] + _srw["cess"])
+
         computed_no_ro = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total - credit_note - post_tax_disc_hdr)
         if abs((computed_no_ro + round_off) - inv_total) > 0.005:
             cand_ro = round2(inv_total - computed_no_ro)
@@ -5748,6 +5869,8 @@ def normalize_canonical_dict(
         direction_hint=direction_hint,
         memory_db=memory_db,
     )
+    from gst_math import normalize_half_gst_rates
+    normalize_half_gst_rates(canon)
     canon["gstSlabs"] = build_gst_slabs(canon.get("rows") or [])
     if not canon["gstSlabs"] and raw_meta.get("summary_slabs_detail"):
         by_rate: Dict[float, Dict[str, float]] = {}
@@ -5764,6 +5887,7 @@ def normalize_canonical_dict(
             bucket["cess"] = round2(bucket["cess"] + float(sd.get("cess") or 0.0))
             bucket["combinedTax"] = round2(bucket["cgst"] + bucket["sgst"] + bucket["igst"] + bucket["cess"])
         canon["gstSlabs"] = [by_rate[k] for k in sorted(by_rate.keys())]
+    normalize_half_gst_rates(canon)
     canon["_audit"] = audit_invoice_math(
         canon,
         raw_text=eff_raw_text,
