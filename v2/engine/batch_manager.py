@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from agent_bus import InvoiceStageTracker, PeerBus
 from category_agents import (
@@ -46,10 +46,13 @@ from hybrid_merger import (
     apply_two_stage_cross_verify_to_worker_payload,
     classify_disagreement_regions,
     get_remote_gpu_config,
+    get_remote_gpu_pool,
     img_to_data_url,
     is_partial_continuation_payload,
+    mark_remote_gpu_unhealthy,
     resolve_table_helper_model_paths,
     run_primary_table_analyzer_on_pages,
+    select_best_gpu_for_role,
     should_attempt_stage25_text_ai,
     should_attempt_table_helper,
 )
@@ -131,6 +134,36 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+class _PriorityPacketQueue:
+    """Queue wrapper that preserves plain-dict put()/get() API while dequeuing Priority-0 PREP_READY packets first."""
+
+    def __init__(self) -> None:
+        self._pq: queue.PriorityQueue[Tuple[int, int, Optional[Dict[str, Any]]]] = queue.PriorityQueue()
+        self._seq_lock = threading.Lock()
+        self._seq = 0
+
+    def put(self, item: Optional[Dict[str, Any]]) -> None:
+        prio = 99 if item is None else int(item.get("_ocr_priority", 1))
+        with self._seq_lock:
+            self._seq += 1
+            seq = self._seq
+        self._pq.put((prio, seq, item))
+
+    def get(self, block: bool = True, timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        _prio, _seq, item = self._pq.get(block=block, timeout=timeout)
+        return item
+
+    def get_nowait(self) -> Optional[Dict[str, Any]]:
+        _prio, _seq, item = self._pq.get_nowait()
+        return item
+
+    def empty(self) -> bool:
+        return self._pq.empty()
+
+    def qsize(self) -> int:
+        return self._pq.qsize()
+
+
 class ManagerAgent:
     """Keeps live stage/agent status across a batch, feeds Stage 1, receives from FinalHandoffAgent, and shuts down cleanly."""
 
@@ -167,10 +200,11 @@ class ManagerAgent:
         self.tracker = InvoiceStageTracker(progress_cb=progress_cb)
         self._prep_job_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="PrepJob")
         self._prep_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="PrepQRChild")
-        self._ocr_job_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="OCRJob")
+        self._prestage_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="CpuPreStage")
+        self._ocr_job_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="OCRJob")
         self._table_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="TableAnalyzer")
         self._cache_ocr_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="CacheOCRJob")
-        self._ocr_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="VisualOCRChild")
+        self._ocr_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="VisualOCRChild")
         self._dispatch_job_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="DispatchJob")
         self.pool = ThreadPoolExecutor(max_workers=max(2, subagent_workers), thread_name_prefix="SubAgent")
         self._audit_job_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="AuditJob")
@@ -181,6 +215,7 @@ class ManagerAgent:
         self._remote_ocr_lock = threading.Lock()
         self._remote_ocr_cond = threading.Condition(self._remote_ocr_lock)
         self._remote_ocr_active = 0
+        self._remote_ocr_active_by_url: Dict[str, int] = {}
         self._infer_lock = threading.Lock()
         self._infer_cond = threading.Condition(self._infer_lock)
         self._active_ocr_slots = 0
@@ -189,14 +224,21 @@ class ManagerAgent:
         self._qwen_waiters = 0
 
         self._q_prep: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
-        self._q_ocr: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
+        self._q_ocr: _PriorityPacketQueue = _PriorityPacketQueue()
         self._q_table: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
         self._q_dispatch: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
         self._q_audit: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
         self._q_handoff: queue.Queue[Optional[Dict[str, Any]]] = queue.Queue()
 
+        self._prestage_lock = threading.Lock()
+        self._prestaged_bundles: Dict[str, Dict[str, Any]] = {}
+        self._prestage_in_progress: set[str] = set()
+        self._prestaged_total_count = 0
+
         self._server_lock = threading.Lock()
         self._ocr_session: Optional[LlamaServerSession] = None
+        self._local_ocr_last_used: float = 0.0
+        self._cpu_overflow_lock = threading.Lock()
         self._text_session: Optional[LlamaServerSession] = None
         self._text_session_model: Optional[Path] = None
         self.llama_boot_count = 0
@@ -232,16 +274,23 @@ class ManagerAgent:
             while self._pending_count > 0:
                 self._all_done_cond.wait(timeout=0.5)
 
+    def _enqueue_ocr(self, pkt: Optional[Dict[str, Any]], *, priority: int = 1) -> None:
+        if pkt is not None:
+            pkt["_ocr_priority"] = int(priority)
+        self._q_ocr.put(pkt)
+
     def shutdown(self) -> None:
         with self._active_lock:
             self._stopped = True
-        for q in (self._q_prep, self._q_ocr, self._q_table, self._q_dispatch, self._q_audit, self._q_handoff):
+        for q in (self._q_prep, self._q_table, self._q_dispatch, self._q_audit, self._q_handoff):
             q.put(None)
+        self._enqueue_ocr(None, priority=99)
         for t in self._threads:
             t.join(timeout=15)
         for p in (
             self._prep_job_pool,
             self._prep_pool,
+            self._prestage_pool,
             self._ocr_job_pool,
             self._table_pool,
             self._cache_ocr_pool,
@@ -256,18 +305,102 @@ class ManagerAgent:
         self._close_ocr_session()
         self._close_text_session()
 
+    @staticmethod
+    def _probe_local_memory_gb() -> Tuple[float, float]:
+        """Return (total_ram_gb, available_ram_gb) on Windows without third-party packages."""
+        if os.name != "nt":
+            return (16.0, 8.0)
+        try:
+            import ctypes
+
+            class _MemStatEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("sullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            ms = _MemStatEx()
+            ms.dwLength = ctypes.sizeof(ms)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)) and ms.ullTotalPhys > 0:
+                return (
+                    round(ms.ullTotalPhys / (1024.0 ** 3), 2),
+                    round(ms.ullAvailPhys / (1024.0 ** 3), 2),
+                )
+        except Exception:
+            pass
+        return (0.0, 0.0)
+
+    def _pick_gpu_for_role(
+        self,
+        role: str = "ocr",
+        *,
+        exclude_urls: Optional[set[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Role-aware Multi-GPU pool selection (backwards-compatible with 1-arg test mocks of get_remote_gpu_config)."""
+        if exclude_urls:
+            return select_best_gpu_for_role(role=role, cache_dir=self.cache_dir, exclude_urls=exclude_urls)
+        try:
+            return get_remote_gpu_config(self.cache_dir, role=role)
+        except TypeError:
+            return get_remote_gpu_config(self.cache_dir)
+
+    def _can_smart_cpu_ocr_overflow(self, rcfg: Optional[Dict[str, Any]], *, small_crop: bool = False) -> bool:
+        """v2.10.36 Smart Auto-Switch: offload LightOnOCR small crops (and at most 1 overflow page)
+        to the Main PC's CPU ONLY while ALL online GPUs in the pool are locked in heavy exclusive
+        'qwen'/'bank_ocr' work — eliminating qwen<->ocr VRAM swaps on 6 GB GPUs without ever
+        running Qwen on CPU or preferring CPU over another free GPU."""
+        if not rcfg or os.environ.get("AAH_DISABLE_SMART_CPU_OCR_OVERFLOW", "") == "1":
+            return False
+        # Only use shared warm_daemon (or explicit opt-in) so we never spawn multiple 2 GB local CPU llama-servers.
+        if self.daemon_log_dir is None and os.environ.get("AAH_SMART_CPU_OCR_OVERFLOW", "") != "1":
+            return False
+        pool_sum = rcfg.get("poolSummary") if isinstance(rcfg.get("poolSummary"), dict) else None
+        if pool_sum and int(pool_sum.get("onlineCount") or 1) > 1 and not bool(pool_sum.get("allBusyHeavy")):
+            return False
+        health = rcfg.get("health") or {}
+        if not isinstance(health, dict):
+            return False
+        active_r = str(health.get("activeRole") or "").strip().lower()
+        target_r = str(health.get("targetRole") or "").strip().lower()
+        busy_n = int(health.get("busyRequests") or 0)
+        in_heavy = active_r in ("qwen", "bank_ocr") or target_r in ("qwen", "bank_ocr")
+        if not in_heavy:
+            return False
+        # Full-page CPU overflow only triggers when the remote GPU is actively executing heavy work right now;
+        # tiny footer/band crops also route to CPU if warm Qwen is resident so we don't evict 3.35 GB Qwen.
+        if not small_crop and busy_n <= 0:
+            return False
+        if not (self.llama_server.is_file() and self.lighton_model.is_file() and self.lighton_mmproj.is_file()):
+            return False
+        total_gb, avail_gb = self._probe_local_memory_gb()
+        if total_gb < 11.5:
+            return False
+        already_warm = self._ocr_session is not None and self._ocr_session.is_alive()
+        if not already_warm and avail_gb < 3.2:
+            return False
+        return True
+
     def _ensure_local_ocr_session(self, log_dir: Path) -> LlamaServerSession:
         with self._server_lock:
             if self._ocr_session is None or not self._ocr_session.is_alive():
                 eff_log_dir = self.daemon_log_dir or log_dir
                 eff_log_dir.mkdir(parents=True, exist_ok=True)
+                eff_ctx = 8192 if self.llama_parallel <= 1 else (16384 * self.llama_parallel)
+                eff_threads = max(4, min(self.threads, 8))
                 sess = LlamaServerSession(
                     str(self.llama_server),
                     str(self.lighton_model),
                     str(self.lighton_mmproj),
                     eff_log_dir,
-                    threads=self.threads,
-                    ctx=16384 * self.llama_parallel,
+                    threads=eff_threads,
+                    ctx=eff_ctx,
                     repeat_penalty=1.12,
                     parallel=self.llama_parallel,
                     flash_attn="on",
@@ -293,24 +426,30 @@ class ManagerAgent:
                     self._text_session = None
                     self._text_session_model = None
 
-    def _ensure_ocr_session(self, log_dir: Path) -> Any:
-        rcfg = get_remote_gpu_config(self.cache_dir)
+    def _ensure_ocr_session(self, log_dir: Path, *, exclude_urls: Optional[set[str]] = None) -> Any:
+        rcfg = self._pick_gpu_for_role("ocr", exclude_urls=exclude_urls)
         if rcfg:
-            # v2.10.35: Reclaim local CPU llama-server RAM (4-6 GB) immediately when Remote GPU is healthy.
-            if self._ocr_session is not None:
-                try:
-                    self._close_ocr_session()
-                except Exception:
-                    pass
+            # v2.10.35/36: Always reclaim local CPU Qwen immediately when Remote GPU is healthy.
+            # Keep local CPU LightOnOCR warm for up to 120s only if actively used by Smart Auto-Switch overflow;
+            # otherwise reclaim its RAM immediately too.
             if self._text_session is not None:
                 try:
                     self._close_text_session()
                 except Exception:
                     pass
+            if self._ocr_session is not None:
+                idle_sec = (time.monotonic() - self._local_ocr_last_used) if self._local_ocr_last_used > 0.0 else 9999.0
+                if idle_sec >= 120.0 and not self._cpu_overflow_lock.locked():
+                    try:
+                        self._close_ocr_session()
+                    except Exception:
+                        pass
             sess = RemoteLlamaSession(str(rcfg["url"]), role="ocr", api_key=str(rcfg.get("apiKey") or ""))
             try:
                 sess._is_remote_gpu_session = True  # type: ignore[attr-defined]
                 sess._remote_ocr_slots = self._resolve_remote_ocr_slots(rcfg)  # type: ignore[attr-defined]
+                sess._remote_gpu_cfg = rcfg  # type: ignore[attr-defined]
+                sess._remote_gpu_url = str(rcfg["url"]).strip().rstrip("/")  # type: ignore[attr-defined]
             except Exception:
                 pass
             return sess
@@ -323,6 +462,7 @@ class ManagerAgent:
                     self._ocr_session.__exit__(None, None, None)
                 finally:
                     self._ocr_session = None
+                    self._local_ocr_last_used = 0.0
 
     def _resolve_qwen_mmproj(self, resolved_model: Path, explicit_mmproj: Optional[Path] = None) -> Optional[Path]:
         if explicit_mmproj is not None and Path(explicit_mmproj).is_file():
@@ -382,12 +522,14 @@ class ManagerAgent:
         text_model: Path,
         log_dir: Path,
         mmproj_path: Optional[Path] = None,
+        exclude_urls: Optional[set[str]] = None,
     ) -> Any:
-        rcfg = get_remote_gpu_config(self.cache_dir)
+        rcfg = self._pick_gpu_for_role("qwen", exclude_urls=exclude_urls)
         if rcfg:
             sess = RemoteLlamaSession(str(rcfg["url"]), role="qwen", api_key=str(rcfg.get("apiKey") or ""))
             try:
                 sess._is_remote_gpu_session = True  # type: ignore[attr-defined]
+                sess._remote_gpu_url = str(rcfg["url"]).strip().rstrip("/")  # type: ignore[attr-defined]
             except Exception:
                 pass
             return sess
@@ -401,27 +543,48 @@ class ManagerAgent:
         *,
         mmproj_path: Optional[Path] = None,
     ) -> Any:
-        """Execute fn on remote GPU (scheduled server-side by _GpuRoleScheduler) or under exclusive local CPU Qwen gate."""
-        srv = self._ensure_text_session(text_model, log_dir, mmproj_path=mmproj_path)
-        if self._is_remote_session(srv):
+        """Execute fn on highest-ranked GPU in pool (with multi-GPU failover) or under exclusive local CPU Qwen gate."""
+        tried_urls: set[str] = set()
+        for _ in range(4):
+            srv = self._ensure_text_session(
+                text_model,
+                log_dir,
+                mmproj_path=mmproj_path,
+                exclude_urls=tried_urls if tried_urls else None,
+            )
+            if not self._is_remote_session(srv):
+                with self.exclusive_qwen_gate():
+                    return fn(srv)
+            u_cur = str(getattr(srv, "_remote_gpu_url", "") or getattr(srv, "base_url", "")).strip().rstrip("/")
             try:
                 return fn(srv)
             except Exception as ex:
+                msg = str(ex or "").lower()
+                is_net_err = isinstance(ex, (requests.RequestException, ConnectionError, TimeoutError, OSError)) or any(
+                    tok in msg for tok in ("connection", "timed out", "timeout", "unreachable", "refused", "reset by peer", "winerror 100")
+                )
+                if not is_net_err:
+                    raise
+                if u_cur:
+                    tried_urls.add(u_cur)
+                    mark_remote_gpu_unhealthy(u_cur, cooldown_sec=3.0)
+                alt = self._pick_gpu_for_role("qwen", exclude_urls=tried_urls)
+                if alt is not None:
+                    continue
                 if not _should_fallback_to_local_cpu(ex, self.cache_dir):
                     raise
-            with self.exclusive_qwen_gate():
-                srv_local = self._ensure_local_text_session(text_model, log_dir, mmproj_path=mmproj_path)
-                return fn(srv_local)
+                break
         with self.exclusive_qwen_gate():
-            return fn(srv)
+            srv_local = self._ensure_local_text_session(text_model, log_dir, mmproj_path=mmproj_path)
+            return fn(srv_local)
 
     def _run_table_helper_or_remote(
         self,
         log_dir: Path,
         fn: Callable[[Any], Any],
     ) -> Any:
-        """Execute GLM-OCR table analyzer via remote GPU scheduler or local exclusive gate."""
-        rcfg = get_remote_gpu_config(self.cache_dir)
+        """Execute GLM-OCR table analyzer via best co-resident GPU in pool or local exclusive gate."""
+        rcfg = self._pick_gpu_for_role("table_helper")
         if rcfg:
             health = rcfg.get("health") or {}
             if not bool(health.get("tableHelperReady")):
@@ -569,16 +732,23 @@ class ManagerAgent:
         return max(1, min(8, slots))
 
     @contextmanager
-    def _remote_ocr_inference_slot(self, max_slots: int = 1):
-        eff = max(1, min(8, int(max_slots or 1)))
+    def _remote_ocr_inference_slot(self, max_slots: int = 1, node_url: str = ""):
+        eff = max(1, min(16, int(max_slots or 1)))
+        key = str(node_url or "_default").strip().rstrip("/").lower()
         with self._remote_ocr_cond:
-            while self._remote_ocr_active >= eff:
+            while self._remote_ocr_active_by_url.get(key, 0) >= eff:
                 self._remote_ocr_cond.wait(timeout=0.5)
+            self._remote_ocr_active_by_url[key] = self._remote_ocr_active_by_url.get(key, 0) + 1
             self._remote_ocr_active += 1
         try:
             yield
         finally:
             with self._remote_ocr_cond:
+                cur_n = max(0, self._remote_ocr_active_by_url.get(key, 1) - 1)
+                if cur_n == 0:
+                    self._remote_ocr_active_by_url.pop(key, None)
+                else:
+                    self._remote_ocr_active_by_url[key] = cur_n
                 self._remote_ocr_active = max(0, self._remote_ocr_active - 1)
                 self._remote_ocr_cond.notify_all()
 
@@ -627,6 +797,281 @@ class ManagerAgent:
                 self._qwen_active = False
                 self._infer_cond.notify_all()
 
+    # ---------------- Stage 0/1: Unlimited Continuous CPU Pre-Staging + Prep + QR ----------------
+    @staticmethod
+    def _compute_prestage_key(
+        input_paths: Sequence[Path],
+        bypass_ocr_cache: bool = False,
+        force_deep: bool = False,
+    ) -> str:
+        parts: List[str] = [f"b={int(bool(bypass_ocr_cache))}", f"d={int(bool(force_deep))}"]
+        for p in input_paths:
+            rp = Path(p).resolve()
+            try:
+                st = rp.stat()
+                parts.append(f"{str(rp).lower()}|{st.st_size}|{st.st_mtime_ns}")
+            except Exception:
+                parts.append(str(rp).lower())
+        return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:32]
+
+    def prestaged_ready_count(self) -> int:
+        with self._prestage_lock:
+            return len(self._prestaged_bundles)
+
+    def _claim_prestaged_bundle(self, job: BatchJob) -> Optional[Dict[str, Any]]:
+        """Claim a CPU pre-staged Stage-1 bundle (in-memory or on-disk prep_ready.json) for instant 0ms Stage-1 skip."""
+        key = self._compute_prestage_key(
+            job.input_paths,
+            bypass_ocr_cache=job.bypass_ocr_cache,
+            force_deep=job.force_deep,
+        )
+        bundle: Optional[Dict[str, Any]] = None
+        with self._prestage_lock:
+            bundle = self._prestaged_bundles.pop(key, None)
+        if bundle is None:
+            disk_manifest = Path(job.work_dir) / "prep_ready.json"
+            if disk_manifest.is_file():
+                try:
+                    loaded = json.loads(disk_manifest.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and str(loaded.get("prepKey") or "") == key:
+                        bundle = {
+                            "prep_key": key,
+                            "src_meta": loaded.get("src_meta") or [],
+                            "raw_pages": [Path(p) for p in (loaded.get("raw_pages") or [])],
+                            "prep_records": loaded.get("prep_records") or [],
+                            "p2_paths": [Path(p) for p in (loaded.get("p2_paths") or [])],
+                            "page_shas": list(loaded.get("page_shas") or []),
+                            "all_cached_ready": bool(loaded.get("all_cached_ready")),
+                            "qr_info": loaded.get("qr_info") or {},
+                            "document_index": loaded.get("document_index"),
+                        }
+                except Exception:
+                    bundle = None
+        if not isinstance(bundle, dict):
+            return None
+        p2_list = [Path(p) for p in (bundle.get("p2_paths") or [])]
+        raw_list = [Path(p) for p in (bundle.get("raw_pages") or [])]
+        if not p2_list or not raw_list or not all(p.is_file() for p in p2_list) or not all(p.is_file() for p in raw_list):
+            return None
+        bundle["p2_paths"] = p2_list
+        bundle["raw_pages"] = raw_list
+        return bundle
+
+    def prestage_invoice(
+        self,
+        invoice_id: str,
+        input_paths: Sequence[Path],
+        work_dir: Path,
+        *,
+        bypass_ocr_cache: bool = False,
+        force_deep: bool = False,
+        cached_ocr_json: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Run CPU-only Stage 1 steps (Render + SHA/Cache + QR + P2 Dewarp + RapidOCR Line Index) ahead of GPU.
+
+        Unlimited queue lookahead (no artificial invoice cap) — pauses only when free system RAM < 2.0 GB.
+        """
+        t0 = time.perf_counter()
+        resolved_inputs = [Path(p).resolve() for p in input_paths if Path(p).is_file()]
+        if not resolved_inputs:
+            return {"ok": False, "prepared": False, "reason": "missing_inputs"}
+
+        total_gb, avail_gb = self._probe_local_memory_gb()
+        if total_gb > 0.0 and avail_gb < 2.0:
+            return {"ok": False, "prepared": False, "reason": "low_ram", "availRamGb": avail_gb}
+
+        key = self._compute_prestage_key(
+            resolved_inputs,
+            bypass_ocr_cache=bypass_ocr_cache,
+            force_deep=force_deep,
+        )
+        with self._prestage_lock:
+            existing = self._prestaged_bundles.get(key)
+            if existing is not None:
+                return {
+                    "ok": True,
+                    "prepared": True,
+                    "alreadyPrepared": True,
+                    "prepKey": key,
+                    "allCachedReady": bool(existing.get("all_cached_ready")),
+                    "pageCount": len(existing.get("p2_paths") or []),
+                    "readyCount": len(self._prestaged_bundles),
+                    "elapsedSec": 0.0,
+                }
+            if key in self._prestage_in_progress:
+                return {
+                    "ok": True,
+                    "prepared": False,
+                    "inProgress": True,
+                    "prepKey": key,
+                    "readyCount": len(self._prestaged_bundles),
+                }
+            self._prestage_in_progress.add(key)
+
+        try:
+            configure_isolated_paddlex(self.paddlex_cache)
+            wd = Path(work_dir).resolve()
+            pages_dir = wd / "pages"
+            wd.mkdir(parents=True, exist_ok=True)
+            raw_pages = render_input_to_images(resolved_inputs, pages_dir, pdf_dpi=200)
+            if not raw_pages:
+                return {"ok": False, "prepared": False, "reason": "no_rendered_pages"}
+
+            src_meta = [
+                {"path": str(p), "sha256": sha256_file(p), "fileBytes": p.stat().st_size}
+                for p in resolved_inputs
+            ]
+            page_shas = [sha256_file(p) for p in raw_pages]
+            cached_entries = (
+                [None for _ in page_shas]
+                if (bypass_ocr_cache or force_deep)
+                else [self._read_ocr_cache(ps) for ps in page_shas]
+            )
+            all_cached = bool(cached_entries) and all(ce is not None for ce in cached_entries)
+            has_cached_override = bool(cached_ocr_json and Path(cached_ocr_json).is_file())
+            all_cached_ready = bool(all_cached or has_cached_override)
+
+            qr_info = decode_qr_from_image(str(raw_pages[0]), extra_paths=[str(p) for p in raw_pages[1:]])
+
+            rot_map_fast = {
+                "90": cv2.ROTATE_90_COUNTERCLOCKWISE,
+                "180": cv2.ROTATE_180,
+                "270": cv2.ROTATE_90_CLOCKWISE,
+            }
+            known_upright_pages: List[bool] = []
+            if all_cached_ready:
+                prep_records: List[Dict[str, Any]] = []
+                p2_paths: List[Path] = []
+                for pi, raw_p in enumerate(raw_pages):
+                    ce = cached_entries[pi] if pi < len(cached_entries) else None
+                    c_ori = str((ce or {}).get("oriLabel") or "").strip()
+                    if c_ori in rot_map_fast:
+                        up_dir = wd / "preprocessed"
+                        up_dir.mkdir(parents=True, exist_ok=True)
+                        up_p = up_dir / f"{raw_p.stem}_upright_{c_ori}.png"
+                        im0 = cv2.imread(str(raw_p))
+                        if im0 is not None and im0.size > 0:
+                            cv2.imwrite(str(up_p), cv2.rotate(im0, rot_map_fast[c_ori]))
+                            prep_records.append({"raw_page": str(raw_p), "p2_path": str(up_p), "ori_label": c_ori, "skipped_cached": True})
+                            p2_paths.append(up_p)
+                            known_upright_pages.append(True)
+                            continue
+                    if c_ori == "0":
+                        prep_records.append({"raw_page": str(raw_p), "p2_path": str(raw_p), "ori_label": "0", "skipped_cached": True})
+                        p2_paths.append(raw_p)
+                        known_upright_pages.append(True)
+                    else:
+                        prep_records.append({"raw_page": str(raw_p), "p2_path": str(raw_p), "ori_label": "0", "skipped_cached": True, "ori_unknown": True})
+                        p2_paths.append(raw_p)
+                        known_upright_pages.append(False)
+            else:
+                prep_records = preprocess_pages_p2(raw_pages, wd, paddlex_cache_dir=self.paddlex_cache, max_side=1536)
+                p2_paths = [Path(str(r["p2_path"])) for r in prep_records]
+                known_upright_pages = [True for _ in p2_paths]
+
+            doc_idx: Optional[Dict[str, Any]] = None
+            try:
+                idx_kw = {"bypass_cache": True} if force_deep else {}
+                try:
+                    doc_idx = build_document_line_index(
+                        p2_paths,
+                        canonical={},
+                        cache_dir=self.cache_dir,
+                        known_upright_pages=known_upright_pages,
+                        **idx_kw,
+                    )
+                except TypeError:
+                    doc_idx = build_document_line_index(
+                        p2_paths,
+                        canonical={},
+                        cache_dir=self.cache_dir,
+                        **idx_kw,
+                    )
+                if doc_idx and all_cached_ready:
+                    det_to_ori = {"0": "0", "90_cw": "90", "180": "180", "90_ccw": "270"}
+                    pages_list = doc_idx.get("pages") or []
+                    for pi, prec in enumerate(prep_records):
+                        if not prec.get("ori_unknown"):
+                            continue
+                        prec.pop("ori_unknown", None)
+                        det_o = str(pages_list[pi].get("orient") or "0") if pi < len(pages_list) else "0"
+                        ori_lbl = det_to_ori.get(det_o, "0")
+                        if ori_lbl in rot_map_fast and pi < len(raw_pages):
+                            im0 = cv2.imread(str(raw_pages[pi]))
+                            if im0 is not None and im0.size > 0:
+                                im_rot = cv2.rotate(im0, rot_map_fast[ori_lbl])
+                                up_dir = wd / "preprocessed"
+                                up_dir.mkdir(parents=True, exist_ok=True)
+                                up_p = up_dir / f"{raw_pages[pi].stem}_upright_{ori_lbl}.png"
+                                cv2.imwrite(str(up_p), im_rot)
+                                p2_paths[pi] = up_p
+                                prec["p2_path"] = str(up_p)
+                                prec["ori_label"] = ori_lbl
+                                nh, nw = im_rot.shape[:2]
+                                apply_upright_rotation_to_doc_index_page(
+                                    doc_idx, pi, up_p, nw, nh, cache_dir=self.cache_dir
+                                )
+                        if pi < len(page_shas):
+                            self._backfill_ocr_cache_ori_label(page_shas[pi], ori_lbl)
+            except Exception:
+                doc_idx = None
+
+            elapsed = round(time.perf_counter() - t0, 2)
+            bundle = {
+                "prep_key": key,
+                "invoice_id": invoice_id,
+                "src_meta": src_meta,
+                "raw_pages": raw_pages,
+                "prep_records": prep_records,
+                "p2_paths": p2_paths,
+                "page_shas": page_shas,
+                "all_cached_ready": all_cached_ready,
+                "qr_info": qr_info,
+                "document_index": doc_idx,
+                "prepared_utc": round(time.time(), 3),
+                "elapsed_sec": elapsed,
+            }
+            with self._prestage_lock:
+                self._prestaged_bundles[key] = bundle
+                self._prestaged_total_count += 1
+                ready_now = len(self._prestaged_bundles)
+
+            try:
+                manifest = {
+                    "prepKey": key,
+                    "invoiceId": invoice_id,
+                    "src_meta": src_meta,
+                    "raw_pages": [str(p) for p in raw_pages],
+                    "prep_records": prep_records,
+                    "p2_paths": [str(p) for p in p2_paths],
+                    "page_shas": page_shas,
+                    "all_cached_ready": all_cached_ready,
+                    "qr_info": qr_info,
+                    "elapsedSec": elapsed,
+                }
+                m_path = wd / "prep_ready.json"
+                m_tmp = m_path.with_suffix(".json.tmp")
+                m_tmp.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+                os.replace(m_tmp, m_path)
+            except Exception:
+                pass
+
+            return {
+                "ok": True,
+                "prepared": True,
+                "alreadyPrepared": False,
+                "prepKey": key,
+                "allCachedReady": all_cached_ready,
+                "pageCount": len(p2_paths),
+                "readyCount": ready_now,
+                "elapsedSec": elapsed,
+            }
+        except Exception as ex:
+            return {"ok": False, "prepared": False, "error": str(ex)}
+        finally:
+            with self._prestage_lock:
+                self._prestage_in_progress.discard(key)
+
     # ---------------- Stage 1: Prep + QR (Parallel Child Agents) ----------------
     def _prep_one_job(self, pkt: Dict[str, Any]) -> None:
         job: BatchJob = pkt["job"]
@@ -635,6 +1080,41 @@ class ManagerAgent:
             work_dir = Path(job.work_dir)
             pages_dir = work_dir / "pages"
             work_dir.mkdir(parents=True, exist_ok=True)
+
+            # v2.10.36: Instant 0ms Stage-1 handoff when CPU Pre-Staging already prepared this invoice!
+            prestaged = self._claim_prestaged_bundle(job)
+            if prestaged is not None:
+                job.source_sha256 = list(prestaged.get("src_meta") or [])
+                all_cached_ready = bool(prestaged.get("all_cached_ready"))
+                if not all_cached_ready:
+                    rcfg_prep_pre = self._pick_gpu_for_role("ocr")
+                    if rcfg_prep_pre is not None:
+                        _trigger_remote_gpu_warmup(rcfg_prep_pre, role="ocr")
+                pkt.update(
+                    {
+                        "raw_pages": prestaged["raw_pages"],
+                        "prep_records": prestaged["prep_records"],
+                        "p2_paths": prestaged["p2_paths"],
+                        "page_shas": prestaged["page_shas"],
+                        "all_cached_ready": all_cached_ready,
+                        "qr_info": prestaged.get("qr_info") or {},
+                        "document_index": prestaged.get("document_index"),
+                        "prestaged_priority": True,
+                    }
+                )
+                self.tracker.record_child_agent(
+                    job.invoice_id,
+                    "PREP_QR",
+                    "prestage_reuse_child",
+                    0.5,
+                    detail={
+                        "pages": len(prestaged["p2_paths"]),
+                        "cacheReady": all_cached_ready,
+                        "priority": 0,
+                    },
+                )
+                self._enqueue_ocr(pkt, priority=0)
+                return
 
             t_render = time.perf_counter()
             raw_pages = render_input_to_images(job.input_paths, pages_dir, pdf_dpi=200)
@@ -670,7 +1150,7 @@ class ManagerAgent:
             src_meta, page_shas, all_cached, cached_entries = fut_probe.result()
             has_cached_override = bool(job.cached_ocr_json and Path(job.cached_ocr_json).is_file())
             all_cached_ready = bool(all_cached or has_cached_override)
-            rcfg_prep = None if all_cached_ready else get_remote_gpu_config(self.cache_dir)
+            rcfg_prep = None if all_cached_ready else self._pick_gpu_for_role("ocr")
             if rcfg_prep is not None:
                 _trigger_remote_gpu_warmup(rcfg_prep, role="ocr")
             rot_map_fast = {
@@ -797,7 +1277,7 @@ class ManagerAgent:
                 fut_doc = self._prep_pool.submit(_doc_index_child)
                 pkt["qr_info"] = fut_qr.result()
                 pkt["document_index"] = fut_doc.result()
-            self._q_ocr.put(pkt)
+            self._enqueue_ocr(pkt, priority=1)
         except Exception as ex:
             self._mark_job_failed(pkt, f"Stage1 Prep+QR error: {ex}")
 
@@ -854,32 +1334,83 @@ class ManagerAgent:
         extra_kwargs: Dict[str, Any] = {"temperature": 0.05, "cache_prompt": False} if force_deep else {}
 
         srv = self._ensure_ocr_session(log_dir)
+        ocr_route = "remote_gpu"
         if self._is_remote_session(srv):
-            remote_slots = max(1, min(8, int(getattr(srv, "_remote_ocr_slots", 1) or 1)))
-            self._last_ocr_parallel_slots = remote_slots
-            try:
-                with self._remote_ocr_inference_slot(remote_slots):
-                    res = srv.chat_image_stream(
-                        img_to_data_url(str(p2_img)),
-                        eff_prompt,
-                        max_tokens=4096,
-                        timeout_s=600,
-                        **extra_kwargs,
-                    )
-            except Exception as ex:
-                if not _should_fallback_to_local_cpu(ex, self.cache_dir):
-                    raise
-                self._last_ocr_parallel_slots = self.llama_parallel
-                with self._lighton_inference_slot():
-                    srv_local = self._ensure_local_ocr_session(log_dir)
-                    res = srv_local.chat_image_stream(
-                        img_to_data_url(str(p2_img)),
-                        eff_prompt,
-                        max_tokens=4096,
-                        timeout_s=600,
-                        **extra_kwargs,
-                    )
+            rcfg_cur = getattr(srv, "_remote_gpu_cfg", None)
+            # v2.10.36 Smart Auto-Switch: If remote GPU is busy executing Qwen/BankOCR and local CPU
+            # LightOnOCR overflow slot is free, run this 1 page locally on CPU so we gain +1 parallel
+            # lane without interrupting or swapping the remote GPU out of Qwen.
+            if self._can_smart_cpu_ocr_overflow(rcfg_cur, small_crop=False) and self._cpu_overflow_lock.acquire(blocking=False):
+                ocr_route = "local_cpu_smart_overflow"
+                try:
+                    with self._lighton_inference_slot():
+                        srv_local = self._ensure_local_ocr_session(log_dir)
+                        res = srv_local.chat_image_stream(
+                            img_to_data_url(str(p2_img)),
+                            eff_prompt,
+                            max_tokens=4096,
+                            timeout_s=600,
+                            **extra_kwargs,
+                        )
+                    self._local_ocr_last_used = time.monotonic()
+                finally:
+                    self._cpu_overflow_lock.release()
+            else:
+                remote_slots = max(1, min(16, int(getattr(srv, "_remote_ocr_slots", 1) or 1)))
+                node_url = str(getattr(srv, "_remote_gpu_url", "") or getattr(srv, "base_url", "")).strip().rstrip("/")
+                pool_sum = (rcfg_cur or {}).get("poolSummary") if isinstance(rcfg_cur, dict) else None
+                self._last_ocr_parallel_slots = int((pool_sum or {}).get("totalOcrSlots") or remote_slots)
+                tried_urls: set[str] = set()
+                cur_srv = srv
+                cur_slots = remote_slots
+                cur_url = node_url
+                res = None
+                for _attempt in range(4):
+                    try:
+                        with self._remote_ocr_inference_slot(cur_slots, node_url=cur_url):
+                            res = cur_srv.chat_image_stream(
+                                img_to_data_url(str(p2_img)),
+                                eff_prompt,
+                                max_tokens=4096,
+                                timeout_s=600,
+                                **extra_kwargs,
+                            )
+                        break
+                    except Exception as ex:
+                        msg = str(ex or "").lower()
+                        is_net_err = isinstance(ex, (requests.RequestException, ConnectionError, TimeoutError, OSError)) or any(
+                            tok in msg for tok in ("connection", "timed out", "timeout", "unreachable", "refused", "reset by peer", "winerror 100")
+                        )
+                        if not is_net_err:
+                            raise
+                        if cur_url:
+                            tried_urls.add(cur_url)
+                            mark_remote_gpu_unhealthy(cur_url, cooldown_sec=3.0)
+                        alt_srv = self._ensure_ocr_session(log_dir, exclude_urls=tried_urls)
+                        if self._is_remote_session(alt_srv):
+                            cur_srv = alt_srv
+                            cur_slots = max(1, min(16, int(getattr(alt_srv, "_remote_ocr_slots", 1) or 1)))
+                            cur_url = str(getattr(alt_srv, "_remote_gpu_url", "") or getattr(alt_srv, "base_url", "")).strip().rstrip("/")
+                            ocr_route = "remote_gpu_failover"
+                            continue
+                        if not _should_fallback_to_local_cpu(ex, self.cache_dir):
+                            raise
+                        ocr_route = "local_cpu_fallback"
+                        self._last_ocr_parallel_slots = self.llama_parallel
+                        with self._lighton_inference_slot():
+                            srv_local = self._ensure_local_ocr_session(log_dir)
+                            res = srv_local.chat_image_stream(
+                                img_to_data_url(str(p2_img)),
+                                eff_prompt,
+                                max_tokens=4096,
+                                timeout_s=600,
+                                **extra_kwargs,
+                            )
+                        break
+                if res is None:
+                    raise RuntimeError("No available GPU or local OCR session responded")
         else:
+            ocr_route = "local_cpu"
             self._last_ocr_parallel_slots = self.llama_parallel
             with self._lighton_inference_slot():
                 res = srv.chat_image_stream(
@@ -899,7 +1430,7 @@ class ManagerAgent:
             "VISUAL_OCR",
             f"visual_ocr_page_child_{idx}",
             (time.perf_counter() - t0) * 1000.0,
-            detail={"finishReason": fr, "truncated": tr, "chars": len(txt)},
+            detail={"finishReason": fr, "truncated": tr, "chars": len(txt), "route": ocr_route},
         )
         return {"idx": idx, "text": txt, "finish_reason": fr, "truncated": tr, "cached": False}
 
@@ -929,28 +1460,65 @@ class ManagerAgent:
         )
         eff_prompt = prompt or "Extract the tax breakdown table, CGST, SGST, IGST, round off, grand total, and amount in words from this invoice bottom section."
         srv = self._ensure_ocr_session(work_dir / "logs")
+        band_route = "remote_gpu"
         if self._is_remote_session(srv):
-            remote_slots = max(1, min(8, int(getattr(srv, "_remote_ocr_slots", 1) or 1)))
-            try:
-                with self._remote_ocr_inference_slot(remote_slots):
-                    res = srv.chat_image_stream(
-                        img_to_data_url(str(cropped)),
-                        eff_prompt,
-                        max_tokens=max_tokens,
-                        timeout_s=180,
-                    )
-            except Exception as ex:
-                if not _should_fallback_to_local_cpu(ex, self.cache_dir):
-                    raise
-                with self._lighton_inference_slot():
-                    srv_local = self._ensure_local_ocr_session(work_dir / "logs")
-                    res = srv_local.chat_image_stream(
-                        img_to_data_url(str(cropped)),
-                        eff_prompt,
-                        max_tokens=max_tokens,
-                        timeout_s=180,
-                    )
+            rcfg_band = getattr(srv, "_remote_gpu_cfg", None)
+            # v2.10.36 Smart Auto-Switch: Route tiny footer/band crops (~150-350 tokens, ~18-25s on CPU)
+            # locally whenever remote GPU has Qwen resident — avoiding ~95s wait + 2 VRAM swaps on Suraj!
+            if self._can_smart_cpu_ocr_overflow(rcfg_band, small_crop=True) and self._cpu_overflow_lock.acquire(blocking=False):
+                band_route = "local_cpu_smart_overflow"
+                try:
+                    with self._lighton_inference_slot():
+                        srv_local = self._ensure_local_ocr_session(work_dir / "logs")
+                        res = srv_local.chat_image_stream(
+                            img_to_data_url(str(cropped)),
+                            eff_prompt,
+                            max_tokens=max_tokens,
+                            timeout_s=180,
+                        )
+                    self._local_ocr_last_used = time.monotonic()
+                finally:
+                    self._cpu_overflow_lock.release()
+            else:
+                remote_slots = max(1, min(16, int(getattr(srv, "_remote_ocr_slots", 1) or 1)))
+                node_url = str(getattr(srv, "_remote_gpu_url", "") or getattr(srv, "base_url", "")).strip().rstrip("/")
+                try:
+                    with self._remote_ocr_inference_slot(remote_slots, node_url=node_url):
+                        res = srv.chat_image_stream(
+                            img_to_data_url(str(cropped)),
+                            eff_prompt,
+                            max_tokens=max_tokens,
+                            timeout_s=180,
+                        )
+                except Exception as ex:
+                    if node_url:
+                        mark_remote_gpu_unhealthy(node_url, cooldown_sec=3.0)
+                    alt_srv = self._ensure_ocr_session(work_dir / "logs", exclude_urls={node_url} if node_url else None)
+                    if self._is_remote_session(alt_srv):
+                        band_route = "remote_gpu_failover"
+                        alt_slots = max(1, min(16, int(getattr(alt_srv, "_remote_ocr_slots", 1) or 1)))
+                        alt_url = str(getattr(alt_srv, "_remote_gpu_url", "") or getattr(alt_srv, "base_url", "")).strip().rstrip("/")
+                        with self._remote_ocr_inference_slot(alt_slots, node_url=alt_url):
+                            res = alt_srv.chat_image_stream(
+                                img_to_data_url(str(cropped)),
+                                eff_prompt,
+                                max_tokens=max_tokens,
+                                timeout_s=180,
+                            )
+                    else:
+                        if not _should_fallback_to_local_cpu(ex, self.cache_dir):
+                            raise
+                        band_route = "local_cpu_fallback"
+                        with self._lighton_inference_slot():
+                            srv_local = self._ensure_local_ocr_session(work_dir / "logs")
+                            res = srv_local.chat_image_stream(
+                                img_to_data_url(str(cropped)),
+                                eff_prompt,
+                                max_tokens=max_tokens,
+                                timeout_s=180,
+                            )
         else:
+            band_route = "local_cpu"
             with self._lighton_inference_slot():
                 res = srv.chat_image_stream(
                     img_to_data_url(str(cropped)),
@@ -965,7 +1533,7 @@ class ManagerAgent:
             "VISUAL_OCR",
             child_name,
             (time.perf_counter() - t0) * 1000.0,
-            detail={"chars": len(txt), "finishReason": fr, "topRatio": top_ratio, "bottomRatio": bottom_ratio},
+            detail={"chars": len(txt), "finishReason": fr, "topRatio": top_ratio, "bottomRatio": bottom_ratio, "route": band_route},
         )
         return txt, fr
 
@@ -1266,7 +1834,7 @@ class ManagerAgent:
                     except Exception:
                         pass
 
-                rcfg = get_remote_gpu_config(self.cache_dir)
+                rcfg = self._pick_gpu_for_role("table_helper")
                 _gpu_health = (rcfg.get("health") or {}) if rcfg else {}
                 # v2.10.35: Only invoke GLM-OCR (table_helper) on GPUs where Dual-Small co-residency is
                 # enabled (>=7.5 GB VRAM, zero swap cost). On <=6.5 GB single-slot GPUs (e.g. RTX 3050 6 GB),
@@ -1952,7 +2520,7 @@ class ManagerAgent:
             log_dir = work_dir / "logs"
             cur_audit = payload.get("audit") or {}
             doc_idx = pkt.get("document_index") or {}
-            _rcfg_ho = get_remote_gpu_config(self.cache_dir)
+            _rcfg_ho = self._pick_gpu_for_role("table_helper")
             _ho_th_allowed = (not _rcfg_ho) or bool((_rcfg_ho.get("health") or {}).get("coResidencyEnabled", True))
             if (
                 not separate_detected
@@ -2450,9 +3018,54 @@ def serve_warm_daemon(
         def do_GET(self) -> None:
             if self.path == "/health":
                 touch()
+                body = json.dumps({
+                    "status": "ready",
+                    "prestagedReadyCount": manager.prestaged_ready_count(),
+                    "pendingJobs": manager.pending_count(),
+                }).encode("utf-8")
                 self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(b'{"status":"ready"}')
+                self.wfile.write(body)
+                return
+            if self.path == "/pool-status":
+                touch()
+                pool = get_remote_gpu_pool(manager.cache_dir)
+                total_slots = sum(max(1, int(((n.get("health") or {}).get("ocrParallelSlots") or 1))) for n in pool)
+                any_heavy = any(
+                    str(((n.get("health") or {}).get("activeRole") or "")).strip().lower() in ("qwen", "bank_ocr")
+                    or str(((n.get("health") or {}).get("targetRole") or "")).strip().lower() in ("qwen", "bank_ocr")
+                    for n in pool
+                )
+                body = json.dumps({
+                    "ok": True,
+                    "onlineGpuCount": len(pool),
+                    "totalOcrSlots": total_slots,
+                    "anyGpuHeavy": any_heavy,
+                    "prestagedReadyCount": manager.prestaged_ready_count(),
+                    "pendingJobs": manager.pending_count(),
+                    "nodes": [
+                        {
+                            "url": str(n.get("url") or ""),
+                            "hostName": str(n.get("hostName") or ""),
+                            "gpuName": str(((n.get("health") or {}).get("gpuName") or "")),
+                            "vramGb": float(((n.get("health") or {}).get("vramGb") or 0.0)),
+                            "ocrParallelSlots": int(((n.get("health") or {}).get("ocrParallelSlots") or 1)),
+                            "activeRole": str(((n.get("health") or {}).get("activeRole") or "")),
+                            "busyRequests": int(((n.get("health") or {}).get("busyRequests") or 0)),
+                            "queueDepth": int(((n.get("health") or {}).get("queueDepth") or 0)),
+                            "coResidencyEnabled": bool(((n.get("health") or {}).get("coResidencyEnabled") or False)),
+                            "isLocal": bool(n.get("isLocal")),
+                        }
+                        for n in pool
+                    ],
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if self.path.startswith("/progress"):
                 touch()
@@ -2473,6 +3086,7 @@ def serve_warm_daemon(
                         "stageChildAgents": snap.get("stageChildAgents", {}),
                         "daemonWorkIdleSec": work_idle_sec,
                         "pendingJobs": manager.pending_count(),
+                        "prestagedReadyCount": manager.prestaged_ready_count(),
                     }
                 ).encode("utf-8")
                 self.send_response(200)
@@ -2493,6 +3107,37 @@ def serve_warm_daemon(
                 self.end_headers()
                 self.wfile.write(b'{"stopping":true}')
                 stop_event.set()
+                return
+            if self.path == "/prestage":
+                touch_work()
+                try:
+                    req = json.loads(raw.decode("utf-8"))
+                    in_paths = [Path(p) for p in (req.get("inputs") or []) if str(p or "").strip()]
+                    w_dir = Path(req["workDir"])
+                    inv_id = str(req.get("invoiceId") or f"PRE-{int(time.time()*1000)}")
+                    bypass_c = bool(req.get("bypassOcrCache") or req.get("forceFreshOcr") or req.get("forceDeepRerun") or req.get("forceDeep"))
+                    force_d = bool(req.get("forceDeepRerun") or req.get("forceDeep"))
+                    cached_j = Path(req["cachedOcrJson"]) if req.get("cachedOcrJson") else None
+                    fut_pre = manager._prestage_pool.submit(
+                        manager.prestage_invoice,
+                        inv_id,
+                        in_paths,
+                        w_dir,
+                        bypass_ocr_cache=bypass_c,
+                        force_deep=force_d,
+                        cached_ocr_json=cached_j,
+                    )
+                    pres = fut_pre.result(timeout=300)
+                    touch_work()
+                    body = json.dumps(pres).encode("utf-8")
+                    self.send_response(200 if pres.get("ok") else 503)
+                except Exception as ex:
+                    body = json.dumps({"ok": False, "prepared": False, "error": str(ex)}).encode("utf-8")
+                    self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if self.path == "/escalate-qwen":
                 with activity_lock:

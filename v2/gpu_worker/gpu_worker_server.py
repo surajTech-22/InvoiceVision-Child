@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.35"
+WORKER_VERSION = "2.10.36"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()
@@ -334,6 +334,7 @@ def _probe_machine_specs() -> Dict[str, Any]:
         "hostName": socket.gethostname(),
         "gpuName": "",
         "vramGb": 0.0,
+        "gpuBackend": "none",
         "cpuName": platform.processor() or "",
         "ramGb": 0.0,
     }
@@ -379,12 +380,38 @@ def _probe_machine_specs() -> Dict[str, Any]:
         if first and "," in first:
             gname, mem_mb = first.rsplit(",", 1)
             specs["gpuName"] = gname.strip()
+            specs["gpuBackend"] = "cuda"
             try:
                 specs["vramGb"] = round(float(mem_mb.strip()) / 1024.0, 1)
             except Exception:
                 pass
     except Exception:
         pass
+    if not specs["gpuName"] and os.name == "nt":
+        # Fallback: detect discrete Vulkan/DirectX GPU (e.g. AMD Radeon RX) when nvidia-smi is absent
+        try:
+            cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            ps_cmd = (
+                "Get-CimInstance Win32_VideoController | "
+                "Where-Object { $_.AdapterRAM -gt 2147483648 -and $_.Name -notmatch 'Basic Display|Microsoft' } | "
+                "Sort-Object AdapterRAM -Descending | Select-Object -First 1 Name,AdapterRAM | ConvertTo-Json -Compress"
+            )
+            out_vk = subprocess.check_output(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                creationflags=cflags,
+            ).decode("utf-8", errors="ignore").strip()
+            if out_vk.startswith("{"):
+                vj = json.loads(out_vk)
+                vname = str(vj.get("Name") or "").strip()
+                vram_b = float(vj.get("AdapterRAM") or 0.0)
+                if vname and vram_b >= 2.0 * (1024.0 ** 3):
+                    specs["gpuName"] = vname
+                    specs["vramGb"] = round(vram_b / (1024.0 ** 3), 1)
+                    specs["gpuBackend"] = "vulkan"
+        except Exception:
+            pass
     return specs
 
 
@@ -457,6 +484,7 @@ class SingleSlotGpuSupervisor:
         self.active_proc: Optional[subprocess.Popen] = None
         self.active_job: Optional[int] = None
         self.active_log_file = None
+        self.active_role_since: float = time.monotonic()
         self.last_used: float = time.monotonic()
         self.busy_requests: int = 0
         self.swapping: bool = False
@@ -817,6 +845,7 @@ class SingleSlotGpuSupervisor:
         }
         with self.state_lock:
             self.loaded_slots[norm_role] = slot_rec
+            self.active_role_since = time.monotonic()
         self._sync_legacy_active_locked(preferred_role=norm_role)
 
         deadline = time.time() + 120
@@ -856,6 +885,8 @@ class SingleSlotGpuSupervisor:
                 ):
                     existing["last_used"] = now
                     port_ok = int(existing["port"])
+                    if self.active_role != norm_role:
+                        self.active_role_since = now
                     self.active_role = norm_role
                     self.active_port = port_ok
                     self.active_proc = existing["proc"]
@@ -975,6 +1006,11 @@ class SingleSlotGpuSupervisor:
                 self._stop_slot_locked(r)
 
     def status_snapshot(self) -> Dict[str, Any]:
+        q_snap = (
+            self.scheduler.queue_depth_snapshot()
+            if self.scheduler is not None and hasattr(self.scheduler, "queue_depth_snapshot")
+            else {"total": 0, "small": 0, "table_helper": 0, "qwen": 0, "bank_ocr": 0}
+        )
         with self.state_lock:
             proc = self.active_proc
             alive = bool(proc is not None and proc.poll() is None)
@@ -982,15 +1018,25 @@ class SingleSlotGpuSupervisor:
                 r for r, sl in list(self.loaded_slots.items())
                 if sl.get("proc") is not None and sl["proc"].poll() is None
             )
+            vram_gb = float(self.machine_specs.get("vramGb") or 0.0)
+            tier_score = round(
+                vram_gb * 12.0 + (25.0 if self.co_residency_enabled else 0.0) + int(self.ocr_parallel_slots) * 6.0,
+                1,
+            )
+            active_elapsed = round(max(0.0, time.monotonic() - float(self.active_role_since or time.monotonic())), 1) if alive else 0.0
             snap = {
                 "ok": True,
                 "workerVersion": WORKER_VERSION,
                 "activeRole": self.active_role if alive else (loaded_roles[0] if loaded_roles else ""),
+                "activeRoleElapsedSec": active_elapsed,
                 "activePid": proc.pid if (alive and proc) else None,
                 "loadedRoles": loaded_roles,
                 "coResident": len(loaded_roles) > 1,
                 "coResidencyEnabled": bool(self.co_residency_enabled),
                 "busyRequests": self.busy_requests,
+                "queueDepth": int(q_snap.get("total", 0)),
+                "queueByGroup": q_snap,
+                "gpuTierScore": tier_score,
                 "swapping": self.swapping,
                 "targetRole": self.target_role if self.swapping else "",
                 "ocrModelReady": Path(self.args.lighton_model).is_file(),
@@ -1142,6 +1188,12 @@ class _GpuRoleScheduler:
     @property
     def _busy(self) -> bool:
         return self._active_count > 0
+
+    def queue_depth_snapshot(self) -> Dict[str, int]:
+        with self._cond:
+            by_g = {g: len(self._waiters[g]) for g in self._GROUPS}
+            by_g["total"] = sum(by_g.values())
+            return by_g
 
     def _next_other_with_waiters(self, cur: str) -> str:
         idx = self._GROUPS.index(cur)

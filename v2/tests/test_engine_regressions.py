@@ -1467,7 +1467,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.35")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.36")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4671,7 +4671,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.35")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.36")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4828,7 +4828,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.35")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.36")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5288,7 +5288,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.35")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.36")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5411,7 +5411,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.35")
+                self.assertEqual(health["workerVersion"], "2.10.36")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5612,7 +5612,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.35")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.36")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -7161,6 +7161,252 @@ Invoice NO: E87029
                 self.assertIsNone(mgr._text_session)
                 self.assertTrue(fake_local_ocr.__exit__.called)
                 self.assertTrue(fake_local_txt.__exit__.called)
+            finally:
+                mgr.shutdown()
+
+    def test_v21036_smart_auto_switch_cpu_ocr_overflow_during_remote_qwen(self):
+        """v2.10.36: Smart Auto-Switch routes LightOnOCR small crops & 1 overflow page to local CPU while remote GPU is in Qwen, never stacks >1 onto CPU, disables on <11.5GB RAM, and never runs Qwen on CPU."""
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            llama_p = td_p / "llama-server.exe"
+            ocr_m = td_p / "ocr.gguf"
+            ocr_mm = td_p / "mm.gguf"
+            for f in (llama_p, ocr_m, ocr_mm):
+                f.write_bytes(b"1234")
+            img_p = td_p / "p1.png"
+            from PIL import Image
+            Image.new("RGB", (200, 300), "white").save(img_p)
+
+            mgr = batch_manager.ManagerAgent(
+                llama_server=llama_p,
+                lighton_model=ocr_m,
+                lighton_mmproj=ocr_mm,
+                paddlex_cache=td_p / "pdx",
+                cache_dir=td_p / "cache",
+                daemon_log_dir=td_p / "dlogs",
+            )
+            try:
+                qwen_busy_cfg = {"url": "http://192.168.1.11:8081", "apiKey": "", "health": {"activeRole": "qwen", "busyRequests": 1, "ocrParallelSlots": 2}}
+                qwen_warm_cfg = {"url": "http://192.168.1.11:8081", "apiKey": "", "health": {"activeRole": "qwen", "busyRequests": 0, "ocrParallelSlots": 2}}
+                ocr_busy_cfg = {"url": "http://192.168.1.11:8081", "apiKey": "", "health": {"activeRole": "ocr", "busyRequests": 2, "ocrParallelSlots": 2}}
+
+                # 1. Decision gates on 16 GB RAM host (8.5 GB free)
+                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(15.8, 8.5)):
+                    self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
+                    self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=True))
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=False))
+                    self.assertTrue(mgr._can_smart_cpu_ocr_overflow(qwen_warm_cfg, small_crop=True))
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=False))
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(ocr_busy_cfg, small_crop=True))
+
+                # 1b. Multi-GPU pool with another free GPU must NEVER fall back to CPU overflow
+                multi_gpu_one_free = {
+                    "url": "http://192.168.1.11:8081",
+                    "apiKey": "",
+                    "health": {"activeRole": "qwen", "busyRequests": 1, "ocrParallelSlots": 2},
+                    "poolSummary": {"onlineCount": 2, "totalOcrSlots": 6, "allBusyHeavy": False},
+                }
+                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(15.8, 8.5)):
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(multi_gpu_one_free, small_crop=False))
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(multi_gpu_one_free, small_crop=True))
+
+                # 2. Low-RAM laptop (7.3 GB) automatically disables smart CPU overflow
+                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(7.3, 2.8)):
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=True))
+                    self.assertFalse(mgr._can_smart_cpu_ocr_overflow(qwen_busy_cfg, small_crop=False))
+
+                # 3. End-to-end _ocr_single_page_child routes to local CPU when single remote GPU is busy in Qwen,
+                #    and routes a 2nd concurrent call back to remote GPU when CPU overflow slot is held.
+                local_calls = []
+                remote_calls = []
+
+                class _FakeLocal:
+                    def is_alive(self): return True
+                    def __exit__(self, *a): pass
+                    def chat_image_stream(self, *a, **kw):
+                        local_calls.append(1)
+                        return {"text": "LOCAL_CPU_SMART", "finish_reason": "stop", "truncated": False}
+
+                class _FakeRemote:
+                    def __init__(self, *a, **kw):
+                        self._is_remote_gpu_session = True
+                        self._remote_ocr_slots = 2
+                        self._remote_gpu_cfg = qwen_busy_cfg
+                    def chat_image_stream(self, *a, **kw):
+                        remote_calls.append(1)
+                        return {"text": "REMOTE_GPU", "finish_reason": "stop", "truncated": False}
+
+                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(15.8, 8.5)), \
+                     mock.patch.object(batch_manager, "get_remote_gpu_config", return_value=qwen_busy_cfg), \
+                     mock.patch.object(batch_manager, "RemoteLlamaSession", _FakeRemote), \
+                     mock.patch.object(mgr, "_ensure_local_ocr_session", return_value=_FakeLocal()):
+                    r1 = mgr._ocr_single_page_child(1, img_p, "sha1", td_p / "logs", "INV-1", None, bypass_cache=True)
+                    self.assertEqual(r1["text"], "LOCAL_CPU_SMART")
+                    self.assertEqual(len(local_calls), 1)
+                    self.assertEqual(len(remote_calls), 0)
+
+                    # Simulate CPU overflow slot busy -> 2nd concurrent page goes straight to Remote GPU (no CPU stacking!)
+                    mgr._cpu_overflow_lock.acquire()
+                    try:
+                        r2 = mgr._ocr_single_page_child(1, img_p, "sha2", td_p / "logs", "INV-2", None, bypass_cache=True)
+                    finally:
+                        mgr._cpu_overflow_lock.release()
+                    self.assertEqual(r2["text"], "REMOTE_GPU")
+                    self.assertEqual(len(remote_calls), 1)
+            finally:
+                mgr.shutdown()
+
+    def test_v21036_multi_gpu_pool_ranking_role_affinity_and_failover(self):
+        """v2.10.36: Multi-GPU auto-ranking promotes higher GPUs, splits Qwen vs OCR across 2 GPUs with zero swaps, and fails over cleanly."""
+        import json
+        import gpu_worker_server
+        from unittest import mock
+
+        gpu_6gb = {
+            "url": "http://192.168.1.11:8081",
+            "hostName": "Suraj",
+            "apiKey": "",
+            "isLocal": False,
+            "health": {
+                "gpuName": "NVIDIA GeForce RTX 3050 6GB Laptop GPU",
+                "vramGb": 6.0,
+                "ocrParallelSlots": 2,
+                "coResidencyEnabled": False,
+                "activeRole": "ocr",
+                "busyRequests": 0,
+                "queueDepth": 0,
+                "swapping": False,
+                "ocrModelReady": True,
+                "qwenModelReady": True,
+                "tableHelperReady": True,
+            },
+        }
+        gpu_12gb_idle = {
+            "url": "http://192.168.1.22:8081",
+            "hostName": "Workstation",
+            "apiKey": "",
+            "isLocal": False,
+            "health": {
+                "gpuName": "NVIDIA GeForce RTX 3060 12GB",
+                "vramGb": 12.0,
+                "ocrParallelSlots": 5,
+                "coResidencyEnabled": True,
+                "activeRole": "",
+                "busyRequests": 0,
+                "queueDepth": 0,
+                "swapping": False,
+                "ocrModelReady": True,
+                "qwenModelReady": True,
+                "tableHelperReady": True,
+            },
+        }
+
+        # 1. Higher 12 GB GPU automatically wins Qwen & TableHelper & idle OCR
+        with mock.patch.object(hybrid_merger, "get_remote_gpu_pool", return_value=[gpu_6gb, gpu_12gb_idle]):
+            best_qwen = hybrid_merger.select_best_gpu_for_role("qwen")
+            self.assertEqual(best_qwen["hostName"], "Workstation")
+            self.assertEqual(best_qwen["poolSummary"]["onlineCount"], 2)
+            self.assertEqual(best_qwen["poolSummary"]["totalOcrSlots"], 7)
+
+            best_th = hybrid_merger.select_best_gpu_for_role("table_helper")
+            self.assertEqual(best_th["hostName"], "Workstation")
+
+        # 2. While 12 GB Workstation is busy running Qwen, OCR routes to Suraj (6 GB, warm OCR) with ZERO VRAM swaps!
+        gpu_12gb_qwen = json.loads(json.dumps(gpu_12gb_idle))
+        gpu_12gb_qwen["health"]["activeRole"] = "qwen"
+        gpu_12gb_qwen["health"]["busyRequests"] = 1
+        with mock.patch.object(hybrid_merger, "get_remote_gpu_pool", return_value=[gpu_6gb, gpu_12gb_qwen]):
+            best_ocr = hybrid_merger.select_best_gpu_for_role("ocr")
+            self.assertEqual(best_ocr["hostName"], "Suraj")
+            self.assertFalse(best_ocr["poolSummary"]["allBusyHeavy"])
+
+        # 3. Exclude failed GPU URL -> seamless multi-GPU failover to remaining node
+        with mock.patch.object(hybrid_merger, "get_remote_gpu_pool", return_value=[gpu_6gb, gpu_12gb_idle]):
+            failover = hybrid_merger.select_best_gpu_for_role("qwen", exclude_urls={"http://192.168.1.22:8081"})
+            self.assertIsNotNone(failover)
+            self.assertEqual(failover["hostName"], "Suraj")
+
+        # 4. gpu_worker_server status_snapshot exposes queueDepth, activeRoleElapsedSec, and gpuTierScore
+        sched = gpu_worker_server._GpuRoleScheduler(initial_group="small", ocr_parallel=2, co_resident_small=False)
+        qsnap = sched.queue_depth_snapshot()
+        self.assertEqual(qsnap["total"], 0)
+        self.assertIn("qwen", qsnap)
+        self.assertIn("small", qsnap)
+
+    def test_v21036_unlimited_cpu_prestage_and_gpu_priority_queue(self):
+        """v2.10.36: Unlimited CPU pre-staging prepares invoices on CPU, respects low-RAM guard, skips Stage 1 on reuse, and prioritizes PREP_READY ahead of unprepared jobs."""
+        import tempfile
+        from unittest import mock
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            llama_p = td_p / "llama-server.exe"
+            ocr_m = td_p / "ocr.gguf"
+            ocr_mm = td_p / "mm.gguf"
+            for f in (llama_p, ocr_m, ocr_mm):
+                f.write_bytes(b"1234")
+            imgs = []
+            for i in range(3):
+                p = td_p / f"inv_{i}.png"
+                Image.new("RGB", (200, 300), (255 - i, 255, 255)).save(p)
+                imgs.append(p)
+
+            mgr = batch_manager.ManagerAgent(
+                llama_server=llama_p,
+                lighton_model=ocr_m,
+                lighton_mmproj=ocr_mm,
+                paddlex_cache=td_p / "pdx",
+                cache_dir=td_p / "cache",
+                daemon_log_dir=td_p / "dlogs",
+            )
+            try:
+                # 1. Low-RAM guard (< 2.0 GB free) pauses pre-staging cleanly
+                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(8.0, 1.4)):
+                    low_res = mgr.prestage_invoice("INV-LOW", [imgs[0]], td_p / "w_low")
+                    self.assertFalse(low_res["ok"])
+                    self.assertEqual(low_res["reason"], "low_ram")
+
+                # 2. Unlimited pre-staging prepares multiple invoices and persists prep_ready.json
+                def _fake_p2(raw_pages, work_dir, **kw):
+                    return [{"raw_page": str(p), "p2_path": str(p), "ori_label": "0"} for p in raw_pages]
+
+                with mock.patch.object(batch_manager.ManagerAgent, "_probe_local_memory_gb", return_value=(15.8, 8.5)), \
+                     mock.patch.object(batch_manager, "configure_isolated_paddlex"), \
+                     mock.patch.object(batch_manager, "render_input_to_images", side_effect=lambda ins, pd, **kw: list(ins)), \
+                     mock.patch.object(batch_manager, "decode_qr_from_image", return_value={"einvoice_found": False}), \
+                     mock.patch.object(batch_manager, "preprocess_pages_p2", side_effect=_fake_p2), \
+                     mock.patch.object(batch_manager, "build_document_line_index", return_value={"pages": [{"orient": "0"}], "tableCropBoxes": {}}):
+                    for idx, im in enumerate(imgs):
+                        pres = mgr.prestage_invoice(f"INV-{idx}", [im], td_p / f"w_{idx}")
+                        self.assertTrue(pres["ok"])
+                        self.assertTrue(pres["prepared"])
+                        self.assertTrue((td_p / f"w_{idx}" / "prep_ready.json").is_file())
+                    self.assertEqual(mgr.prestaged_ready_count(), 3)
+
+                    # Claiming a pre-staged job returns the prepared bundle immediately with zero Stage-1 rework
+                    job0 = batch_manager.BatchJob(
+                        invoice_id="INV-0",
+                        input_paths=[imgs[0]],
+                        output_path=td_p / "out_0.json",
+                        work_dir=td_p / "w_0",
+                    )
+                    claimed = mgr._claim_prestaged_bundle(job0)
+                    self.assertIsNotNone(claimed)
+                    self.assertEqual(len(claimed["p2_paths"]), 1)
+                    self.assertEqual(mgr.prestaged_ready_count(), 2)
+
+                # 3. _PriorityPacketQueue ALWAYS serves Priority-0 PREP_READY packets BEFORE Priority-1 unprepared packets
+                pq = batch_manager._PriorityPacketQueue()
+                pq.put({"id": "NORMAL_FIRST", "_ocr_priority": 1})
+                pq.put({"id": "PRESTAGED_A", "_ocr_priority": 0})
+                pq.put({"id": "NORMAL_SECOND", "_ocr_priority": 1})
+                pq.put({"id": "PRESTAGED_B", "_ocr_priority": 0})
+                order = [pq.get()["id"] for _ in range(4)]
+                self.assertEqual(order, ["PRESTAGED_A", "PRESTAGED_B", "NORMAL_FIRST", "NORMAL_SECOND"])
             finally:
                 mgr.shutdown()
 

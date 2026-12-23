@@ -306,6 +306,162 @@ def img_to_data_url(image_path: str) -> str:
 
 
 _REMOTE_GPU_NEGATIVE_CACHE: Dict[str, float] = {}
+_REMOTE_GPU_HEALTH_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+_REMOTE_GPU_CACHE_LOCK = threading.Lock() if "threading" in globals() else None
+
+
+def _get_gpu_cache_lock():
+    global _REMOTE_GPU_CACHE_LOCK
+    if _REMOTE_GPU_CACHE_LOCK is None:
+        import threading as _th
+        _REMOTE_GPU_CACHE_LOCK = _th.Lock()
+    return _REMOTE_GPU_CACHE_LOCK
+
+
+def mark_remote_gpu_unhealthy(url: str, cooldown_sec: float = 3.0) -> None:
+    clean = str(url or "").strip().rstrip("/")
+    if not clean:
+        return
+    now = time.monotonic()
+    with _get_gpu_cache_lock():
+        for k in [ck for ck in _REMOTE_GPU_HEALTH_CACHE.keys() if ck[1] == clean]:
+            _REMOTE_GPU_HEALTH_CACHE.pop(k, None)
+        _REMOTE_GPU_NEGATIVE_CACHE[clean] = now + max(1.0, float(cooldown_sec))
+
+
+def clear_remote_gpu_caches() -> None:
+    with _get_gpu_cache_lock():
+        _REMOTE_GPU_HEALTH_CACHE.clear()
+        _REMOTE_GPU_NEGATIVE_CACHE.clear()
+
+
+def _is_loopback_url(url: str) -> bool:
+    from urllib.parse import urlparse
+    try:
+        h = str(urlparse(url).hostname or "").strip().lower()
+        return h in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+def _score_gpu_node_for_role(
+    node: Dict[str, Any],
+    role: str = "ocr",
+    all_online_nodes: Optional[List[Dict[str, Any]]] = None,
+) -> float:
+    """Deterministic multi-GPU capability + live load + role-affinity scorer.
+
+    Higher score wins:
+    - Higher VRAM / co-resident GPUs automatically outrank smaller GPUs.
+    - When 2+ GPUs are online, heavy 'qwen' routes to the highest-VRAM GPU while
+      a secondary GPU stays warm on 'ocr' (avoiding LightOnOCR <-> Qwen VRAM swaps).
+    - Across multiple OCR-capable GPUs, requests balance to the least-loaded GPU with free slots.
+    """
+    h = node.get("health") if isinstance(node.get("health"), dict) else {}
+    vram = float(h.get("vramGb") or 0.0)
+    ocr_slots = max(1, int(h.get("ocrParallelSlots") or 1))
+    co_res = bool(h.get("coResidencyEnabled"))
+    busy = max(0, int(h.get("busyRequests") or 0))
+    q_depth = max(0, int(h.get("queueDepth") or 0))
+    active_r = str(h.get("activeRole") or "").strip().lower()
+    target_r = str(h.get("targetRole") or "").strip().lower()
+    swapping = bool(h.get("swapping"))
+    is_local = bool(node.get("isLocal")) or _is_loopback_url(str(node.get("url") or ""))
+    role_norm = str(role or "ocr").strip().lower()
+
+    base_tier = (vram * 12.0) + (25.0 if co_res else 0.0) + (ocr_slots * 6.0) + (15.0 if is_local else 0.0)
+    online_cnt = len(all_online_nodes or [])
+
+    if role_norm in ("qwen", "vision", "text"):
+        qwen_ready = h.get("qwenModelReady", True)
+        if qwen_ready is False:
+            return -1000.0
+        score = base_tier + (vram * 8.0)
+        if active_r == "qwen":
+            score += 35.0
+        elif target_r == "qwen":
+            score += 20.0
+        elif active_r == "bank_ocr":
+            score -= 60.0
+        score -= (busy * 45.0) + (q_depth * 30.0)
+        if swapping and target_r != "qwen":
+            score -= 30.0
+        return round(score, 2)
+
+    if role_norm in ("table_helper", "table-helper", "table", "glm_ocr"):
+        if not bool(h.get("tableHelperReady", False)):
+            return -1000.0
+        score = base_tier + (65.0 if co_res else -20.0)
+        if active_r in ("table_helper", "ocr") and co_res:
+            score += 30.0
+        elif active_r in ("qwen", "bank_ocr") or target_r in ("qwen", "bank_ocr"):
+            score -= 85.0
+        score -= (busy * 35.0) + (q_depth * 25.0)
+        return round(score, 2)
+
+    # Default: role == "ocr" (LightOnOCR-2-1B)
+    if h.get("ocrModelReady", True) is False:
+        return -1000.0
+    score = base_tier
+    in_heavy = active_r in ("qwen", "bank_ocr") or target_r in ("qwen", "bank_ocr")
+    free_slots = max(0, ocr_slots - busy)
+    if in_heavy:
+        # Strongly avoid interrupting/queuing behind a GPU executing Qwen/BankOCR when another GPU exists!
+        score -= 120.0 if busy > 0 else 70.0
+    elif active_r == "ocr":
+        score += 50.0 if free_slots > 0 else 15.0
+    elif active_r == "" and busy == 0:
+        score += 22.0
+    if swapping and target_r != "ocr":
+        score -= 40.0
+    # Load-balance across multiple GPUs by penalizing busy requests & queued waiters
+    score -= (busy * 18.0) + (q_depth * 20.0)
+    # Slight saturation penalty when all slots on this node are full so overflow spills to next GPU
+    if free_slots == 0 and online_cnt > 1:
+        score -= 35.0
+    return round(score, 2)
+
+
+def _persist_remote_gpu_node_url(cfg_path: Optional[Path], old_url: str, new_url: str, host_name: str = "") -> None:
+    if cfg_path is None:
+        return
+    try:
+        cur: Dict[str, Any] = {}
+        if cfg_path.is_file():
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                cur = loaded
+        changed = False
+        clean_old = str(old_url or "").strip().rstrip("/")
+        clean_new = str(new_url or "").strip().rstrip("/")
+        clean_host = str(host_name or "").strip()
+        if clean_new and str(cur.get("url") or "").strip().rstrip("/") == clean_old and clean_old != clean_new:
+            cur["url"] = clean_new
+            changed = True
+        if clean_host and str(cur.get("url") or "").strip().rstrip("/") == clean_new and str(cur.get("hostName") or "").strip() != clean_host:
+            cur["hostName"] = clean_host
+            changed = True
+        nodes = cur.get("nodes")
+        if isinstance(nodes, list):
+            for nd in nodes:
+                if not isinstance(nd, dict):
+                    continue
+                nd_u = str(nd.get("url") or "").strip().rstrip("/")
+                if nd_u == clean_old:
+                    if clean_new and nd_u != clean_new:
+                        nd["url"] = clean_new
+                        changed = True
+                    if clean_host and str(nd.get("hostName") or "").strip() != clean_host:
+                        nd["hostName"] = clean_host
+                        changed = True
+        if not changed:
+            return
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cfg_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+        os.replace(tmp, cfg_path)
+    except Exception:
+        pass
 
 
 def _resolve_ipv4_for_host(host: str) -> Optional[str]:
@@ -369,25 +525,38 @@ def _persist_remote_gpu_config(cfg_path: Optional[Path], url: str, host_name: st
         pass
 
 
-def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
-    """Resolve optional LAN GPU worker configuration from env or remote_gpu.json and probe /health quickly.
+def get_remote_gpu_pool(cache_dir: Optional[Path] = None, *, force_refresh: bool = False) -> List[Dict[str, Any]]:
+    """Discover & health-probe ALL configured LAN + local GPU workers in parallel.
 
-    v2.10.32: Automatically persists the worker's hostName and heals DHCP IP changes by resolving
-    hostName strictly to IPv4 (AF_INET) whenever the cached IP times out, avoiding Windows IPv6 stalls.
+    Supports:
+    - Multi-GPU `nodes: [...]` array AND legacy single `url` inside `remote_gpu.json`
+    - `AAH_REMOTE_GPU_URLS` (comma-separated) and `AAH_REMOTE_GPU_URL` environment variables
+    - Automatic local GPU worker detection on `http://127.0.0.1:8081` (unless explicitly disabled)
+    - Short 2.0s health cache + DHCP IPv4 auto-heal per node
     """
+    from concurrent.futures import ThreadPoolExecutor
     from urllib.parse import urlparse
 
-    cfg: Optional[Dict[str, Any]] = None
+    raw_entries: List[Dict[str, Any]] = []
     cfg_path: Optional[Path] = None
+    explicitly_disabled = False
+    auto_detect_local_flag = os.environ.get("AAH_AUTO_DETECT_LOCAL_GPU", "") == "1"
+    default_timeout_h = 2.0
+
+    env_urls_raw = str(os.environ.get("AAH_REMOTE_GPU_URLS") or "").strip()
     env_url = str(os.environ.get("AAH_REMOTE_GPU_URL") or "").strip()
+    env_key = str(os.environ.get("AAH_REMOTE_GPU_KEY") or "").strip()
+    if env_urls_raw:
+        for part in env_urls_raw.split(","):
+            u = part.strip().rstrip("/")
+            if u.startswith(("http://", "https://")):
+                raw_entries.append({"enabled": True, "url": u, "apiKey": env_key, "healthTimeoutSec": 1.5})
     if env_url:
-        cfg = {
-            "enabled": True,
-            "url": env_url.rstrip("/"),
-            "apiKey": str(os.environ.get("AAH_REMOTE_GPU_KEY") or "").strip(),
-            "healthTimeoutSec": 1.5,
-        }
-    else:
+        u = env_url.rstrip("/")
+        if u.startswith(("http://", "https://")):
+            raw_entries.append({"enabled": True, "url": u, "apiKey": env_key, "healthTimeoutSec": 1.5})
+
+    if not raw_entries:
         local_app = os.environ.get("LOCALAPPDATA") or ""
         candidates = [
             Path(local_app) / "InvoiceVisionChild" / "remote_gpu.json" if local_app else None,
@@ -395,107 +564,275 @@ def get_remote_gpu_config(cache_dir: Optional[Path] = None) -> Optional[Dict[str
             cache_dir / "remote_gpu.json" if cache_dir else None,
         ]
         for cp in candidates:
-            if cp is not None and cp.is_file():
-                try:
-                    raw_cfg = json.loads(cp.read_text(encoding="utf-8-sig"))
-                    if isinstance(raw_cfg, dict) and raw_cfg.get("enabled") and str(raw_cfg.get("url") or "").strip():
-                        cfg = raw_cfg
-                        cfg_path = cp
-                        break
-                except Exception:
-                    continue
-    if not cfg:
-        return None
-    url = str(cfg.get("url") or "").strip().rstrip("/")
-    if not url.startswith(("http://", "https://")):
-        return None
-    now = time.monotonic()
-    dead_until = _REMOTE_GPU_NEGATIVE_CACHE.get(url, 0.0)
-    if dead_until > now:
-        return None
-    timeout_h = min(6.0, max(2.0, float(cfg.get("healthTimeoutSec") or 2.0)))
-    hdrs: Dict[str, str] = {}
-    api_key = str(cfg.get("apiKey") or "").strip()
-    if api_key:
-        hdrs["X-API-Key"] = api_key
-
-    def _probe_url(target_url: str, attempts: int = 2, max_fast_refused: int = 6) -> Optional[Dict[str, Any]]:
-        att = 0
-        max_att = max(1, int(attempts))
-        while att < max_att:
-            t0 = time.monotonic()
+            if cp is None or not cp.is_file():
+                continue
             try:
-                resp = requests.get(f"{target_url}/health", headers=hdrs, timeout=timeout_h)
-                if resp.status_code == 200:
-                    try:
-                        hdata = resp.json()
-                    except Exception:
-                        hdata = {}
-                    return hdata if isinstance(hdata, dict) else {}
-            except requests.exceptions.ConnectionError:
-                elapsed = time.monotonic() - t0
-                # v2.10.34: A fast ConnectionRefused (<0.65s) means the LAN GPU host is alive
-                # and its worker is momentarily restarting (e.g. auto-update). Grace-retry up to
-                # ~6s so we never fall back to slow 10-minute local CPU during a 4s GPU restart.
-                if elapsed < 0.65 and max_att < max_fast_refused:
-                    max_att = max_fast_refused
+                raw_cfg = json.loads(cp.read_text(encoding="utf-8-sig"))
+                if not isinstance(raw_cfg, dict):
+                    continue
+                if raw_cfg.get("enabled") is False:
+                    explicitly_disabled = True
+                    break
+                cfg_path = cp
+                if raw_cfg.get("autoDetectLocalGpu") is True or isinstance(raw_cfg.get("nodes"), list):
+                    auto_detect_local_flag = True
+                default_timeout_h = min(6.0, max(2.0, float(raw_cfg.get("healthTimeoutSec") or 2.0)))
+                top_key = str(raw_cfg.get("apiKey") or "").strip()
+                nodes_list = raw_cfg.get("nodes")
+                if isinstance(nodes_list, list):
+                    for nd in nodes_list:
+                        if not isinstance(nd, dict):
+                            continue
+                        if nd.get("enabled") is False:
+                            continue
+                        nu = str(nd.get("url") or "").strip().rstrip("/")
+                        if nu.startswith(("http://", "https://")):
+                            raw_entries.append({
+                                "enabled": True,
+                                "url": nu,
+                                "apiKey": str(nd.get("apiKey") or top_key).strip(),
+                                "hostName": str(nd.get("hostName") or "").strip(),
+                                "healthTimeoutSec": float(nd.get("healthTimeoutSec") or default_timeout_h),
+                                "isLocal": bool(nd.get("isLocal")) or _is_loopback_url(nu),
+                            })
+                top_u = str(raw_cfg.get("url") or "").strip().rstrip("/")
+                if raw_cfg.get("enabled") and top_u.startswith(("http://", "https://")):
+                    raw_entries.append({
+                        "enabled": True,
+                        "url": top_u,
+                        "apiKey": top_key,
+                        "hostName": str(raw_cfg.get("hostName") or "").strip(),
+                        "healthTimeoutSec": default_timeout_h,
+                        "isLocal": _is_loopback_url(top_u),
+                    })
+                if raw_entries:
+                    break
+            except Exception:
+                continue
+
+    if explicitly_disabled:
+        return []
+
+    # Auto-detect local GPU worker on 127.0.0.1:8081 when pool/multi-GPU mode is active & not already listed
+    if (
+        auto_detect_local_flag
+        and os.environ.get("AAH_DISABLE_LOCAL_GPU_AUTODETECT", "") != "1"
+        and not any(_is_loopback_url(str(e.get("url") or "")) for e in raw_entries)
+    ):
+        raw_entries.append({
+            "enabled": True,
+            "url": "http://127.0.0.1:8081",
+            "apiKey": str((raw_entries[0].get("apiKey") if raw_entries else "") or ""),
+            "hostName": "",
+            "healthTimeoutSec": 0.45,
+            "isLocal": True,
+            "autoLocalProbe": True,
+        })
+
+    if not raw_entries:
+        return []
+
+    # Deduplicate by normalized URL
+    deduped: List[Dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for ent in raw_entries:
+        u_key = str(ent.get("url") or "").strip().rstrip("/").lower()
+        if not u_key or u_key in seen_urls:
+            continue
+        seen_urls.add(u_key)
+        deduped.append(ent)
+
+    now = time.monotonic()
+
+    cfg_scope = str(cfg_path.resolve()) if cfg_path is not None else "env"
+
+    def _probe_single_entry(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        url = str(entry.get("url") or "").strip().rstrip("/")
+        api_key = str(entry.get("apiKey") or "").strip()
+        saved_host = str(entry.get("hostName") or "").strip()
+        is_auto_local = bool(entry.get("autoLocalProbe"))
+        timeout_h = 0.45 if is_auto_local else min(6.0, max(2.0, float(entry.get("healthTimeoutSec") or 2.0)))
+
+        with _get_gpu_cache_lock():
+            if not force_refresh:
+                dead_until = _REMOTE_GPU_NEGATIVE_CACHE.get(url, 0.0)
+                if dead_until > now:
+                    return None
+                cached_item = _REMOTE_GPU_HEALTH_CACHE.get((cfg_scope, url))
+                if cached_item is not None and (now - cached_item[0]) <= 2.0:
+                    return dict(cached_item[1])
+
+        hdrs = {"X-API-Key": api_key} if api_key else {}
+
+        def _probe_url(target_url: str, attempts: int = 2, max_fast_refused: int = 6) -> Optional[Dict[str, Any]]:
+            att = 0
+            max_att = 1 if is_auto_local else max(1, int(attempts))
+            while att < max_att:
+                t0 = time.monotonic()
+                try:
+                    resp = requests.get(f"{target_url}/health", headers=hdrs, timeout=timeout_h)
+                    if resp.status_code == 200:
+                        try:
+                            hdata = resp.json()
+                        except Exception:
+                            hdata = {}
+                        return hdata if isinstance(hdata, dict) else {}
+                except requests.exceptions.ConnectionError:
+                    elapsed = time.monotonic() - t0
+                    # v2.10.34: A fast ConnectionRefused (<0.65s) means the LAN GPU host is alive
+                    # and its worker is momentarily restarting (e.g. auto-update). Grace-retry up to
+                    # ~6s so we never fall back to slow 10-minute local CPU during a 4s GPU restart.
+                    if not is_auto_local and elapsed < 0.65 and max_att < max_fast_refused:
+                        max_att = max_fast_refused
+                    att += 1
+                    if att < max_att:
+                        time.sleep(1.0 if elapsed < 0.65 else 0.35)
+                    continue
+                except Exception:
+                    pass
                 att += 1
                 if att < max_att:
-                    time.sleep(1.0 if elapsed < 0.65 else 0.35)
-                continue
-            except Exception:
-                pass
-            att += 1
-            if att < max_att:
-                time.sleep(0.35)
+                    time.sleep(0.35)
+            return None
+
+        parsed_orig = urlparse(url)
+        orig_host = str(parsed_orig.hostname or "").strip()
+        probe_primary_url = url
+        if orig_host and not is_auto_local:
+            resolved_orig_v4 = _resolve_ipv4_for_host(orig_host)
+            if resolved_orig_v4 and resolved_orig_v4 != orig_host:
+                probe_primary_url = _build_ipv4_url_for_host(url, resolved_orig_v4)
+
+        hdata = _probe_url(probe_primary_url, attempts=1 if is_auto_local else 2)
+        if hdata is not None:
+            reported_host = str(hdata.get("hostName") or saved_host or "").strip()
+            if cfg_path is not None and reported_host and not is_auto_local:
+                _persist_remote_gpu_node_url(cfg_path, url, probe_primary_url, reported_host)
+            cfg_out = dict(entry)
+            cfg_out["url"] = probe_primary_url
+            cfg_out["apiKey"] = api_key
+            cfg_out["isLocal"] = bool(entry.get("isLocal")) or _is_loopback_url(probe_primary_url)
+            if reported_host:
+                cfg_out["hostName"] = reported_host
+            cfg_out["health"] = hdata
+            with _get_gpu_cache_lock():
+                _REMOTE_GPU_NEGATIVE_CACHE.pop(url, None)
+                _REMOTE_GPU_NEGATIVE_CACHE.pop(probe_primary_url, None)
+                _REMOTE_GPU_HEALTH_CACHE[(cfg_scope, url)] = (time.monotonic(), dict(cfg_out))
+                _REMOTE_GPU_HEALTH_CACHE[(cfg_scope, probe_primary_url)] = (time.monotonic(), dict(cfg_out))
+            return cfg_out
+
+        # DHCP auto-heal for non-local nodes
+        if saved_host and not is_auto_local:
+            healed_v4 = _resolve_ipv4_for_host(saved_host)
+            if healed_v4 and healed_v4 != orig_host:
+                healed_url = _build_ipv4_url_for_host(url, healed_v4)
+                healed_health = _probe_url(healed_url, attempts=2)
+                if healed_health is not None:
+                    reported_host = str(healed_health.get("hostName") or saved_host).strip()
+                    if cfg_path is not None:
+                        _persist_remote_gpu_node_url(cfg_path, url, healed_url, reported_host)
+                    cfg_out = dict(entry)
+                    cfg_out["url"] = healed_url
+                    cfg_out["apiKey"] = api_key
+                    cfg_out["isLocal"] = _is_loopback_url(healed_url)
+                    cfg_out["hostName"] = reported_host
+                    cfg_out["health"] = healed_health
+                    with _get_gpu_cache_lock():
+                        _REMOTE_GPU_NEGATIVE_CACHE.pop(url, None)
+                        _REMOTE_GPU_NEGATIVE_CACHE.pop(healed_url, None)
+                        _REMOTE_GPU_HEALTH_CACHE[(cfg_scope, url)] = (time.monotonic(), dict(cfg_out))
+                        _REMOTE_GPU_HEALTH_CACHE[(cfg_scope, healed_url)] = (time.monotonic(), dict(cfg_out))
+                    return cfg_out
+
+        with _get_gpu_cache_lock():
+            _REMOTE_GPU_HEALTH_CACHE.pop((cfg_scope, url), None)
+            _REMOTE_GPU_NEGATIVE_CACHE[url] = time.monotonic() + (30.0 if is_auto_local else 3.0)
         return None
 
-    parsed_orig = urlparse(url)
-    orig_host = str(parsed_orig.hostname or "").strip()
-    saved_host = str(cfg.get("hostName") or "").strip()
+    online: List[Dict[str, Any]] = []
+    if len(deduped) == 1:
+        r0 = _probe_single_entry(deduped[0])
+        if r0 is not None:
+            online.append(r0)
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(deduped)), thread_name_prefix="GpuPoolProbe") as ex:
+            for res in ex.map(_probe_single_entry, deduped):
+                if res is not None:
+                    online.append(res)
 
-    # If configured URL itself uses a hostname (e.g. http://Suraj:8081), prefer its IPv4 address first
-    probe_primary_url = url
-    if orig_host:
-        resolved_orig_v4 = _resolve_ipv4_for_host(orig_host)
-        if resolved_orig_v4 and resolved_orig_v4 != orig_host:
-            probe_primary_url = _build_ipv4_url_for_host(url, resolved_orig_v4)
+    # Deduplicate by final resolved URL (in case localhost and LAN IP pointed to the same host)
+    by_final: Dict[str, Dict[str, Any]] = {}
+    for nd in online:
+        fu = str(nd.get("url") or "").strip().rstrip("/").lower()
+        if not fu:
+            continue
+        if fu not in by_final or nd.get("isLocal"):
+            by_final[fu] = nd
+    result = list(by_final.values())
+    result.sort(key=lambda n: _score_gpu_node_for_role(n, "ocr", result), reverse=True)
+    return result
 
-    hdata = _probe_url(probe_primary_url, attempts=2)
-    if hdata is not None:
-        _REMOTE_GPU_NEGATIVE_CACHE.pop(url, None)
-        reported_host = str(hdata.get("hostName") or saved_host or "").strip()
-        if cfg_path is not None and reported_host:
-            _persist_remote_gpu_config(cfg_path, probe_primary_url, reported_host)
-        cfg_out = dict(cfg)
-        cfg_out["url"] = probe_primary_url
-        cfg_out["apiKey"] = api_key
-        if reported_host:
-            cfg_out["hostName"] = reported_host
-        cfg_out["health"] = hdata
-        return cfg_out
 
-    # DHCP auto-heal: if configured IP timed out and a saved hostName resolves to a different IPv4, probe it!
-    if saved_host:
-        healed_v4 = _resolve_ipv4_for_host(saved_host)
-        if healed_v4 and healed_v4 != orig_host:
-            healed_url = _build_ipv4_url_for_host(url, healed_v4)
-            healed_health = _probe_url(healed_url, attempts=2)
-            if healed_health is not None:
-                _REMOTE_GPU_NEGATIVE_CACHE.pop(url, None)
-                _REMOTE_GPU_NEGATIVE_CACHE.pop(healed_url, None)
-                reported_host = str(healed_health.get("hostName") or saved_host).strip()
-                if cfg_path is not None:
-                    _persist_remote_gpu_config(cfg_path, healed_url, reported_host)
-                cfg_out = dict(cfg)
-                cfg_out["url"] = healed_url
-                cfg_out["apiKey"] = api_key
-                cfg_out["hostName"] = reported_host
-                cfg_out["health"] = healed_health
-                return cfg_out
+def select_best_gpu_for_role(
+    role: str = "ocr",
+    cache_dir: Optional[Path] = None,
+    *,
+    exclude_urls: Optional[set[str]] = None,
+    force_refresh: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Select the highest-ranked available GPU node from the live pool for the given role ('ocr', 'qwen', 'table_helper')."""
+    pool = get_remote_gpu_pool(cache_dir, force_refresh=force_refresh)
+    if not pool:
+        return None
+    excl = {str(u or "").strip().rstrip("/").lower() for u in (exclude_urls or set()) if str(u or "").strip()}
+    candidates = [n for n in pool if str(n.get("url") or "").strip().rstrip("/").lower() not in excl]
+    if not candidates:
+        return None
 
-    _REMOTE_GPU_NEGATIVE_CACHE[url] = now + 3.0
-    return None
+    scored = [(_score_gpu_node_for_role(n, role, candidates), n) for n in candidates]
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    best_score, best_node = scored[0]
+    if best_score <= -500.0:
+        return None
+
+    total_ocr_slots = sum(max(1, int(((n.get("health") or {}).get("ocrParallelSlots") or 1))) for n in pool)
+    highest_vram = max((float(((n.get("health") or {}).get("vramGb") or 0.0)) for n in pool), default=0.0)
+    all_busy_heavy = all(
+        str(((n.get("health") or {}).get("activeRole") or "")).strip().lower() in ("qwen", "bank_ocr")
+        or str(((n.get("health") or {}).get("targetRole") or "")).strip().lower() in ("qwen", "bank_ocr")
+        for n in pool
+    )
+    out = dict(best_node)
+    out["selectedRole"] = role
+    out["selectionScore"] = best_score
+    out["poolSummary"] = {
+        "onlineCount": len(pool),
+        "totalOcrSlots": total_ocr_slots,
+        "highestVramGb": round(highest_vram, 1),
+        "allBusyHeavy": bool(all_busy_heavy),
+        "nodes": [
+            {
+                "url": str(n.get("url") or ""),
+                "hostName": str(n.get("hostName") or ""),
+                "gpuName": str(((n.get("health") or {}).get("gpuName") or "")),
+                "vramGb": float(((n.get("health") or {}).get("vramGb") or 0.0)),
+                "ocrParallelSlots": int(((n.get("health") or {}).get("ocrParallelSlots") or 1)),
+                "activeRole": str(((n.get("health") or {}).get("activeRole") or "")),
+                "busyRequests": int(((n.get("health") or {}).get("busyRequests") or 0)),
+                "queueDepth": int(((n.get("health") or {}).get("queueDepth") or 0)),
+                "coResidencyEnabled": bool(((n.get("health") or {}).get("coResidencyEnabled") or False)),
+                "isLocal": bool(n.get("isLocal")),
+            }
+            for n in pool
+        ],
+    }
+    return out
+
+
+def get_remote_gpu_config(cache_dir: Optional[Path] = None, role: str = "ocr") -> Optional[Dict[str, Any]]:
+    """Resolve best available GPU worker from the live multi-GPU pool (backwards-compatible single-node API)."""
+    return select_best_gpu_for_role(role=role, cache_dir=cache_dir)
 
 
 def resolve_remote_gpu_url(cache_dir: Optional[Path] = None) -> Optional[str]:
