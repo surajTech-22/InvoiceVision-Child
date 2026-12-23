@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.34"
+WORKER_VERSION = "2.10.35"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()
@@ -285,7 +285,12 @@ def _detect_no_mmap_args(llama_server_path: str) -> list[str]:
 
 
 def _resolve_ocr_parallel_slots(vram_gb: float, requested: int = 0) -> int:
-    """Resolve concurrent continuous-batching decode slots (-np) for LightOnOCR-2-1B."""
+    """Resolve concurrent continuous-batching decode slots (-np) for LightOnOCR-2-1B.
+
+    v2.10.35: Cap <=6.5 GB laptop GPUs (e.g. RTX 3050 6 GB with ~1 GB Windows DWM overhead) to
+    2 parallel slots so LightOnOCR + vision encoder + KV cache stay 100% inside dedicated GDDR6
+    VRAM instead of spilling into slow PCIe shared system RAM (10-23 t/s).
+    """
     if int(requested or 0) > 0:
         return max(1, min(16, int(requested)))
     vram = float(vram_gb or 0.0)
@@ -295,8 +300,6 @@ def _resolve_ocr_parallel_slots(vram_gb: float, requested: int = 0) -> int:
         return 5
     if vram >= 7.5:
         return 4
-    if vram >= 5.5:
-        return 3
     if vram >= 3.5:
         return 2
     return 1
@@ -488,7 +491,10 @@ class SingleSlotGpuSupervisor:
             base = req_ctx if req_ctx > 0 else 12288
             return min(base, 8192) if coresident else base
         vram = float(self.machine_specs.get("vramGb") or 0.0)
-        per_slot = 4096 if (coresident and 0.0 < vram <= 6.5) else 6144
+        if 0.0 < vram <= 6.5:
+            per_slot = 4096 if coresident else 5120
+        else:
+            per_slot = 6144
         target = eff_slots * per_slot
         if coresident:
             return target
@@ -745,7 +751,8 @@ class SingleSlotGpuSupervisor:
             mmproj = Path(self.args.table_helper_mmproj)
             slots = 1
             ctx_val = int(self.args.table_helper_ctx)
-            if coresident:
+            vram = float(self.machine_specs.get("vramGb") or 0.0)
+            if coresident or (0.0 < vram <= 6.5):
                 ctx_val = min(ctx_val, 8192)
             rp = "1.05"
             ngl = str(self.args.table_helper_ngl)

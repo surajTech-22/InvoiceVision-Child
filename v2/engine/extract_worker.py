@@ -946,7 +946,7 @@ def main() -> int:
         if payload_dict.get("separateInvoicesDetected") or is_partial_continuation_payload(payload_dict):
             return False
         audit_pl = payload_dict.get("audit") or {}
-        if mode != "qwen" and not bool(getattr(args, "force_deep", False)) and not audit_pl.get("needs_ai_crosscheck"):
+        if mode != "qwen" and not audit_pl.get("needs_ai_crosscheck"):
             return False
         two_stg = audit_pl.get("two_stage_verification") or {}
         if two_stg.get("stage2AiCrossChecked"):
@@ -1018,8 +1018,7 @@ def main() -> int:
         if mode != "hybrid":
             return False
         audit_pl = payload_dict.get("audit") or {}
-        force_deep_flag = bool(getattr(args, "force_deep", False))
-        if not force_deep_flag and audit_pl.get("fully_balanced") and not audit_pl.get("missing_invoice_date"):
+        if audit_pl.get("fully_balanced") and not audit_pl.get("missing_invoice_date"):
             return False
         if payload_dict.get("separateInvoicesDetected") or is_partial_continuation_payload(payload_dict):
             return False

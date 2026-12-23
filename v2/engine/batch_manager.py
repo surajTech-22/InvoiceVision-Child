@@ -284,9 +284,29 @@ class ManagerAgent:
             return True
         return bool(getattr(srv, "_is_remote_gpu_session", False))
 
+    def _close_text_session(self) -> None:
+        with self._server_lock:
+            if self._text_session is not None:
+                try:
+                    self._text_session.__exit__(None, None, None)
+                finally:
+                    self._text_session = None
+                    self._text_session_model = None
+
     def _ensure_ocr_session(self, log_dir: Path) -> Any:
         rcfg = get_remote_gpu_config(self.cache_dir)
         if rcfg:
+            # v2.10.35: Reclaim local CPU llama-server RAM (4-6 GB) immediately when Remote GPU is healthy.
+            if self._ocr_session is not None:
+                try:
+                    self._close_ocr_session()
+                except Exception:
+                    pass
+            if self._text_session is not None:
+                try:
+                    self._close_text_session()
+                except Exception:
+                    pass
             sess = RemoteLlamaSession(str(rcfg["url"]), role="ocr", api_key=str(rcfg.get("apiKey") or ""))
             try:
                 sess._is_remote_gpu_session = True  # type: ignore[attr-defined]
@@ -828,7 +848,10 @@ class ManagerAgent:
             return {"idx": idx, "text": cached["text"], "finish_reason": f"cache:{cached.get('finish_reason', 'stop')}", "truncated": False, "cached": True}
 
         eff_prompt = LIGHTON_RERUN_PROMPT if force_deep else LIGHTON_PROMPT
-        extra_kwargs: Dict[str, Any] = {"temperature": 0.25, "cache_prompt": False} if force_deep else {}
+        # v2.10.35: Use low temperature (0.05 instead of 0.25) on force_deep reruns so LightOnOCR
+        # avoids sampling-induced token repetition loops (finishReason='length'), and cap full-page
+        # output at 4096 tokens so a runaway page cannot hog a GPU slot for 6000+ tokens.
+        extra_kwargs: Dict[str, Any] = {"temperature": 0.05, "cache_prompt": False} if force_deep else {}
 
         srv = self._ensure_ocr_session(log_dir)
         if self._is_remote_session(srv):
@@ -839,7 +862,7 @@ class ManagerAgent:
                     res = srv.chat_image_stream(
                         img_to_data_url(str(p2_img)),
                         eff_prompt,
-                        max_tokens=None,
+                        max_tokens=4096,
                         timeout_s=600,
                         **extra_kwargs,
                     )
@@ -852,7 +875,7 @@ class ManagerAgent:
                     res = srv_local.chat_image_stream(
                         img_to_data_url(str(p2_img)),
                         eff_prompt,
-                        max_tokens=None,
+                        max_tokens=4096,
                         timeout_s=600,
                         **extra_kwargs,
                     )
@@ -862,7 +885,7 @@ class ManagerAgent:
                 res = srv.chat_image_stream(
                     img_to_data_url(str(p2_img)),
                     eff_prompt,
-                    max_tokens=None,
+                    max_tokens=4096,
                     timeout_s=600,
                     **extra_kwargs,
                 )
@@ -1150,8 +1173,7 @@ class ManagerAgent:
                 combined_str = str(pkt.get("combined_ocr") or "\n\n<!-- PAGE BREAK -->\n\n".join(page_texts))
                 has_table_cue = bool(doc_idx_check.get("tableCropBoxes")) or bool(re.search(r"<table\b", combined_str, re.IGNORECASE))
                 if (
-                    not job.force_deep
-                    and os.environ.get("IV_FORCE_PRIMARY_TABLE", "") != "1"
+                    os.environ.get("IV_FORCE_PRIMARY_TABLE", "") != "1"
                     and not pkt.get("ocr_truncated")
                     and not any("repetition_loop" in str(fr).lower() for fr in (pkt.get("finish_reasons") or []))
                 ):
@@ -1174,7 +1196,7 @@ class ManagerAgent:
                             direction_hint=job.direction,
                             qr_upi_meta=qr_info_pre.get("upi_meta"),
                             known_client_name=job.client_name,
-                            memory_db=str(job.memory_db or ""),
+                            memory_db="" if job.force_deep else str(job.memory_db or ""),
                         )
                         pre_audit = (pre_canon or {}).get("_audit") or audit_invoice_math(
                             pre_canon or {},
@@ -1245,7 +1267,16 @@ class ManagerAgent:
                         pass
 
                 rcfg = get_remote_gpu_config(self.cache_dir)
-                gpu_th_ready = bool(rcfg and (rcfg.get("health") or {}).get("tableHelperReady"))
+                _gpu_health = (rcfg.get("health") or {}) if rcfg else {}
+                # v2.10.35: Only invoke GLM-OCR (table_helper) on GPUs where Dual-Small co-residency is
+                # enabled (>=7.5 GB VRAM, zero swap cost). On <=6.5 GB single-slot GPUs (e.g. RTX 3050 6 GB),
+                # swapping LightOnOCR <-> GLM-OCR <-> LightOnOCR adds 65-145s per bill and starves OCR;
+                # unresolved tables go straight to ONE visual Qwen3-VL-4B pass instead.
+                gpu_th_ready = bool(
+                    rcfg
+                    and _gpu_health.get("tableHelperReady")
+                    and _gpu_health.get("coResidencyEnabled", True)
+                )
                 cpu_primary = os.environ.get("IV_CPU_PRIMARY_TABLE", "") == "1"
                 if gpu_th_ready or cpu_primary:
                     t0 = time.perf_counter()
@@ -1495,35 +1526,44 @@ class ManagerAgent:
                         ),
                     ]
                 else:
+                    # v2.10.35: Cap footer crops at 900/700 tokens (footers are ~150-300 tokens; 1800 allowed
+                    # runaway repetition loops to burn 179s + 90s = 269s on a single bill).
                     ft_txt, ft_fr = self.repair_footer_strip_with_meta(
                         job.invoice_id,
                         target_img,
                         Path(job.work_dir),
-                        max_tokens=1800,
+                        max_tokens=900,
                     )
                     ft_low = ft_txt.lower()
                     _ft_s = ft_txt.strip()
                     _ft_trunc_tag = bool(_ft_s.endswith("<") or ft_low.count("<table") > ft_low.count("</table>"))
+                    _has_vis_qwen_fb = bool(
+                        (job.qwen_mmproj or self.qwen_mmproj) is not None
+                        and Path(str(job.qwen_mmproj or self.qwen_mmproj)).is_file()
+                    )
                     _need_bottom_retry = (
                         "repetition_loop" in ft_fr.lower()
                         or len(_ft_s) < 40
-                        or _ft_trunc_tag
-                        or not any(
-                            k in ft_low
-                            for k in (
-                                "net amount payable",
-                                "net payable",
-                                "grand total",
-                                "round off",
-                                "rounding",
-                                "gross / gst",
-                                "amount in words",
-                                "invoice value",
-                                "bill amount",
-                                "taxable",
-                                "cgst",
-                                "sgst",
-                                "igst",
+                        or (_ft_trunc_tag and not (_has_vis_qwen_fb and ft_fr.lower() == "length"))
+                        or (
+                            not (_has_vis_qwen_fb and ft_fr.lower() == "length")
+                            and not any(
+                                k in ft_low
+                                for k in (
+                                    "net amount payable",
+                                    "net payable",
+                                    "grand total",
+                                    "round off",
+                                    "rounding",
+                                    "gross / gst",
+                                    "amount in words",
+                                    "invoice value",
+                                    "bill amount",
+                                    "taxable",
+                                    "cgst",
+                                    "sgst",
+                                    "igst",
+                                )
                             )
                         )
                     )
@@ -1534,7 +1574,7 @@ class ManagerAgent:
                             Path(job.work_dir),
                             top_ratio=0.64,
                             bottom_ratio=1.00,
-                            max_tokens=1400,
+                            max_tokens=700,
                             prompt="Extract ONLY the tax summary, Gross/GST totals, Scheme Discount, Round Off, Net Amount Payable, and Amount in Words from this invoice bottom section.",
                             child_name="visual_ocr_footer_bottom_child",
                         )
@@ -1912,10 +1952,13 @@ class ManagerAgent:
             log_dir = work_dir / "logs"
             cur_audit = payload.get("audit") or {}
             doc_idx = pkt.get("document_index") or {}
+            _rcfg_ho = get_remote_gpu_config(self.cache_dir)
+            _ho_th_allowed = (not _rcfg_ho) or bool((_rcfg_ho.get("health") or {}).get("coResidencyEnabled", True))
             if (
                 not separate_detected
                 and job.mode in ("auto", "hybrid")
                 and not pkt.get("table_analyzer_ran")
+                and _ho_th_allowed
                 and str(ctx.raw_ocr_text or "").strip()
                 and not is_partial_continuation_payload(payload)
                 and should_attempt_table_helper(cur_audit, str(ctx.raw_ocr_text or ""), payload.get("canonical"))
@@ -1983,9 +2026,12 @@ class ManagerAgent:
                         trace["agentWarnings"].append(f"Targeted RegionReOCR skipped: {type(reg_ex).__name__}: {reg_ex}")
 
                 cur_audit = payload.get("audit") or {}
+                # v2.10.35: Smart force_deep — bypassing OCR/layout caches already gave a genuinely fresh
+                # LightOnOCR extraction; if that fresh extraction ALREADY balanced 100% (valid GSTIN,
+                # valid date, rows > 0, math balanced), stop immediately instead of forcing 3-4 minutes
+                # of redundant Stage 2.5 TextAI + Stage 2 CrossVerify + Qwen3-VL-4B swaps.
                 need_esc = (
-                    bool(job.force_deep)
-                    or not cur_audit.get("fully_balanced")
+                    not cur_audit.get("fully_balanced")
                     or int(cur_audit.get("row_count") or 0) == 0
                     or not cur_audit.get("seller_gstin_valid")
                     or not cur_audit.get("buyer_gstin_valid")
@@ -1998,13 +2044,13 @@ class ManagerAgent:
                     or not cur_audit.get("slab_match")
                     or bool(cur_audit.get("bad_rows"))
                 )
-                # v2.10.33: When visual Qwen3-VL-4B is available and table/tax/slab math is broken,
-                # skip text-only Stage 2.5 (~70s) and let full visual Qwen solve the bill in ONE pass.
+                # v2.10.33/35: When visual Qwen3-VL-4B is available and table/tax/slab math is broken,
+                # skip text-only Stage 2.5 (~70-185s) even on force_deep so full visual Qwen solves the bill in ONE pass.
                 if (
                     job.mode == "hybrid"
                     and need_esc
-                    and not (_has_visual_qwen and _table_math_broken and not job.force_deep)
-                    and (job.force_deep or should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical"), trace=trace))
+                    and not (_has_visual_qwen and _table_math_broken)
+                    and should_attempt_stage25_text_ai(cur_audit, ctx.raw_ocr_text, payload.get("canonical"), trace=trace)
                 ):
                     try:
                         self._run_text_or_remote(
@@ -2039,8 +2085,8 @@ class ManagerAgent:
                 two_stg = cur_audit.get("two_stage_verification") or {}
                 if (
                     not two_stg.get("stage2AiCrossChecked")
-                    and (job.force_deep or not (job.mode == "hybrid" and need_esc))
-                    and (job.force_deep or job.mode == "qwen" or bool(cur_audit.get("needs_ai_crosscheck")))
+                    and not (job.mode == "hybrid" and need_esc)
+                    and (job.mode == "qwen" or bool(cur_audit.get("needs_ai_crosscheck")))
                 ):
                     try:
                         self._run_text_or_remote(
