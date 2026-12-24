@@ -310,14 +310,20 @@ def find_gstins_in_text(text: str, extra_candidates: List[str] | None = None) ->
     pan_hints = re.findall(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b", upper_text)
     compressed_gst_lines: List[str] = []
     slash_gst_lines: List[str] = []
-    for ln in upper_text.splitlines():
+    upper_lines = upper_text.splitlines()
+    for li, ln in enumerate(upper_lines):
         if "PAN" in ln:
             comp_pan = re.sub(r"(?<=[A-Z0-9])\s+(?=[A-Z0-9])", "", ln)
             for p in re.findall(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b", comp_pan):
                 if p not in pan_hints:
                     pan_hints.append(p)
-        if "GST" in ln:
-            compressed_gst_lines.append(re.sub(r"(?<=[A-Z0-9])\s+(?=[A-Z0-9])", "", ln))
+        prev_has_gst = li > 0 and "GST" in upper_lines[li - 1]
+        has_spaced_gst_shape = bool(re.search(r"\b[0-9OQD]{2}[A-Z]{2,5}\s+[A-Z0-9]{4,}[Z2S7][0-9A-Z]\b", ln))
+        if "GST" in ln or prev_has_gst or has_spaced_gst_shape:
+            comp_ln = re.sub(r"(?<=[A-Z0-9])\s+(?=[A-Z0-9])", "", ln)
+            # Separate glued label prefixes like "GSTN29AAFCA9197E1Z9" or "GSTIN29..." so \b matches the 15-char GSTIN
+            comp_ln = re.sub(r"GST(?:IN|N)?(?=[0-9OQD]{2}[A-Z])", "GSTIN ", comp_ln)
+            compressed_gst_lines.append(comp_ln)
             slash_gst_lines.append(ln)
     for ex in valid_extras:
         if len(ex) == 15 and ex[2:12] not in pan_hints:
@@ -660,7 +666,16 @@ def _is_tax_summary_table(rows_mat: List[List[str]]) -> bool:
         return True
     if "cgst %" in joined_hdr and "cgst amount" in joined_hdr and not any(k in joined_hdr for k in ("qty", "quantity", "rate", "mrp", "price", "taxable", "salval", "assessable", "pcs", "units")):
         return True
-    if "particulars" in joined and ("cgst 2.5" in joined or "cgst 0." in joined or "net payable" in joined or ("taxable amt" in joined and "gross amt" in joined)):
+    if "particulars" in joined and (
+        "cgst 2.5" in joined
+        or "cgst 0." in joined
+        or "cost 2" in joined
+        or "cost 9" in joined
+        or "cost 0" in joined
+        or "scst " in joined
+        or "net payable" in joined
+        or ("taxable amt" in joined and "gross amt" in joined)
+    ):
         return True
     if ("gst%" in joined and ("taxable rs" in joined or "sale val" in joined)) or ("class" in joined and "total gst" in joined and ("taxable" in joined or "sgst" in joined or "cgst" in joined)):
         return True
@@ -987,6 +1002,145 @@ def _try_parse_space_merged_amazon_table(mat_norm: List[List[str]]) -> Optional[
     return (out, fh) if out else None
 
 
+def _try_parse_shifted_distributor_table(
+    mat_norm: List[List[str]],
+    data_start: int,
+) -> Optional[Tuple[List[Dict[str, Any]], Dict[str, Any]]]:
+    """Self-verifying parser for distributor item tables (e.g. Amazon Distributors / P&G) when LightOnOCR
+    merges header cells ('UPC MRP', 'UPC/MRP/ Cst', 'UPC MRP/ Ch.Pcs', 'CGST/ CGST Amt') or drops/shifts a cell
+    on individual rows. Anchors each row strictly by GST math: gross - sch - disc == taxable AND taxable * rate/200 == cgst == sgst."""
+    if not mat_norm or data_start >= len(mat_norm):
+        return None
+    hdr_joined = " ".join(str(c or "").lower() for c in mat_norm[0])
+    has_merged_upc = bool(re.search(r"\bupc\s*[/ ]?\s*mrp\b", hdr_joined))
+    has_pcode = bool(re.search(r"\bp\s*code\b", hdr_joined))
+    has_sch_gross = ("gross" in hdr_joined) and ("sch" in hdr_joined) and ("taxable" in hdr_joined)
+    if not (has_merged_upc or (has_pcode and has_sch_gross)):
+        return None
+    # Only engage when header actually has a merged column, OCR tax-header typo (cst/scst/cgst/ cgst), or mismatched row lengths
+    data_rows = [r for r in mat_norm[data_start:] if any(re.search(r"\d", str(c or "")) for c in r)]
+    if not data_rows:
+        return None
+    hdr_len = len(mat_norm[0])
+    has_len_mismatch = any(len(r) != hdr_len for r in data_rows[:6])
+    has_merged_tax = bool(re.search(r"cgst\s*/\s*cgst|\bcst\b|\bscst\b", hdr_joined))
+    if not (has_merged_upc or has_len_mismatch or has_merged_tax):
+        return None
+
+    parsed_rows: List[Dict[str, Any]] = []
+    fh: Dict[str, Any] = {}
+    for r in data_rows:
+        r_low = " ".join(str(c or "").lower() for c in r[:4])
+        if any(k in r_low for k in ("total", "sub total", "subtotal", "grand total")):
+            continue
+        # Find HSN (6-8 digits) in columns 1..5
+        hsn_idx = -1
+        hsn = ""
+        for ci in range(1, min(6, len(r))):
+            c_clean = re.sub(r"[^0-9]", "", str(r[ci] or ""))
+            if 6 <= len(c_clean) <= 8 and str(r[ci] or "").strip().isdigit():
+                # Distinguish HSN (usually col 3) from PCode (usually col 1 before description)
+                if ci >= 2 and any(re.search(r"[A-Za-z]{2,}", str(r[j] or "")) for j in range(1, ci)):
+                    hsn_idx = ci
+                    hsn = c_clean
+                    break
+        if hsn_idx == -1:
+            continue
+        desc_parts = [str(r[j] or "").strip() for j in range(1, hsn_idx) if re.search(r"[A-Za-z]{2,}", str(r[j] or ""))]
+        desc = " ".join(desc_parts).strip()
+        if not desc:
+            continue
+        tail_nums: List[float] = []
+        for c in r[hsn_idx + 1:]:
+            s = str(c or "").strip()
+            if s and re.search(r"\d", s):
+                tail_nums.append(clean_num(s))
+        if len(tail_nums) < 4:
+            continue
+
+        # Search right-to-left for exact GST-balanced (taxable, gst_rate, cgst, sgst, line_total) anchor
+        best_match: Optional[Tuple[int, float, float, float, float, float, float]] = None
+        # Tuple: (taxable_idx, taxable, gst_rate, cgst, sgst, line_total, score)
+        n_len = len(tail_nums)
+        for ti in range(max(0, n_len - 7), n_len - 1):
+            tx = tail_nums[ti]
+            if tx <= 0.0:
+                continue
+            # Pattern A: [..., taxable, gst_rate, cgst, (sgst?), (tcs?), (net?)]
+            if ti + 2 < n_len and is_supported_gst_rate(tail_nums[ti + 1]) and tail_nums[ti + 1] > 0.0:
+                rt = round2(tail_nums[ti + 1])
+                exp_half = round2(tx * rt / 200.0)
+                c1 = tail_nums[ti + 2]
+                if abs(c1 - exp_half) <= max(0.25, tx * 0.004):
+                    c2 = tail_nums[ti + 3] if (ti + 3 < n_len and abs(tail_nums[ti + 3] - exp_half) <= max(0.25, tx * 0.004)) else c1
+                    lt_cand = 0.0
+                    for li in range(ti + 3, n_len):
+                        if abs(tail_nums[li] - (tx + c1 + c2)) <= max(1.0, tx * 0.01):
+                            lt_cand = tail_nums[li]
+                            break
+                    if lt_cand <= 0.0:
+                        lt_cand = round2(tx + c1 + c2)
+                    score = 10.0 + (2.0 if abs(c1 - c2) <= 0.05 else 0.0)
+                    # Bonus if gross - sch - disc == tx immediately before ti
+                    if ti >= 4 and abs((tail_nums[ti - 4] - tail_nums[ti - 3] - tail_nums[ti - 1]) - tx) <= max(0.50, tx * 0.005):
+                        score += 5.0
+                    if best_match is None or score > best_match[6]:
+                        best_match = (ti, tx, rt, round2(c1), round2(c2), round2(lt_cand), score)
+            # Pattern B: GST% column omitted -> [..., taxable, cgst, sgst, (net?)]
+            if ti + 2 < n_len and tail_nums[ti + 1] > 0.0 and abs(tail_nums[ti + 1] - tail_nums[ti + 2]) <= 0.05:
+                c1 = tail_nums[ti + 1]
+                c2 = tail_nums[ti + 2]
+                inferred_rt = ((c1 + c2) / tx) * 100.0
+                for std in (5.0, 12.0, 18.0, 28.0, 3.0):
+                    if abs(inferred_rt - std) <= 0.4:
+                        lt_cand = tail_nums[ti + 3] if (ti + 3 < n_len and abs(tail_nums[ti + 3] - (tx + c1 + c2)) <= max(1.0, tx * 0.01)) else round2(tx + c1 + c2)
+                        score = 9.0
+                        if ti >= 4 and abs((tail_nums[ti - 4] - tail_nums[ti - 3] - tail_nums[ti - 1]) - tx) <= max(0.50, tx * 0.005):
+                            score += 5.0
+                        if best_match is None or score > best_match[6]:
+                            best_match = (ti, tx, std, round2(c1), round2(c2), round2(lt_cand), score)
+                        break
+
+        if best_match is None:
+            continue
+        ti, tx, rt, cg, sg, lt, _sc = best_match
+        disc = 0.0
+        rate_v = 0.0
+        qty_v = 0.0
+        # Recover pre-tax discounts (SCH Amt + Disc Amt) when gross - sch - disc == taxable
+        if ti >= 4 and abs((tail_nums[ti - 4] - tail_nums[ti - 3] - tail_nums[ti - 1]) - tx) <= max(0.50, tx * 0.005):
+            disc = round2(max(0.0, tail_nums[ti - 3]) + max(0.0, tail_nums[ti - 1]))
+            if ti >= 5 and tail_nums[ti - 5] > 0.0:
+                rate_v = round2(tail_nums[ti - 5])
+                if rate_v > 0.0:
+                    qty_est = tail_nums[ti - 4] / rate_v
+                    if abs(qty_est - round(qty_est)) <= 0.05 and qty_est >= 1.0:
+                        qty_v = round2(round(qty_est))
+        elif ti >= 2 and tail_nums[ti - 2] > tx and abs((tail_nums[ti - 2] - tail_nums[ti - 1]) - tx) <= max(0.50, tx * 0.005):
+            disc = round2(max(0.0, tail_nums[ti - 1]))
+
+        parsed_rows.append({
+            "description": desc,
+            "hsnSac": hsn,
+            "quantity": qty_v,
+            "unit": "",
+            "rate": rate_v,
+            "discount": disc,
+            "taxable": round2(tx),
+            "gstRate": round2(rt),
+            "cgst": round2(cg),
+            "sgst": round2(sg),
+            "igst": 0.0,
+            "cess": 0.0,
+            "lineTotal": round2(lt),
+        })
+
+    # Accept shifted distributor parse only if it recovered >= 50% of candidate item rows cleanly
+    if len(parsed_rows) >= max(1, (len(data_rows) + 1) // 2):
+        return parsed_rows, fh
+    return None
+
+
 def _parse_item_rows_from_matrix(
     mat: List[List[str]],
     learned_rules: Optional[Dict[str, Any]] = None,
@@ -1085,6 +1239,9 @@ def _parse_item_rows_from_matrix(
     amazon_parsed = _try_parse_space_merged_amazon_table(mat_norm)
     if amazon_parsed is not None:
         return amazon_parsed
+    shifted_dist_parsed = _try_parse_shifted_distributor_table(mat_norm, data_start)
+    if shifted_dist_parsed is not None:
+        return shifted_dist_parsed
     learned_aliases = {
         str(k).strip().lower(): str(v).strip()
         for k, v in ((learned_rules or {}).get("columnAliases") or {}).items()
@@ -1210,9 +1367,9 @@ def _parse_item_rows_from_matrix(
             col_map.setdefault("gstrate", []).append(c)
         elif ("cgst" in t or "sgst" in t or "utgst" in t or re.search(r"(?:c\s*/\s*i|s\s*/\s*ut)\s*gst", t)) and ("%" in t or "rate" in t) and "amt" not in t and "amount" not in t:
             col_map.setdefault("half_gstrate", []).append(c)
-        elif ("cgst" in t or "igst/ cgst" in t or re.search(r"c\s*/\s*i\s*gst|\bcgt\b", t)) and "rate" not in t2 and "%" not in t:
+        elif ("cgst" in t or "igst/ cgst" in t or re.search(r"c\s*/\s*i\s*gst|\bcgt\b|\bcst\b|\bcost\b", t)) and "rate" not in t2 and "%" not in t:
             col_map.setdefault("cgst", []).append(c)
-        elif ("sgst" in t or "utgst" in t or re.search(r"s\s*/\s*ut\s*gst|\bsgt\b", t)) and "rate" not in t2 and "%" not in t:
+        elif ("sgst" in t or "utgst" in t or re.search(r"s\s*/\s*ut\s*gst|\bsgt\b|\bscst\b", t)) and "rate" not in t2 and "%" not in t:
             col_map.setdefault("sgst", []).append(c)
         elif "igst" in t and "rate" not in t2 and "%" not in t:
             col_map.setdefault("igst", []).append(c)
@@ -3442,6 +3599,18 @@ def parse_document_text_to_canonical(
             return False
         if re.fullmatch(r"\d{2}[A-Z]{5}\d{4}[A-Z][0-9A-Z]{3}", v.upper()):
             return False
+        # Reject toll-free / customer-care phone numbers (e.g. Metro "1860-266-2010" or "1860 266 2010")
+        if re.fullmatch(r"18[06]0[\s\-]?\d{3}[\s\-]?\d{3,4}", v):
+            return False
+        # Reject pure date strings (e.g. "31-Jul-2026", "13/08/2026", "2026-08-13") mistakenly read as invoice number
+        if re.fullmatch(
+            r"(?:\d{1,2}[./\-\s]+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[./\-\s]+\d{2,4}"
+            r"|\d{1,2}[./\-]\d{1,2}[./\-](?:19|20)\d{2}"
+            r"|(?:19|20)\d{2}[./\-]\d{1,2}[./\-]\d{1,2})",
+            v,
+            re.IGNORECASE,
+        ):
+            return False
         return True
 
     _inv_no_label_re = re.compile(
@@ -5522,6 +5691,15 @@ def normalize_canonical_dict(
         taxable_total = round2(sum(r["taxable"] for r in norm_rows))
     # Guard against invoiceTotal/grand total accidentally copied into taxableTotal when GST tax > 0
     _hdr_tax_sum = round2(cgst_total + sgst_total + igst_total + cess_total)
+    # Guard against "Total Tax Value (Rs.)" (e.g. Metro summary page 2139.30) accidentally picked as invoiceTotal
+    # while taxableTotal (24649.23) + tax (2139.30) == 26788.53.
+    if (
+        _hdr_tax_sum > 0.05
+        and inv_total > 0.0
+        and abs(inv_total - _hdr_tax_sum) <= 0.50
+        and taxable_total > inv_total * 2.0
+    ):
+        inv_total = round2(taxable_total + _hdr_tax_sum - credit_note - post_tax_disc_hdr + round_off)
     if (
         _hdr_tax_sum > 0.05
         and inv_total > _hdr_tax_sum

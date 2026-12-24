@@ -1296,15 +1296,24 @@ class LlamaServerSession:
 
     @staticmethod
     def _detect_repetition_loop(text: str) -> Optional[int]:
-        """Detect stuck decoding loops: trailing identical blocks (16..400 chars), repeated/numbered lines, or runaway blank lines."""
+        """Detect stuck decoding loops: trailing identical blocks (16..800 chars), repeated/numbered lines,
+        repeated HTML table rows (ignoring serial number cell), runaway empty cells, or runaway blank lines."""
         n = len(text)
         if n < 800:
             return None
-        # Catch runaway blank/whitespace-only loops (e.g. 60+ trailing whitespace chars or 15+ blank lines)
+        # 1. Catch runaway blank/whitespace-only loops (e.g. 15+ blank lines)
         m_ws = re.search(r"([ \t]*\n){15,}$", text)
         if m_ws and len(m_ws.group(0)) >= 40:
             return m_ws.start() + 2
-        for win, reps in ((16, 10), (24, 8), (32, 7), (40, 6), (64, 6), (96, 6), (140, 5), (200, 5), (280, 4), (400, 4)):
+        # 2. Catch runaway empty HTML cells / empty rows (30+ consecutive empty <td></td> / <tr></tr>)
+        m_empty_td = re.search(r"(?:\s*<(?:t[dh]|tr)\b[^>]*>\s*</(?:t[dh]|tr)>\s*){30,}$", text, re.IGNORECASE)
+        if m_empty_td:
+            return m_empty_td.start()
+        # 3. Catch trailing identical character blocks (16..800 chars, including full 18-column HTML rows)
+        for win, reps in (
+            (16, 10), (24, 8), (32, 7), (40, 6), (64, 6), (96, 6),
+            (140, 5), (200, 5), (280, 4), (400, 4), (550, 3), (800, 3),
+        ):
             need = win * reps
             if n < need:
                 continue
@@ -1318,7 +1327,26 @@ class LlamaServerSession:
                     break
             if matched:
                 return n - ((reps - 1) * win)
-        # Catch 6+ repeated trailing lines (including numbered Terms & Conditions lists like "17. ...", "18. ...")
+        # 4. Catch 5+ consecutive identical trailing HTML <tr> rows (ignoring incrementing serial number cell)
+        tail_chunk = text[-12000:]
+        tr_matches = list(re.finditer(r"<tr\b[^>]*>.*?</tr\s*>", tail_chunk, re.IGNORECASE | re.DOTALL))
+        if len(tr_matches) >= 5:
+            last5 = tr_matches[-5:]
+
+            def _norm_tr_no_sl(tr_html: str) -> str:
+                cells = [
+                    re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", c)).strip().lower()
+                    for c in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]\s*>", tr_html, re.IGNORECASE | re.DOTALL)
+                ]
+                if len(cells) >= 2 and re.fullmatch(r"\d{1,3}\.?", cells[0]):
+                    cells = cells[1:]
+                return "|".join(cells)
+
+            norm_trs = [_norm_tr_no_sl(m.group(0)) for m in last5]
+            if norm_trs and len(set(norm_trs)) == 1 and (len(norm_trs[0]) >= 6 or norm_trs[0].count("|") >= 3):
+                base_off = n - len(tail_chunk)
+                return base_off + last5[1].start()
+        # 5. Catch 8+ repeated trailing lines (including numbered Terms & Conditions lists like "17. ...", "18. ...")
         raw_tail_lines = [ln.strip() for ln in text[-4000:].splitlines() if ln.strip()]
         if len(raw_tail_lines) >= 8:
             def _norm_loop_ln(s: str) -> str:
@@ -1692,9 +1720,41 @@ def merge_consensus(
     ranked = sorted(candidates, key=math_fitness, reverse=True)
     best = json.loads(json.dumps(ranked[0]))
 
-    s_cands = [(c.get("seller") or {}).get("gstin", "") for c in candidates if is_valid_gstin((c.get("seller") or {}).get("gstin"))]
+    raw_lo_compact = ""
+    for c in candidates:
+        if str(c.get("_source") or "") == "lighton":
+            raw_lo_compact = re.sub(r"[^A-Z0-9]", "", str(c.get("rawOcrText") or "").upper())
+            break
+
+    s_cands = []
+    for c in candidates:
+        sg = str((c.get("seller") or {}).get("gstin") or "").strip().upper()
+        if not is_valid_gstin(sg):
+            continue
+        # Never let a Qwen/AI candidate inject a hallucinated Seller GSTIN (e.g. Metro on Amazon Distributors)
+        # that does not appear anywhere in the LightOnOCR source text (even allowing 2 OCR char typos).
+        src_tag = str(c.get("_source") or "")
+        if src_tag in ("qwen", "text_ai") and len(raw_lo_compact) >= 80:
+            if sg not in raw_lo_compact and sg[2:12] not in raw_lo_compact:
+                # Check if at least 12/15 chars match any 15-char window starting with same state code
+                st2 = sg[:2]
+                near_found = False
+                pos = raw_lo_compact.find(st2)
+                while pos != -1 and pos + 15 <= len(raw_lo_compact):
+                    win15 = raw_lo_compact[pos:pos + 15]
+                    if sum(1 for a, b in zip(sg, win15) if a == b) >= 12:
+                        near_found = True
+                        break
+                    pos = raw_lo_compact.find(st2, pos + 1)
+                if not near_found:
+                    continue
+        s_cands.append(sg)
     if s_cands:
         best["seller"]["gstin"] = Counter(s_cands).most_common(1)[0][0]
+    elif str(best.get("_source") or "") in ("qwen", "text_ai") and len(raw_lo_compact) >= 80:
+        cur_bg = str((best.get("seller") or {}).get("gstin") or "").strip().upper()
+        if is_valid_gstin(cur_bg) and cur_bg not in raw_lo_compact and cur_bg[2:12] not in raw_lo_compact:
+            best["seller"]["gstin"] = ""
     best_seller_name = ((best.get("seller") or {}).get("name") or "").strip()
     if not best_seller_name or not _clean_party_name(best_seller_name):
         for c in candidates:
@@ -1775,6 +1835,22 @@ def merge_consensus(
     dt_votes: Counter = Counter()
     inv_sources: Dict[str, str] = {}
     src_balanced: Dict[str, bool] = {}
+    def _is_bogus_consensus_inv_no(val: str) -> bool:
+        v = str(val or "").strip()
+        if not v:
+            return True
+        if re.fullmatch(r"18[06]0[\s\-]?\d{3}[\s\-]?\d{3,4}", v):
+            return True
+        if re.fullmatch(
+            r"(?:\d{1,2}[./\-\s]+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[./\-\s]+\d{2,4}"
+            r"|\d{1,2}[./\-]\d{1,2}[./\-](?:19|20)\d{2}"
+            r"|(?:19|20)\d{2}[./\-]\d{1,2}[./\-]\d{1,2})",
+            v,
+            re.IGNORECASE,
+        ):
+            return True
+        return False
+
     for c in candidates:
         fit = math_fitness(c)
         w = 2 if fit[0] == 1 else 1
@@ -1783,7 +1859,7 @@ def merge_consensus(
             src_balanced[src] = (fit[0] == 1)
         ino = (c.get("invoiceNumber") or "").strip()
         idt = (c.get("invoiceDate") or "").strip()
-        if ino:
+        if ino and not _is_bogus_consensus_inv_no(ino):
             inv_votes[ino] += w
             if src:
                 inv_sources[src] = ino
@@ -1811,6 +1887,8 @@ def merge_consensus(
             ):
                 chosen_inv = l_inv
         best["invoiceNumber"] = chosen_inv
+    elif _is_bogus_consensus_inv_no(str(best.get("invoiceNumber") or "")):
+        best["invoiceNumber"] = ""
     if dt_votes:
         best["invoiceDate"] = dt_votes.most_common(1)[0][0]
 

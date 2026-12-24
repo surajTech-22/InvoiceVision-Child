@@ -39,6 +39,11 @@ def _utc_now() -> str:
 
 def _norm_name_tokens(name: str) -> str:
     cleaned = re.sub(r"[^A-Z0-9\s]", " ", (name or "").upper())
+    cleaned = re.sub(
+        r"^(?:REGISTERED\s+NAME|SUPPLIER\s+NAME|SELLER\s+NAME|PARTY\s+NAME|NAME\s+OF\s+SUPPLIER|COMPANY\s+NAME)\s+",
+        "",
+        re.sub(r"\s+", " ", cleaned).strip(),
+    )
     return re.sub(r"\s+", " ", cleaned).strip()
 
 

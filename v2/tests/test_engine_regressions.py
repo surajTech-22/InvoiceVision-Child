@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.41")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.42")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4673,7 +4673,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.41")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.42")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4830,7 +4830,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.41")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.42")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5290,7 +5290,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.41")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.42")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5413,7 +5413,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.41")
+                self.assertEqual(health["workerVersion"], "2.10.42")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5614,7 +5614,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.41")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.42")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -7645,7 +7645,7 @@ Invoice NO: E87029
         bm_src = (v2_root / "engine" / "batch_manager.py").read_text(encoding="utf-8")
         ew_src = (v2_root / "engine" / "extract_worker.py").read_text(encoding="utf-8")
         orch_src = (v2_root / "src" / "InvoiceVisionChild.Core" / "InvoiceExtractionOrchestrator.cs").read_text(encoding="utf-8")
-        self.assertIn("max_tokens=3072", bm_src)
+        self.assertIn("3072", bm_src)
         self.assertIn('trace["qwenPassUsed"] = True', bm_src)
         self.assertIn('trace_pl.get("qwenPassUsed") and table_clean', ew_src)
         self.assertIn('"--client-name"', ew_src)
@@ -7821,6 +7821,120 @@ Invoice NO: E87029
         v2_root = Path(__file__).resolve().parents[1]
         bm_src = (v2_root / "engine" / "batch_manager.py").read_text(encoding="utf-8")
         self.assertNotIn("max_tokens=4096", bm_src)
+
+    def test_v21042_unlimited_gpu_loop_guard_band_splice_and_amazon_metro_fixes(self):
+        """v2.10.42: Unlimited GPU natural EOS (max_tokens=None) + HTML-row repetition loop safeguard,
+        per-page truncated table continuation splicing, Amazon merged-header/spaced-GSTIN parsing,
+        and Metro phone-number/Total-Tax-Value/hallucinated-Qwen-GSTIN guards."""
+        import batch_manager as bm
+        import hybrid_merger as hm
+
+        # 1. Unlimited GPU max_tokens=None (no artificial cap sent to GPU!) + stronger HTML repetition-loop guard
+        with tempfile.TemporaryDirectory() as td:
+            mgr = bm.ManagerAgent.__new__(bm.ManagerAgent)
+            mgr.cache_dir = Path(td)
+            mgr.llama_parallel = 1
+            mgr._last_ocr_parallel_slots = 1
+            mgr._remote_ocr_lock = __import__("threading").Lock()
+            mgr._remote_ocr_cond = __import__("threading").Condition(mgr._remote_ocr_lock)
+            mgr._remote_ocr_active = 0
+            mgr._remote_ocr_active_by_url = {}
+            seen_max_tokens = []
+
+            class _FakeGpu:
+                _is_remote_gpu_session = True
+                _remote_ocr_slots = 2
+                _remote_gpu_url = "http://192.168.1.11:8081"
+                _remote_gpu_cfg = {"url": "http://192.168.1.11:8081", "health": {"ocrParallelSlots": 2}}
+
+                def chat_image_stream(self, data_url, prompt, max_tokens=None, timeout_s=None, **kw):
+                    seen_max_tokens.append(max_tokens)
+                    return {"text": "<table><tr><td>OK</td></tr></table>", "finish_reason": "stop", "truncated": False}
+
+            mgr._ensure_ocr_session = lambda log_dir, exclude_urls=None: _FakeGpu()
+            res, route = mgr._run_ocr_stream_with_gpu_takeover(
+                Path(td) / "logs", "data:image/png;base64,AA==", "Extract", max_tokens=None, timeout_s=300
+            )
+            self.assertEqual(route, "remote_gpu")
+            self.assertEqual(seen_max_tokens, [None])
+
+        # HTML <tr> repeated-row loop guard (ignoring incrementing SL# 15..20)
+        pad = "<table><tr><th>SL</th><th>Item</th><th>Taxable</th></tr>" + ("<!-- pad -->" * 70)
+        loop_rows = "".join(
+            f"<tr><td>{i}</td><td>SAME STUCK ITEM</td><td>100.00</td><td>5</td><td>2.50</td><td>2.50</td></tr>"
+            for i in range(15, 21)
+        )
+        trim_idx = hm.LlamaServerSession._detect_repetition_loop(pad + loop_rows)
+        self.assertIsNotNone(trim_idx)
+        self.assertLess(trim_idx, len(pad + loop_rows))
+        # Empty <td> runaway guard
+        empty_run = pad + ("<td></td>" * 35)
+        self.assertIsNotNone(hm.LlamaServerSession._detect_repetition_loop(empty_run))
+
+        # 2. Truncated-page band splicing (23-row Nandi Marketing Page 1 + bottom continuation band)
+        self.assertTrue(bm.ManagerAgent._is_hallucinated_band_output("The total amount is $2,000.00. Note: The above table is a simplified representation."))
+        p1_trunc = (
+            "<table><tr><th>SL</th><th>HSN</th><th>Product</th><th>Taxable</th><th>Total</th></tr>"
+            "<tr><td>14</td><td>09023020</td><td>ITEM 14</td><td>257.14</td><td>270.00</td></tr>"
+            "<tr><td>15</td><td>09023020</td><td>RL NC B"
+        )
+        band_cont = (
+            "<table>"
+            "<tr><td>14</td><td>09023020</td><td>ITEM 14</td><td>257.14</td><td>270.00</td></tr>"
+            "<tr><td>15</td><td>09023020</td><td>RL NC B 250G</td><td>308.57</td><td>324.00</td></tr>"
+            "<tr><td>16</td><td>19019090</td><td>STD HLX</td><td>3112.02</td><td>3267.62</td></tr>"
+            "<tr><td>Total</td><td></td><td></td><td>22946.26</td><td>24422.70</td></tr>"
+            "</table>"
+        )
+        stitched = bm.ManagerAgent._splice_truncated_page_band(p1_trunc, band_cont)
+        self.assertEqual(stitched.count("ITEM 14"), 1)
+        self.assertIn("RL NC B 250G", stitched)
+        self.assertIn("STD HLX", stitched)
+        self.assertIn("</table>", stitched)
+
+        # 3. Spaced <br>-split GSTIN ("GSTN\n29AAFC A9197E1Z9") + Amazon shifted "UPC MRP" table (ABTMK-26-1042438)
+        self.assertIn("29AAFCA9197E1Z9", gst_parser.find_gstins_in_text("GSTN\n29AAFC A9197E1Z9"))
+        amz_raw = """
+        <table>
+          <tr><td>REGISTERED NAME: AMAZON DISTRIBUTORS Pvt LTD.</td><td>INVOICE NO. ABTMK-26-1042438</td><td>Invoice Date: 11-Dec-2026</td></tr>
+          <tr><td>GSTN<br>29AAFC A9197E1Z9</td><td>Customer GSTN: 29ABZPB5530G1ZE</td><td></td></tr>
+        </table>
+        <table>
+          <tr><th>Sl</th><th>PCode</th><th>Item Description</th><th>HSN</th><th>UPC MRP</th><th>Cs</th><th>Pcs</th><th>Pc Price</th><th>Gross Amt</th><th>SCH Amt</th><th>Disc %</th><th>Disc Amt</th><th>Taxable Amt</th><th>GST %</th><th>CGST/ CGST Amt</th><th>TCS Amt</th><th>Net Amt</th></tr>
+          <tr><td>1</td><td>83936766</td><td>VCD 70+5 worth 0 off</td><td>30049011</td><td>32</td><td>140.00</td><td>0</td><td>12</td><td>111.27</td><td>1335.24</td><td>120.17</td><td>3.00</td><td>36.45</td><td>1178.62</td><td>5.00</td><td>29.47</td><td>29.47</td></tr>
+          <tr><td>2</td><td>83943964</td><td>Tide JR 970g H</td><td>34025000</td><td>1</td><td>3360.00</td><td>1</td><td>0</td><td>2492.08</td><td>2492.08</td><td>112.14</td><td>1.00</td><td>23.80</td><td>2356.14</td><td>18.00</td><td>212.05</td><td>212.05</td></tr>
+        </table>
+        Net Payable: 4017.80
+        """
+        amz = gst_parser.parse_document_text_to_canonical(amz_raw, known_client_gstin="29ABZPB5530G1ZE")
+        self.assertEqual(amz["seller"]["gstin"], "29AAFCA9197E1Z9")
+        self.assertEqual(len(amz["rows"]), 2)
+        self.assertAlmostEqual(amz["rows"][0]["taxable"], 1178.62, places=2)
+        self.assertAlmostEqual(amz["rows"][0]["cgst"], 29.47, places=2)
+        self.assertAlmostEqual(amz["rows"][1]["taxable"], 2356.14, places=2)
+        self.assertAlmostEqual(amz["rows"][1]["cgst"], 212.05, places=2)
+        self.assertTrue(amz["_audit"]["fully_balanced"])
+
+        # 4. Metro toll-free phone number + pure date rejected as invoiceNumber, Total Tax Value guard, & Qwen GSTIN guard
+        merged = hm.merge_consensus([
+            {"_source": "lighton", "rawOcrText": "AMAZON DISTRIBUTORS GSTN 29AAFCA9197E1Z9 " * 5, "seller": {"name": "AMAZON DISTRIBUTORS", "gstin": ""}, "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"}, "invoiceNumber": "", "invoiceDate": "2026-11-16", "rows": [], "taxableTotal": 100.0, "cgstTotal": 2.5, "sgstTotal": 2.5, "invoiceTotal": 105.0},
+            {"_source": "qwen", "seller": {"name": "Metro", "gstin": "29AACCM4684P1ZN"}, "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"}, "invoiceNumber": "1860 266 2010", "invoiceDate": "2026-11-16", "rows": [], "taxableTotal": 100.0, "cgstTotal": 2.5, "sgstTotal": 2.5, "invoiceTotal": 105.0},
+        ])
+        self.assertNotEqual(merged["seller"]["gstin"], "29AACCM4684P1ZN")
+        self.assertEqual(merged["invoiceNumber"], "")
+        metro_norm = gst_parser.normalize_canonical_dict({
+            "seller": {"name": "Metro", "gstin": "29AACCM4684P1ZN"},
+            "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "29M3100002640701",
+            "invoiceDate": "2026-08-13",
+            "taxableTotal": 24649.23,
+            "cgstTotal": 1069.65,
+            "sgstTotal": 1069.65,
+            "igstTotal": 0.0,
+            "invoiceTotal": 2139.30,
+            "rows": [],
+        })
+        self.assertAlmostEqual(metro_norm["invoiceTotal"], 26788.53, places=2)
 
 
 if __name__ == "__main__":

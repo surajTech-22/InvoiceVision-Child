@@ -620,6 +620,115 @@ class ManagerAgent:
         return self.ocr_cache_dir / f"{img_sha}.json"
 
     @staticmethod
+    def _is_hallucinated_band_output(txt: str) -> bool:
+        """Reject boilerplate / fake USD example hallucinations emitted when LightOnOCR reads a mostly-blank crop."""
+        low = str(txt or "").lower()
+        if not low.strip():
+            return True
+        if any(
+            k in low
+            for k in (
+                "simplified representation",
+                "actual invoice may contain",
+                "not captured in this example",
+                "not captured here",
+                "based on the visible text and structure",
+            )
+        ):
+            return True
+        if "$1,000.00" in low or "$2,000.00" in low:
+            return True
+        return False
+
+    @staticmethod
+    def _splice_truncated_page_band(base_page_text: str, band_text: str) -> str:
+        """Merge a bottom-half continuation crop directly into a truncated HTML table without duplicating rows."""
+        base = str(base_page_text or "")
+        band = str(band_text or "").strip()
+        if not band or ManagerAgent._is_hallucinated_band_output(band):
+            return base
+        # Strip any dangling incomplete tag at tail of band
+        clean_band = re.sub(r"<(?:/?t[rdh]|/?tbody|/?thead|/?table)[^>]*$", "", band, flags=re.IGNORECASE).strip()
+        if clean_band.lower().count("<table") > clean_band.lower().count("</table>"):
+            clean_band += "</table>"
+
+        has_unclosed = base.lower().count("<table") > base.lower().count("</table>")
+        if not has_unclosed:
+            return base + "\n\n" + clean_band
+
+        # Drop partial incomplete final <tr>... fragment after the last complete </tr>
+        last_tr_end = base.lower().rfind("</tr>")
+        if last_tr_end != -1:
+            base_clean = base[: last_tr_end + 5]
+        else:
+            base_clean = base
+
+        def _row_cells(tr_html: str) -> List[str]:
+            return [
+                re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", c)).strip()
+                for c in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]\s*>", tr_html, re.IGNORECASE | re.DOTALL)
+            ]
+
+        def _extract_sl(cells: List[str]) -> Optional[int]:
+            for c in cells[:2]:
+                if re.fullmatch(r"\d{1,3}", c):
+                    v = int(c)
+                    if 1 <= v <= 200:
+                        return v
+            return None
+
+        base_trs = re.findall(r"<tr\b[^>]*>.*?</tr\s*>", base_clean, re.IGNORECASE | re.DOTALL)
+        last_sl = 0
+        seen_sigs: set[str] = set()
+        for tr in base_trs:
+            cells = _row_cells(tr)
+            sl = _extract_sl(cells)
+            if sl is not None and sl > last_sl:
+                last_sl = sl
+            if len(cells) >= 4:
+                nums = [c for c in cells[-5:] if re.search(r"\d+\.\d{2}", c)]
+                if nums:
+                    seen_sigs.add("|".join(nums[-3:]))
+
+        # Find the first table in clean_band that carries continuation item rows (and keep any trailing text/tables)
+        tbl_m = re.search(r"<table\b[^>]*>.*?</table\s*>", clean_band, re.IGNORECASE | re.DOTALL)
+        if not tbl_m:
+            return base_clean + "\n</tbody></table>\n\n" + clean_band
+
+        band_tbl = tbl_m.group(0)
+        band_after = clean_band[tbl_m.end():].strip()
+        band_trs = re.findall(r"<tr\b[^>]*>.*?</tr\s*>", band_tbl, re.IGNORECASE | re.DOTALL)
+        new_trs: List[str] = []
+        for tr in band_trs:
+            cells = _row_cells(tr)
+            joined_low = " ".join(cells).lower()
+            # Skip repeated header rows
+            if "<th" in tr.lower() or ("hsn" in joined_low and ("product" in joined_low or "description" in joined_low or "taxable" in joined_low)):
+                continue
+            sl = _extract_sl(cells)
+            is_summary_row = any(k in joined_low for k in ("total", "adjustment", "sub total", "subtotal", "round off", "net payable"))
+            if not is_summary_row:
+                if sl is not None and last_sl > 0 and sl <= last_sl:
+                    continue
+                nums = [c for c in cells[-5:] if re.search(r"\d+\.\d{2}", c)]
+                sig = "|".join(nums[-3:]) if nums else ""
+                if sig and sig in seen_sigs:
+                    continue
+                if sl is not None and sl > last_sl:
+                    last_sl = sl
+                if sig:
+                    seen_sigs.add(sig)
+            new_trs.append(tr)
+
+        stitched = base_clean
+        if new_trs:
+            stitched = stitched + "\n" + "\n".join(new_trs)
+        stitched = stitched + "\n</tbody></table>"
+        if band_after:
+            stitched = stitched + "\n\n" + band_after
+        return stitched
+
+    @staticmethod
     def _has_unclosed_html_table(text: str) -> bool:
         s = str(text or "")
         if not s:
@@ -1305,18 +1414,20 @@ class ManagerAgent:
         data_url: str,
         prompt: str,
         *,
-        max_tokens: int = 3072,
+        max_tokens: Optional[int] = None,
         timeout_s: int = 300,
         extra_kwargs: Optional[Dict[str, Any]] = None,
         update_parallel_slots: bool = False,
         preempt_interval_s: float = 6.0,
     ) -> Tuple[Dict[str, Any], str]:
-        """Run LightOnOCR via Remote GPU (with multi-GPU failover) or local CPU with:
+        """Run LightOnOCR via Remote GPU (unlimited natural EOS + repetition-loop safeguard, NO artificial max_tokens cap)
+        or local CPU fallback with:
         1) Slot-entry GPU re-check (so Page 2 / queued pages never stay bound to stale local CPU),
         2) Mid-stream Remote GPU takeover (aborts slow local CPU grind within ~6s if a LAN GPU comes online),
-        3) Consistent 3072-token cap on local CPU fallback too (v2.10.41)."""
+        3) Local CPU fallback safety cap at 3072 tokens (v2.10.42)."""
         kw = dict(extra_kwargs or {})
-        eff_max_tokens = min(3072, max(128, int(max_tokens or 3072)))
+        gpu_max_tokens: Optional[int] = int(max_tokens) if (max_tokens is not None and int(max_tokens) > 0) else None
+        local_max_tokens: int = min(3072, max(128, int(max_tokens))) if (max_tokens is not None and int(max_tokens) > 0) else 3072
         eff_timeout_s = max(60, int(timeout_s or 300))
         route_override: Optional[str] = None
         max_handoffs = 2
@@ -1335,7 +1446,7 @@ class ManagerAgent:
                     return srv_local.chat_image_stream(
                         data_url,
                         prompt,
-                        max_tokens=eff_max_tokens,
+                        max_tokens=local_max_tokens,
                         timeout_s=min(360, eff_timeout_s),
                         preempt_check=_gpu_online_now,
                         preempt_interval_s=preempt_interval_s,
@@ -1347,7 +1458,7 @@ class ManagerAgent:
             return srv_local.chat_image_stream(
                 data_url,
                 prompt,
-                max_tokens=eff_max_tokens,
+                max_tokens=local_max_tokens,
                 timeout_s=min(360, eff_timeout_s),
                 **local_kw,
             )
@@ -1374,7 +1485,7 @@ class ManagerAgent:
                             res = cur_srv.chat_image_stream(
                                 data_url,
                                 prompt,
-                                max_tokens=eff_max_tokens,
+                                max_tokens=gpu_max_tokens,
                                 timeout_s=eff_timeout_s,
                                 **kw,
                             )
@@ -1469,7 +1580,7 @@ class ManagerAgent:
             log_dir,
             img_to_data_url(str(p2_img)),
             eff_prompt,
-            max_tokens=3072,
+            max_tokens=None,
             timeout_s=300,
             extra_kwargs=extra_kwargs,
             update_parallel_slots=True,
@@ -1495,7 +1606,7 @@ class ManagerAgent:
         work_dir: Path,
         top_ratio: float = 0.48,
         bottom_ratio: float = 1.0,
-        max_tokens: int = 1200,
+        max_tokens: Optional[int] = None,
         prompt: Optional[str] = None,
         child_name: str = "visual_ocr_band_child",
     ) -> Tuple[str, str]:
@@ -2049,12 +2160,27 @@ class ManagerAgent:
                 and _c_tot > 0.0
                 and 0.04 <= abs(_c_tot - _c_exp) <= 0.99
             )
+            # Detect EXACT truncated page indices (e.g. Page 1 of a 2-page 23-row Nandi Marketing invoice
+            # where Page 1 truncated mid-table while Page 2 is only a short tax summary!).
+            fin_list = list(pkt.get("finish_reasons") or [])
+            trunc_page_indices: List[int] = []
+            for pi, pt in enumerate(ctx.page_texts or []):
+                fr_p = str(fin_list[pi] if pi < len(fin_list) else "").lower()
+                if (
+                    fr_p in ("length", "repetition_loop", "wall_timeout")
+                    or "repetition_loop" in fr_p
+                    or self._has_unclosed_html_table(pt or "")
+                ):
+                    trunc_page_indices.append(pi)
+            has_any_trunc_page = bool(trunc_page_indices)
+
             if (
                 not audit.get("fully_balanced")
                 and not is_page1_cont
                 and (
                     is_trunc
                     or has_rep_loop
+                    or has_any_trunc_page
                     or audit.get("truncated")
                     or "printed grand total" in issues_low
                     or "truncated mid-table" in issues_low
@@ -2062,168 +2188,199 @@ class ManagerAgent:
                     or _missing_ro_gap
                 )
                 and pkt.get("p2_paths")
-                and (not pkt.get("cache_hit") or has_rep_loop or "printed grand total" in issues_low or _missing_ro_gap)
+                and (not pkt.get("cache_hit") or has_rep_loop or has_any_trunc_page or "printed grand total" in issues_low or _missing_ro_gap)
             ):
-                target_img = Path(pkt["p2_paths"][-1])
-                if (is_trunc or has_rep_loop) and len(ctx.canonical.get("rows") or []) <= 1:
-                    recovered_parts = [
-                        self.repair_vertical_band(
+                p2_list = [Path(p) for p in (pkt.get("p2_paths") or [])]
+                if trunc_page_indices and len(p2_list) > 1:
+                    # Multi-page truncated recovery: recover the bottom continuation section of EACH truncated page
+                    # (e.g. Page 1 rows 16..23 of a 2-page Nandi Marketing invoice where Page 2 is only tax summary!)
+                    for pi in trunc_page_indices:
+                        if pi >= len(p2_list) or pi >= len(ctx.page_texts):
+                            continue
+                        t_img = p2_list[pi]
+                        cont_txt, _cont_fr = self.repair_vertical_band_with_meta(
                             job.invoice_id,
-                            target_img,
+                            t_img,
                             Path(job.work_dir),
-                            top_ratio=0.20,
-                            bottom_ratio=0.72,
-                            max_tokens=2200,
-                            prompt="Extract all item rows and table columns accurately from this invoice table section.",
-                            child_name="visual_ocr_items_band_child",
-                        ),
-                        self.repair_vertical_band(
-                            job.invoice_id,
-                            target_img,
-                            Path(job.work_dir),
-                            top_ratio=0.56,
+                            top_ratio=0.45,
                             bottom_ratio=1.00,
-                            max_tokens=1800,
-                            prompt="Extract the remaining item rows, Gross/GST Totals, tax summary, grand total, and page number from this invoice bottom section.",
-                            child_name="visual_ocr_footer_band_child",
-                        ),
-                    ]
+                            max_tokens=None,
+                            prompt="Extract ALL remaining item rows, adjustments, subtotal/total rows, tax summary, and grand total from this lower half of the invoice accurately in HTML.",
+                            child_name=f"visual_ocr_continuation_band_p{pi + 1}",
+                        )
+                        if not self._is_hallucinated_band_output(cont_txt):
+                            ctx.page_texts[pi] = self._splice_truncated_page_band(ctx.page_texts[pi], cont_txt)
+                        else:
+                            ctx.page_texts[pi] = self._close_dangling_html_tables(ctx.page_texts[pi] or "")
+                    ctx.raw_ocr_text = "\n\n<!-- PAGE BREAK -->\n\n".join(ctx.page_texts)
                 else:
-                    # v2.10.35: Cap footer crops at 900/700 tokens (footers are ~150-300 tokens; 1800 allowed
-                    # runaway repetition loops to burn 179s + 90s = 269s on a single bill).
-                    ft_txt, ft_fr = self.repair_footer_strip_with_meta(
-                        job.invoice_id,
-                        target_img,
-                        Path(job.work_dir),
-                        max_tokens=900,
-                    )
-                    ft_low = ft_txt.lower()
-                    _ft_s = ft_txt.strip()
-                    _ft_trunc_tag = bool(_ft_s.endswith("<") or ft_low.count("<table") > ft_low.count("</table>"))
-                    _has_vis_qwen_fb = bool(
-                        (job.qwen_mmproj or self.qwen_mmproj) is not None
-                        and Path(str(job.qwen_mmproj or self.qwen_mmproj)).is_file()
-                    )
-                    _need_bottom_retry = (
-                        "repetition_loop" in ft_fr.lower()
-                        or len(_ft_s) < 40
-                        or (_ft_trunc_tag and not (_has_vis_qwen_fb and ft_fr.lower() == "length"))
-                        or (
-                            not (_has_vis_qwen_fb and ft_fr.lower() == "length")
-                            and not any(
-                                k in ft_low
-                                for k in (
-                                    "net amount payable",
-                                    "net payable",
-                                    "grand total",
-                                    "round off",
-                                    "rounding",
-                                    "gross / gst",
-                                    "amount in words",
-                                    "invoice value",
-                                    "bill amount",
-                                    "taxable",
-                                    "cgst",
-                                    "sgst",
-                                    "igst",
+                    target_img = p2_list[-1]
+                    if (is_trunc or has_rep_loop) and len(ctx.canonical.get("rows") or []) <= 1:
+                        recovered_parts = [
+                            self.repair_vertical_band(
+                                job.invoice_id,
+                                target_img,
+                                Path(job.work_dir),
+                                top_ratio=0.20,
+                                bottom_ratio=0.72,
+                                max_tokens=None,
+                                prompt="Extract all item rows and table columns accurately from this invoice table section.",
+                                child_name="visual_ocr_items_band_child",
+                            ),
+                            self.repair_vertical_band(
+                                job.invoice_id,
+                                target_img,
+                                Path(job.work_dir),
+                                top_ratio=0.56,
+                                bottom_ratio=1.00,
+                                max_tokens=None,
+                                prompt="Extract the remaining item rows, Gross/GST Totals, tax summary, grand total, and page number from this invoice bottom section.",
+                                child_name="visual_ocr_footer_band_child",
+                            ),
+                        ]
+                    else:
+                        ft_txt, ft_fr = self.repair_footer_strip_with_meta(
+                            job.invoice_id,
+                            target_img,
+                            Path(job.work_dir),
+                            max_tokens=None,
+                        )
+                        if self._is_hallucinated_band_output(ft_txt):
+                            ft_txt = ""
+                        ft_low = ft_txt.lower()
+                        _ft_s = ft_txt.strip()
+                        _ft_trunc_tag = bool(_ft_s.endswith("<") or ft_low.count("<table") > ft_low.count("</table>"))
+                        _has_vis_qwen_fb = bool(
+                            (job.qwen_mmproj or self.qwen_mmproj) is not None
+                            and Path(str(job.qwen_mmproj or self.qwen_mmproj)).is_file()
+                        )
+                        _need_bottom_retry = (
+                            "repetition_loop" in ft_fr.lower()
+                            or len(_ft_s) < 40
+                            or (_ft_trunc_tag and not (_has_vis_qwen_fb and ft_fr.lower() == "length"))
+                            or (
+                                not (_has_vis_qwen_fb and ft_fr.lower() == "length")
+                                and not any(
+                                    k in ft_low
+                                    for k in (
+                                        "net amount payable",
+                                        "net payable",
+                                        "grand total",
+                                        "round off",
+                                        "rounding",
+                                        "gross / gst",
+                                        "amount in words",
+                                        "invoice value",
+                                        "bill amount",
+                                        "taxable",
+                                        "cgst",
+                                        "sgst",
+                                        "igst",
+                                    )
                                 )
                             )
                         )
-                    )
-                    if _need_bottom_retry:
-                        bot_txt, _ = self.repair_vertical_band_with_meta(
-                            job.invoice_id,
-                            target_img,
-                            Path(job.work_dir),
-                            top_ratio=0.64,
-                            bottom_ratio=1.00,
-                            max_tokens=700,
-                            prompt="Extract ONLY the tax summary, Gross/GST totals, Scheme Discount, Round Off, Net Amount Payable, and Amount in Words from this invoice bottom section.",
-                            child_name="visual_ocr_footer_bottom_child",
-                        )
-                        if "repetition_loop" in ft_fr.lower() or not ft_txt.strip():
-                            recovered_parts = [bot_txt] if bot_txt.strip() else ([ft_txt] if ft_txt.strip() else [])
-                        else:
-                            recovered_parts = [ft_txt, bot_txt] if bot_txt.strip() else [ft_txt]
-                    else:
-                        recovered_parts = [ft_txt]
-
-                cleaned_parts: List[str] = []
-                for part_txt in recovered_parts:
-                    if not str(part_txt or "").strip():
-                        continue
-                    clean_ft = re.sub(r"<(?:/?t[rdh]|/?tbody|/?thead|/?table)[^>]*$", "", part_txt.strip(), flags=re.IGNORECASE).strip()
-                    if clean_ft.lower().count("<table") > clean_ft.lower().count("</table>"):
-                        clean_ft += "</table>"
-                    cleaned_parts.append(clean_ft)
-
-                if cleaned_parts:
-                    base_txt = ctx.raw_ocr_text or ""
-                    if base_txt.lower().count("<table") > base_txt.lower().count("</table>"):
-                        base_txt += "</table>\n\n"
-                    joined_recovery = "\n\n".join(cleaned_parts)
-                    # On non-truncated bills, drop any duplicate item table re-read by the footer crop
-                    # so only footer summary totals/tax summary/words append.
-                    if not (is_trunc or has_rep_loop) and "<table" in base_txt.lower():
-                        def _strip_dup_item_tbl(m_tbl: re.Match[str]) -> str:
-                            tbl_html = m_tbl.group(0)
-                            low_t = tbl_html.lower()
-                            is_item = bool(re.search(r"\b(?:item\s*name|description\s*of\s*goods|net\s*price|mrp|sr\.?\s*no|qty)\b", low_t))
-                            is_tax_sum = bool(re.search(r"\b(?:tax\s*summary|hsn\s*(?:code)?/sac)\b", low_t))
-                            return "" if (is_item and not is_tax_sum) else tbl_html
-                        joined_recovery = re.sub(r"<table\b[^>]*>.*?</table>", _strip_dup_item_tbl, joined_recovery, flags=re.IGNORECASE | re.DOTALL).strip()
-                    if joined_recovery:
-                        ctx.raw_ocr_text = base_txt + "\n\n" + joined_recovery
-                        if ctx.page_texts:
-                            ctx.page_texts[-1] = self._close_dangling_html_tables(ctx.page_texts[-1] or "") + "\n\n" + joined_recovery
-                    pkt["ocr_truncated"] = False
-                    is_trunc = False
-                    initialize_base_parse(ctx)
-                    self._run_category_wave(ctx, categories)
-                    ctx.canonical = normalize_canonical_dict(
-                        ctx.canonical,
-                        ctx.raw_ocr_text,
-                        qr_einv,
-                        qr_upi_meta=qr_upi,
-                        known_client_gstin=job.client_gstin,
-                        direction_hint=job.direction,
-                        known_client_name=job.client_name,
-                        memory_db=str(job.memory_db or ""),
-                    )
-                    audit, audit_children = run_parallel_category_audits(
-                        ctx.canonical,
-                        categories,
-                        pool=self._audit_pool,
-                        bus=self.bus,
-                        invoice_id=job.invoice_id,
-                        pass_no=ctx.pass_no,
-                        qr_einvoice=qr_einv,
-                        truncated=False,
-                    )
-                    issues_low = " ".join(audit.get("blocking_issues") or []).lower()
-                    raw_low = (ctx.raw_ocr_text or "").lower()
-                    page_shas = list(pkt.get("page_shas") or [])
-                    if (
-                        len(page_shas) == 1
-                        and len(ctx.page_texts) == 1
-                        and str(ctx.page_texts[0] or "").strip()
-                        and not self._has_unclosed_html_table(ctx.page_texts[0])
-                        and len(ctx.canonical.get("rows") or []) >= 1
-                        and float(ctx.canonical.get("invoiceTotal") or 0.0) > 0.0
-                        and bool(audit.get("fully_balanced"))
-                    ):
-                        try:
-                            _ori_rec0 = str(((pkt.get("prep_records") or [{}])[0] or {}).get("ori_label") or "")
-                            self._write_ocr_cache(
-                                page_shas[0],
-                                ctx.page_texts[0],
-                                "band_recovered",
-                                False,
-                                verified_balanced=True,
-                                ori_label=_ori_rec0,
+                        if _need_bottom_retry:
+                            bot_txt, _ = self.repair_vertical_band_with_meta(
+                                job.invoice_id,
+                                target_img,
+                                Path(job.work_dir),
+                                top_ratio=0.64,
+                                bottom_ratio=1.00,
+                                max_tokens=None,
+                                prompt="Extract ONLY the tax summary, Gross/GST totals, Scheme Discount, Round Off, Net Amount Payable, and Amount in Words from this invoice bottom section.",
+                                child_name="visual_ocr_footer_bottom_child",
                             )
-                        except Exception:
-                            pass
+                            if self._is_hallucinated_band_output(bot_txt):
+                                bot_txt = ""
+                            if "repetition_loop" in ft_fr.lower() or not ft_txt.strip():
+                                recovered_parts = [bot_txt] if bot_txt.strip() else ([ft_txt] if ft_txt.strip() else [])
+                            else:
+                                recovered_parts = [ft_txt, bot_txt] if bot_txt.strip() else [ft_txt]
+                        else:
+                            recovered_parts = [ft_txt]
+
+                    cleaned_parts: List[str] = []
+                    for part_txt in recovered_parts:
+                        if not str(part_txt or "").strip() or self._is_hallucinated_band_output(part_txt):
+                            continue
+                        clean_ft = re.sub(r"<(?:/?t[rdh]|/?tbody|/?thead|/?table)[^>]*$", "", part_txt.strip(), flags=re.IGNORECASE).strip()
+                        if clean_ft.lower().count("<table") > clean_ft.lower().count("</table>"):
+                            clean_ft += "</table>"
+                        cleaned_parts.append(clean_ft)
+
+                    if cleaned_parts:
+                        if (is_trunc or has_rep_loop or has_any_trunc_page) and ctx.page_texts and self._has_unclosed_html_table(ctx.page_texts[-1] or ""):
+                            for cp_txt in cleaned_parts:
+                                ctx.page_texts[-1] = self._splice_truncated_page_band(ctx.page_texts[-1], cp_txt)
+                            ctx.raw_ocr_text = "\n\n<!-- PAGE BREAK -->\n\n".join(ctx.page_texts)
+                        else:
+                            base_txt = ctx.raw_ocr_text or ""
+                            if base_txt.lower().count("<table") > base_txt.lower().count("</table>"):
+                                base_txt += "</table>\n\n"
+                            joined_recovery = "\n\n".join(cleaned_parts)
+                            # On non-truncated bills, drop any duplicate item table re-read by the footer crop
+                            # so only footer summary totals/tax summary/words append.
+                            if not (is_trunc or has_rep_loop) and "<table" in base_txt.lower():
+                                def _strip_dup_item_tbl(m_tbl: re.Match[str]) -> str:
+                                    tbl_html = m_tbl.group(0)
+                                    low_t = tbl_html.lower()
+                                    is_item = bool(re.search(r"\b(?:item\s*name|description\s*of\s*goods|net\s*price|mrp|sr\.?\s*no|qty)\b", low_t))
+                                    is_tax_sum = bool(re.search(r"\b(?:tax\s*summary|hsn\s*(?:code)?/sac)\b", low_t))
+                                    return "" if (is_item and not is_tax_sum) else tbl_html
+                                joined_recovery = re.sub(r"<table\b[^>]*>.*?</table>", _strip_dup_item_tbl, joined_recovery, flags=re.IGNORECASE | re.DOTALL).strip()
+                            if joined_recovery:
+                                ctx.raw_ocr_text = base_txt + "\n\n" + joined_recovery
+                                if ctx.page_texts:
+                                    ctx.page_texts[-1] = self._close_dangling_html_tables(ctx.page_texts[-1] or "") + "\n\n" + joined_recovery
+                pkt["ocr_truncated"] = False
+                is_trunc = False
+                initialize_base_parse(ctx)
+                self._run_category_wave(ctx, categories)
+                ctx.canonical = normalize_canonical_dict(
+                    ctx.canonical,
+                    ctx.raw_ocr_text,
+                    qr_einv,
+                    qr_upi_meta=qr_upi,
+                    known_client_gstin=job.client_gstin,
+                    direction_hint=job.direction,
+                    known_client_name=job.client_name,
+                    memory_db=str(job.memory_db or ""),
+                )
+                audit, audit_children = run_parallel_category_audits(
+                    ctx.canonical,
+                    categories,
+                    pool=self._audit_pool,
+                    bus=self.bus,
+                    invoice_id=job.invoice_id,
+                    pass_no=ctx.pass_no,
+                    qr_einvoice=qr_einv,
+                    truncated=False,
+                )
+                issues_low = " ".join(audit.get("blocking_issues") or []).lower()
+                raw_low = (ctx.raw_ocr_text or "").lower()
+                page_shas = list(pkt.get("page_shas") or [])
+                if (
+                    len(page_shas) == 1
+                    and len(ctx.page_texts) == 1
+                    and str(ctx.page_texts[0] or "").strip()
+                    and not self._has_unclosed_html_table(ctx.page_texts[0])
+                    and len(ctx.canonical.get("rows") or []) >= 1
+                    and float(ctx.canonical.get("invoiceTotal") or 0.0) > 0.0
+                    and bool(audit.get("fully_balanced"))
+                ):
+                    try:
+                        _ori_rec0 = str(((pkt.get("prep_records") or [{}])[0] or {}).get("ori_label") or "")
+                        self._write_ocr_cache(
+                            page_shas[0],
+                            ctx.page_texts[0],
+                            "band_recovered",
+                            False,
+                            verified_balanced=True,
+                            ori_label=_ori_rec0,
+                        )
+                    except Exception:
+                        pass
 
             # Verify whole-rupee Net Payable box via bottom 28% strip if Amount-in-Words is exact whole rupees
             # while extracted invoiceTotal kept paise and no explicit Round Off line was detected.
