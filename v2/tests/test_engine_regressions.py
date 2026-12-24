@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.40")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.41")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4673,7 +4673,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.40")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.41")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4830,7 +4830,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.40")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.41")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5290,7 +5290,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.40")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.41")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5413,7 +5413,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.40")
+                self.assertEqual(health["workerVersion"], "2.10.41")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5614,7 +5614,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.40")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.41")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -7650,6 +7650,177 @@ Invoice NO: E87029
         self.assertIn('trace_pl.get("qwenPassUsed") and table_clean', ew_src)
         self.assertIn('"--client-name"', ew_src)
         self.assertIn('"--client-name"', orch_src)
+
+    def test_v21041_midstream_gpu_takeover_slot_recheck_and_local_3072_cap(self):
+        """v2.10.41: Local CPU fallback must preempt mid-stream when a Remote GPU comes online,
+        re-check GPU inside _lighton_inference_slot for queued pages, and cap local CPU at 3072 tokens."""
+        import http.server
+        import threading
+        import time
+        from unittest.mock import patch
+        import batch_manager as bm
+        import hybrid_merger as hm
+
+        # 1. Live SSE preemption test on LlamaServerSession.chat_image_stream
+        preempt_state = {"gpu_up": False}
+
+        class _SlowSseHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    _ = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    for i in range(60):
+                        chunk = f'data: {{"choices":[{{"delta":{{"content":"tok{i} "}}}}]}}\n\n'.encode("utf-8")
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                        time.sleep(0.1)
+                except Exception:
+                    pass
+
+            def log_message(self, format, *args):
+                pass
+
+        srv_http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowSseHandler)
+        port = srv_http.server_address[1]
+        t_http = threading.Thread(target=srv_http.serve_forever, daemon=True)
+        t_http.start()
+        try:
+            class _FakeProc:
+                def __init__(self):
+                    self.terminated = False
+
+                def poll(self):
+                    return 0 if self.terminated else None
+
+                def terminate(self):
+                    self.terminated = True
+
+            sess = hm.LlamaServerSession.__new__(hm.LlamaServerSession)
+            sess.port = port
+            sess.proc = _FakeProc()
+
+            def _flip_gpu_on():
+                time.sleep(0.25)
+                preempt_state["gpu_up"] = True
+
+            threading.Thread(target=_flip_gpu_on, daemon=True).start()
+            t0 = time.monotonic()
+            res = sess.chat_image_stream(
+                "data:image/png;base64,iVBORw0KGgo=",
+                "Extract",
+                timeout_s=15,
+                max_tokens=3072,
+                preempt_check=lambda: preempt_state["gpu_up"],
+                preempt_interval_s=0.15,
+            )
+            dt = time.monotonic() - t0
+            self.assertTrue(res.get("preempted_by_gpu"))
+            self.assertEqual(res.get("finish_reason"), "preempted_by_gpu")
+            self.assertTrue(sess.proc.terminated)
+            self.assertLess(dt, 3.0)
+        finally:
+            srv_http.shutdown()
+            srv_http.server_close()
+
+        # 2. ManagerAgent._run_ocr_stream_with_gpu_takeover:
+        #    (A) Mid-stream GPU takeover closes local CPU & finishes on Remote GPU
+        #    (B) Queued Page 2 re-checks GPU inside _lighton_inference_slot and never calls local CPU
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            mgr = bm.ManagerAgent.__new__(bm.ManagerAgent)
+            mgr.cache_dir = tdp
+            mgr.llama_parallel = 1
+            mgr._last_ocr_parallel_slots = 1
+            mgr._ocr_slot_sem = threading.Semaphore(1)
+            mgr._infer_lock = threading.Lock()
+            mgr._infer_cond = threading.Condition(mgr._infer_lock)
+            mgr._active_ocr_slots = 0
+            mgr._active_table_slots = 0
+            mgr._qwen_active = False
+            mgr._qwen_waiters = 0
+            mgr._remote_ocr_lock = threading.Lock()
+            mgr._remote_ocr_cond = threading.Condition(mgr._remote_ocr_lock)
+            mgr._remote_ocr_active = 0
+            mgr._remote_ocr_active_by_url = {}
+            mgr._server_lock = threading.Lock()
+            mgr._ocr_session = None
+            mgr._text_session = None
+            mgr._local_ocr_last_used = 0.0
+
+            close_calls = []
+            mgr._close_ocr_session = lambda: close_calls.append(1)
+
+            local_calls = []
+            remote_calls = []
+            state = {"gpu_online": False}
+
+            class _FakeLocal:
+                def is_alive(self):
+                    return True
+
+                def chat_image_stream(self, data_url, prompt, max_tokens=None, timeout_s=None, preempt_check=None, preempt_interval_s=6.0, **kw):
+                    local_calls.append({"max_tokens": max_tokens, "has_preempt": preempt_check is not None})
+                    state["gpu_online"] = True
+                    return {"text": "", "finish_reason": "preempted_by_gpu", "truncated": True, "preempted_by_gpu": True}
+
+            class _FakeRemote:
+                _is_remote_gpu_session = True
+                _remote_ocr_slots = 2
+                _remote_gpu_url = "http://192.168.1.11:8081"
+                _remote_gpu_cfg = {"url": "http://192.168.1.11:8081", "health": {"ocrParallelSlots": 2}}
+
+                def chat_image_stream(self, data_url, prompt, max_tokens=None, timeout_s=None, **kw):
+                    remote_calls.append({"max_tokens": max_tokens})
+                    return {"text": "REMOTE_GPU_OK", "finish_reason": "stop", "truncated": False}
+
+            fake_local = _FakeLocal()
+            fake_remote = _FakeRemote()
+            mgr._pick_gpu_for_role = lambda role="ocr", exclude_urls=None, force_refresh=False: (
+                {"url": "http://192.168.1.11:8081", "health": {"ocrParallelSlots": 2}} if state["gpu_online"] else None
+            )
+            mgr._ensure_ocr_session = lambda log_dir, exclude_urls=None: fake_remote if state["gpu_online"] else fake_local
+            mgr._ensure_local_ocr_session = lambda log_dir: fake_local
+
+            # Case A: starts offline -> local CPU gets preempted -> finishes on Remote GPU
+            out_a, route_a = mgr._run_ocr_stream_with_gpu_takeover(
+                tdp / "logs", "data:image/png;base64,AA==", "Extract", max_tokens=4096, timeout_s=600, update_parallel_slots=True
+            )
+            self.assertEqual(out_a["text"], "REMOTE_GPU_OK")
+            self.assertEqual(route_a, "remote_gpu_takeover")
+            self.assertEqual(len(local_calls), 1)
+            self.assertEqual(local_calls[0]["max_tokens"], 3072)
+            self.assertTrue(local_calls[0]["has_preempt"])
+            self.assertEqual(len(remote_calls), 1)
+            self.assertGreaterEqual(len(close_calls), 1)
+
+            # Case B: GPU comes online while Page 2 is waiting for _lighton_inference_slot -> skips local CPU completely
+            local_calls.clear()
+            remote_calls.clear()
+            state["gpu_online"] = False
+
+            def _ensure_first_offline_then_online(log_dir, exclude_urls=None):
+                if not state["gpu_online"]:
+                    state["gpu_online"] = True
+                    return fake_local
+                return fake_remote
+
+            mgr._ensure_ocr_session = _ensure_first_offline_then_online
+            out_b, route_b = mgr._run_ocr_stream_with_gpu_takeover(
+                tdp / "logs", "data:image/png;base64,AA==", "Extract", max_tokens=3072, timeout_s=300
+            )
+            self.assertEqual(out_b["text"], "REMOTE_GPU_OK")
+            self.assertEqual(route_b, "remote_gpu_takeover")
+            self.assertEqual(len(local_calls), 0)
+            self.assertEqual(len(remote_calls), 1)
+
+        # 3. Source-level invariant: no local CPU max_tokens=4096 remaining in batch_manager.py
+        v2_root = Path(__file__).resolve().parents[1]
+        bm_src = (v2_root / "engine" / "batch_manager.py").read_text(encoding="utf-8")
+        self.assertNotIn("max_tokens=4096", bm_src)
 
 
 if __name__ == "__main__":

@@ -8,11 +8,12 @@ import os
 import re
 import socket
 import subprocess
+import threading
 import time
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from table_verifier import verify_and_repair_table_html
 
@@ -830,9 +831,14 @@ def select_best_gpu_for_role(
     return out
 
 
-def get_remote_gpu_config(cache_dir: Optional[Path] = None, role: str = "ocr") -> Optional[Dict[str, Any]]:
+def get_remote_gpu_config(
+    cache_dir: Optional[Path] = None,
+    role: str = "ocr",
+    *,
+    force_refresh: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Resolve best available GPU worker from the live multi-GPU pool (backwards-compatible single-node API)."""
-    return select_best_gpu_for_role(role=role, cache_dir=cache_dir)
+    return select_best_gpu_for_role(role=role, cache_dir=cache_dir, force_refresh=force_refresh)
 
 
 def resolve_remote_gpu_url(cache_dir: Optional[Path] = None) -> Optional[str]:
@@ -1338,8 +1344,11 @@ class LlamaServerSession:
         json_schema: Optional[Dict[str, Any]] = None,
         temperature: float = 0.0,
         cache_prompt: Optional[bool] = None,
+        preempt_check: Optional[Callable[[], bool]] = None,
+        preempt_interval_s: float = 6.0,
     ) -> Dict[str, Any]:
-        """Stream vision-language output to natural EOS without arbitrary token cutoffs, with repetition-loop guard."""
+        """Stream vision-language output to natural EOS without arbitrary token cutoffs, with repetition-loop guard
+        and optional mid-stream Remote GPU preemption (v2.10.41)."""
         content: List[Dict[str, Any]] = [{"type": "image_url", "image_url": {"url": data_url}}]
         if prompt:
             content.append({"type": "text", "text": prompt})
@@ -1371,36 +1380,43 @@ class LlamaServerSession:
                 stream=True,
             )
 
-        r = _do_post(payload)
-        if r.status_code in (400, 422) and "response_format" in payload:
-            r.close()
-            payload.pop("response_format", None)
-            r = _do_post(payload)
-        if r.status_code >= 400:
-            err_detail = ""
-            try:
-                body_txt = (r.text or "").strip()
-                if body_txt:
-                    try:
-                        parsed_err = json.loads(body_txt)
-                        if isinstance(parsed_err, dict):
-                            err_detail = str(parsed_err.get("error") or parsed_err.get("message") or body_txt).strip()
-                        else:
-                            err_detail = body_txt
-                    except Exception:
-                        err_detail = body_txt
-            except Exception:
-                err_detail = ""
-            finally:
-                r.close()
-            if len(err_detail) > 500:
-                err_detail = err_detail[:500]
-            msg = f"{r.status_code} Server Error: {r.reason or 'Error'} for url: {r.url}"
-            if err_detail:
-                msg = f"{msg} — {err_detail}"
-            raise requests.HTTPError(msg, response=r)
-        r.encoding = "utf-8"
+        stop_watch = threading.Event()
+        preempt_evt = threading.Event()
+        resp_lock = threading.Lock()
+        active_resp: List[Any] = []
+        watch_thread: Optional[threading.Thread] = None
 
+        if preempt_check is not None:
+            interval = max(0.15, float(preempt_interval_s or 6.0))
+
+            def _watch_gpu_preempt() -> None:
+                while not stop_watch.wait(timeout=interval):
+                    try:
+                        if not preempt_check():
+                            continue
+                    except Exception:
+                        continue
+                    preempt_evt.set()
+                    with resp_lock:
+                        cur_r = active_resp[0] if active_resp else None
+                    if cur_r is not None:
+                        try:
+                            cur_r.close()
+                        except Exception:
+                            pass
+                    # Terminate local CPU llama-server immediately so even a 60s blocked vision prompt eval
+                    # unblocks in milliseconds and frees all CPU cores + RAM for the Remote GPU handoff.
+                    try:
+                        if self.proc is not None and self.proc.poll() is None:
+                            self.proc.terminate()
+                    except Exception:
+                        pass
+                    break
+
+            watch_thread = threading.Thread(target=_watch_gpu_preempt, name="LocalCpuGpuPreemptWatch", daemon=True)
+            watch_thread.start()
+
+        r = None
         chunks: List[str] = []
         total_len = 0
         next_loop_check = 800
@@ -1409,42 +1425,101 @@ class LlamaServerSession:
         timed_out = False
         stream_start = time.monotonic()
         try:
-            for raw_bytes in r.iter_lines(decode_unicode=False):
-                if time.monotonic() - stream_start > timeout_s:
-                    timed_out = True
-                    break
-                if not raw_bytes:
-                    continue
-                line = (raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, bytes) else str(raw_bytes)).strip()
-                if not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    ev = json.loads(data_str)
-                except Exception:
-                    continue
-                choices = ev.get("choices") or []
-                if not choices:
-                    continue
-                c0 = choices[0]
-                if c0.get("finish_reason"):
-                    finish_reason = str(c0["finish_reason"])
-                delta = (c0.get("delta") or {}).get("content") or ""
-                if delta:
-                    chunks.append(delta)
-                    total_len += len(delta)
-                    if total_len >= next_loop_check:
-                        next_loop_check = total_len + 150
-                        joined_so_far = "".join(chunks)
-                        trim_at = self._detect_repetition_loop(joined_so_far)
-                        if trim_at is not None:
-                            truncated_by_loop = True
-                            chunks = [joined_so_far[:trim_at]]
-                            break
+            try:
+                r = _do_post(payload)
+                with resp_lock:
+                    active_resp[:] = [r]
+                if r.status_code in (400, 422) and "response_format" in payload:
+                    r.close()
+                    payload.pop("response_format", None)
+                    r = _do_post(payload)
+                    with resp_lock:
+                        active_resp[:] = [r]
+                if r.status_code >= 400:
+                    err_detail = ""
+                    try:
+                        body_txt = (r.text or "").strip()
+                        if body_txt:
+                            try:
+                                parsed_err = json.loads(body_txt)
+                                if isinstance(parsed_err, dict):
+                                    err_detail = str(parsed_err.get("error") or parsed_err.get("message") or body_txt).strip()
+                                else:
+                                    err_detail = body_txt
+                            except Exception:
+                                err_detail = body_txt
+                    except Exception:
+                        err_detail = ""
+                    finally:
+                        r.close()
+                    if len(err_detail) > 500:
+                        err_detail = err_detail[:500]
+                    msg = f"{r.status_code} Server Error: {r.reason or 'Error'} for url: {r.url}"
+                    if err_detail:
+                        msg = f"{msg} — {err_detail}"
+                    raise requests.HTTPError(msg, response=r)
+                r.encoding = "utf-8"
+
+                for raw_bytes in r.iter_lines(decode_unicode=False):
+                    if preempt_evt.is_set():
+                        break
+                    if time.monotonic() - stream_start > timeout_s:
+                        timed_out = True
+                        break
+                    if not raw_bytes:
+                        continue
+                    line = (raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, bytes) else str(raw_bytes)).strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        ev = json.loads(data_str)
+                    except Exception:
+                        continue
+                    choices = ev.get("choices") or []
+                    if not choices:
+                        continue
+                    c0 = choices[0]
+                    if c0.get("finish_reason"):
+                        finish_reason = str(c0["finish_reason"])
+                    delta = (c0.get("delta") or {}).get("content") or ""
+                    if delta:
+                        chunks.append(delta)
+                        total_len += len(delta)
+                        if total_len >= next_loop_check:
+                            next_loop_check = total_len + 150
+                            joined_so_far = "".join(chunks)
+                            trim_at = self._detect_repetition_loop(joined_so_far)
+                            if trim_at is not None:
+                                truncated_by_loop = True
+                                chunks = [joined_so_far[:trim_at]]
+                                break
+            except Exception:
+                if not preempt_evt.is_set():
+                    raise
         finally:
-            r.close()
+            stop_watch.set()
+            if r is not None:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+            if watch_thread is not None:
+                try:
+                    watch_thread.join(timeout=0.5)
+                except Exception:
+                    pass
+
+        if preempt_evt.is_set():
+            return {
+                "text": "",
+                "finish_reason": "preempted_by_gpu",
+                "truncated": True,
+                "truncated_by_loop": False,
+                "preempted_by_gpu": True,
+            }
 
         full_text = "".join(chunks)
         eff_reason = finish_reason or ("repetition_loop" if truncated_by_loop else ("wall_timeout" if timed_out else "stop"))
@@ -1453,6 +1528,7 @@ class LlamaServerSession:
             "finish_reason": eff_reason,
             "truncated": (finish_reason == "length") or truncated_by_loop or timed_out,
             "truncated_by_loop": truncated_by_loop,
+            "preempted_by_gpu": False,
         }
 
     def chat_image(
