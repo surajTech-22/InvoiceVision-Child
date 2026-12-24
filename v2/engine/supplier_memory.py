@@ -306,6 +306,7 @@ def _collect_memory_suppliers(conn: sqlite3.Connection, client_norm: str = "") -
                 "gstin": g,
                 "canonicalName": cname,
                 "aliases": aliases,
+                "confirmedCount": int(row["confirmed_count"] or 0),
                 "score": int(row["confirmed_count"] or 1) * 10 + (5 if cname else 0),
             }
     except Exception:
@@ -360,26 +361,49 @@ def resolve_gstin_from_memory(
         cand_tok = _norm_name_tokens(candidate_name)
         cand_dist = _distinctive_name_tokens(candidate_name)
 
+        def _strip_corp_suffixes(s: str) -> str:
+            toks = [t for t in _norm_name_tokens(s).split() if t not in ("PVT", "PRIVATE", "LTD", "LIMITED", "LLP", "CO")]
+            return " ".join(toks)
+
+        cand_corp = _strip_corp_suffixes(candidate_name)
+
         # 2. Fuzzy 15-char OCR typo match (<= 2 differing characters against saved valid GSTINs)
         if len(g_raw) == 15 and sum(1 for ch in g_raw[2:7] if ch.isalpha()) >= 2:
-            best_fuzzy: Optional[Tuple[int, float, Dict[str, Any]]] = None
+            best_fuzzy: Optional[Tuple[int, float, int, float, Dict[str, Any]]] = None
             for sg, info in suppliers.items():
                 diff_cnt = sum(1 for a, b in zip(g_raw, sg) if a != b)
                 if diff_cnt > 2:
                     continue
                 name_sim = 1.0
                 if len(cand_tok) >= 4:
+                    aliases_list = info["aliases"] or [info["canonicalName"]]
                     name_sim = max(
-                        (difflib.SequenceMatcher(None, cand_tok, _norm_name_tokens(a)).ratio() for a in (info["aliases"] or [info["canonicalName"]])),
+                        (
+                            max(
+                                difflib.SequenceMatcher(None, cand_tok, _norm_name_tokens(a)).ratio(),
+                                difflib.SequenceMatcher(None, cand_corp, _strip_corp_suffixes(a)).ratio()
+                                if (len(cand_corp) >= 4 and len(_strip_corp_suffixes(a)) >= 4)
+                                else 0.0,
+                            )
+                            for a in aliases_list
+                        ),
                         default=0.0,
                     )
                     if name_sim < 0.55:
-                        continue
-                key_t = (-diff_cnt, name_sim, info["score"])
-                if best_fuzzy is None or key_t > (best_fuzzy[0], best_fuzzy[1], best_fuzzy[2]["score"]):
-                    best_fuzzy = (-diff_cnt, name_sim, info)
+                        # Allow unique high-confidence <=2-char typo match (e.g. 29AAPCA9197E1ZZ -> 29AAFCA9197E1Z9)
+                        # even when OCR mangled the printed supplier name (e.g. "P4 LTD"), provided no other
+                        # saved supplier is within <= 3 chars of g_raw.
+                        other_near = any(
+                            og != sg and sum(1 for a, b in zip(g_raw, og) if a != b) <= 3
+                            for og in suppliers.keys()
+                        )
+                        if not (int(info.get("confirmedCount") or 0) >= 5 and not other_near):
+                            continue
+                key_t = (-diff_cnt, round(name_sim, 3), int(info.get("confirmedCount") or 0), info["score"])
+                if best_fuzzy is None or key_t > best_fuzzy[:4]:
+                    best_fuzzy = (-diff_cnt, round(name_sim, 3), int(info.get("confirmedCount") or 0), info["score"], info)
             if best_fuzzy is not None:
-                info = best_fuzzy[2]
+                info = best_fuzzy[4]
                 return info["gstin"], str(info.get("canonicalName") or ""), "fuzzy_gstin_memory"
 
         # 3. Strong supplier name -> saved GSTIN lookup when GSTIN was blank/corrupted
@@ -392,6 +416,9 @@ def resolve_gstin_from_memory(
                     if len(nn) < 4:
                         continue
                     sc = difflib.SequenceMatcher(None, cand_tok, nn).ratio()
+                    nn_corp = _strip_corp_suffixes(n)
+                    if len(cand_corp) >= 4 and len(nn_corp) >= 4:
+                        sc = max(sc, difflib.SequenceMatcher(None, cand_corp, nn_corp).ratio())
                     nn_d = _distinctive_name_tokens(n)
                     if len(cand_dist) >= 3 and len(nn_d) >= 3:
                         d_sc = difflib.SequenceMatcher(None, cand_dist, nn_d).ratio()
@@ -402,9 +429,17 @@ def resolve_gstin_from_memory(
                 if best_n >= 0.85:
                     hits.append((best_n, info))
             if hits:
-                hits.sort(key=lambda x: (x[0], x[1]["score"]), reverse=True)
-                # Only resolve unambiguously if top score dominates or single supplier matches
-                if len(hits) == 1 or hits[0][0] >= 0.94 or (hits[0][0] - hits[1][0] >= 0.05):
+                hits.sort(
+                    key=lambda x: (round(x[0], 3), int(x[1].get("confirmedCount") or 0), x[1]["score"]),
+                    reverse=True,
+                )
+                # Only resolve unambiguously if single match, confirmedCount dominates (>=5x), or top score dominates
+                if (
+                    len(hits) == 1
+                    or int(hits[0][1].get("confirmedCount") or 0) >= 5 * max(1, int(hits[1][1].get("confirmedCount") or 0))
+                    or (hits[0][0] - hits[1][0] >= 0.05)
+                    or hits[0][0] >= 0.94
+                ):
                     info = hits[0][1]
                     return info["gstin"], str(info.get("canonicalName") or ""), "name_to_gstin_memory"
     return "", "", ""
@@ -1040,18 +1075,35 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
     if profile is None:
         # Check agent_memory ('supplier_identity') / layout rules via resolve_gstin_from_memory
         mem_g, mem_name, mem_why = resolve_gstin_from_memory(db_path, cp_gstin, cp_name, client_gstin=client_norm)
-        if mem_name and _norm_name_tokens(cp_name) != _norm_name_tokens(mem_name):
-            cp_obj["name"] = mem_name
+        if mem_why == "fuzzy_gstin_memory" and is_valid_gstin(mem_g) and (not client_norm or mem_g != client_norm):
+            cp_obj["gstin"] = mem_g
             canon[cp_role] = cp_obj
-            meta["profileFound"] = True
-            meta["canonicalName"] = mem_name
-            meta["appliedRules"].append(f"Applied agent_memory {cp_role} name '{mem_name}'")
+            cp_gstin = mem_g
+            if is_sales_side:
+                buyer_gstin = mem_g
+            else:
+                seller_gstin = mem_g
+            meta["gstin"] = mem_g
+            meta["appliedRules"].append(f"Healed lucky-checksum {cp_role} GSTIN -> {mem_g} ({mem_why})")
             changed = True
-        if _apply_client_supplier_rules(canon, db_path, seller_gstin, client_norm, meta):
-            changed = True
-        if changed:
-            _refresh_canonical_after_memory(canon, client_norm)
-        return meta
+            if mem_name and _norm_name_tokens(cp_name) != _norm_name_tokens(mem_name):
+                cp_obj["name"] = mem_name
+                cp_name = mem_name
+                meta["appliedRules"].append(f"Applied agent_memory {cp_role} name '{mem_name}'")
+            profile = lookup_supplier_profile(db_path, cp_gstin, cp_name, client_gstin=client_norm)
+        if profile is None:
+            if mem_name and _norm_name_tokens(cp_name) != _norm_name_tokens(mem_name):
+                cp_obj["name"] = mem_name
+                canon[cp_role] = cp_obj
+                meta["profileFound"] = True
+                meta["canonicalName"] = mem_name
+                meta["appliedRules"].append(f"Applied agent_memory {cp_role} name '{mem_name}'")
+                changed = True
+            if _apply_client_supplier_rules(canon, db_path, seller_gstin, client_norm, meta):
+                changed = True
+            if changed:
+                _refresh_canonical_after_memory(canon, client_norm)
+            return meta
     if is_valid_gstin(cp_gstin) and normalize_gstin(profile.get("gstin")) != cp_gstin:
         return meta
 

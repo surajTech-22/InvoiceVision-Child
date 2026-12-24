@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.43")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.44")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4673,7 +4673,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.43")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.44")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4830,7 +4830,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.43")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.44")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5290,7 +5290,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.43")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.44")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5413,7 +5413,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.43")
+                self.assertEqual(health["workerVersion"], "2.10.44")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5614,7 +5614,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.43")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.44")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -7939,6 +7939,182 @@ Invoice NO: E87029
             "rows": [],
         })
         self.assertAlmostEqual(metro_norm["invoiceTotal"], 26788.53, places=2)
+
+    def test_v21044_accounting_summary_reconcile_space_decimals_metro_dedup_and_barcode_guard(self):
+        """v2.10.44: Metro 4x duplicate-table multiset dedup, Amazon space-decimals + clipped Pattern C + COST/SCST summary + name resolution,
+        confirmed Accounting Invoice verified summary reconciliation (with Amount-in-Words & invoice# safety guards),
+        _splice_truncated_page_band consecutive identical-price SL 13/14 retention, and 13-digit barcode row rejection."""
+        import batch_manager as bm
+        import supplier_memory as sm
+
+        # 1. Metro 4x duplicate item table across Page 2 & Page 3 with minor OCR spelling drift
+        metro_dup_raw = """
+        TAX INVOICE
+        Invoice No.: 29M3100002640701  Invoice Date: 13-08-2026
+        METRO Cash and Carry India Ltd GSTIN: 29AACCM4684P1ZN
+        Bill To: Balaji Trading Co GSTIN: 29ABZPB5530G1ZE
+        <!-- PAGE BREAK -->
+        <table>
+          <tr><th>Sr.No.</th><th>HSN/SAC</th><th>Item Name</th><th>MRP</th><th>Price</th><th>Discount</th><th>Net Price</th><th>Qty</th><th>Total Value(Incl.Of Tax)</th></tr>
+          <tr><td>1</td><td>34011190</td><td>Pears Pure & Gentle Soap</td><td>164.00</td><td>-</td><td>31.09</td><td>132.91</td><td>3.00</td><td>398.73</td></tr>
+          <tr><td>2</td><td>19053100</td><td>Sweetest Glucose Biscuits</td><td>120.00</td><td>-</td><td>23.97</td><td>96.03</td><td>12.00</td><td>1152.36</td></tr>
+          <tr><td>3</td><td>34011190</td><td>Loril Lime Tea Tree</td><td>41.00</td><td>-</td><td>9.40</td><td>31.60</td><td>12.00</td><td>379.20</td></tr>
+          <tr><td>4</td><td>19053100</td><td>Britannia Bourbon Cream</td><td>100.00</td><td>-</td><td>15.45</td><td>84.55</td><td>14.00</td><td>1183.70</td></tr>
+          <tr><td>5</td><td>21011120</td><td>Bru Super Strong Coffee</td><td>250.00</td><td>-</td><td>36.09</td><td>213.91</td><td>10.00</td><td>2139.10</td></tr>
+          <tr><td>6</td><td>34025000</td><td>Ariel Matic Liquid</td><td>1029.00</td><td>-</td><td>405.25</td><td>623.75</td><td>4.00</td><td>2495.00</td></tr>
+        </table>
+        <table>
+          <tr><th>Sr.No.</th><th>HSN/SAC</th><th>Item Name</th><th>MRP</th><th>Price</th><th>Discount</th><th>Net Price</th><th>Qty</th><th>Total Value(Incl.Of Tax)</th></tr>
+          <tr><td>1</td><td>3401190</td><td>Pearl Pure Soap 4x75</td><td>164.00</td><td>-</td><td>31.09</td><td>132.91</td><td>3.00</td><td>398.73</td></tr>
+          <tr><td>2</td><td>19053400</td><td>Safed Glucose</td><td>120.00</td><td>-</td><td>23.99</td><td>96.03</td><td>12.00</td><td>1152.73</td></tr>
+          <tr><td>3</td><td>3401190</td><td>Lime Tea Wrap</td><td>41.00</td><td>-</td><td>9.40</td><td>31.60</td><td>12.00</td><td>379.20</td></tr>
+          <tr><td>4</td><td>19053100</td><td>Bolatia Bourbon</td><td>100.00</td><td>-</td><td>15.45</td><td>84.55</td><td>14.00</td><td>1183.70</td></tr>
+          <tr><td>5</td><td>21011126</td><td>Bre Instant Coffee</td><td>250.00</td><td>-</td><td>36.09</td><td>213.91</td><td>10.00</td><td>2139.10</td></tr>
+          <tr><td>6</td><td>34025000</td><td>Glow Lovely Pack</td><td>1029.00</td><td>-</td><td>405.25</td><td>623.75</td><td>4.00</td><td>2495.00</td></tr>
+        </table>
+        <!-- PAGE BREAK -->
+        <table>
+          <tr><th>HSN Code/SAC</th><th>Taxable Value</th><th>CGST</th><th>SGST / UTGST</th><th>Total Tax Value (Rs.)</th></tr>
+          <tr><th></th><th></th><th>Rate (%)</th><th>Amt (Rs.)</th><th>Rate (%)</th><th>Amt (Rs.)</th><th></th></tr>
+          <tr><td>34011190</td><td>725.56</td><td>2.50</td><td>18.14</td><td>2.50</td><td>18.14</td><td>36.28</td></tr>
+          <tr><td>19053100</td><td>4261.20</td><td>2.50</td><td>106.53</td><td>2.50</td><td>106.53</td><td>213.06</td></tr>
+          <tr><td>21011120</td><td>2139.10</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td></tr>
+          <tr><td>34025000</td><td>2114.41</td><td>9.00</td><td>190.30</td><td>9.00</td><td>190.30</td><td>380.60</td></tr>
+        </table>
+        Total Amount: 7748.09
+        """
+        metro_res = gst_parser.parse_document_text_to_canonical(metro_dup_raw, known_client_gstin="29ABZPB5530G1ZE")
+        self.assertEqual(len(metro_res["rows"]), 6)
+
+        # 2. Amazon a5814eb1 space-decimals + clipped Pattern C + COST/SCST summary + REGISTERED NAME memory lookup
+        with tempfile.TemporaryDirectory() as td:
+            mem_db = str(Path(td) / "supplier_memory.db")
+            sm.ensure_memory_db(mem_db)
+            for _i in range(5):
+                sm.record_supplier_learning(
+                    mem_db,
+                    gstin="29AAFCA9197E1Z9",
+                    canonical_name="Amazon Distributors Pvt.Ltd.",
+                    original_ocr_name="REGISTERED NAME AMAZON DISTRIBUTORS",
+                    preferred_direction="Purchase",
+                    preferred_recognition_mode="Accounting Invoice",
+                    client_gstin="29ABZPB5530G1ZE",
+                )
+            # Registered Name prefix + hazy fuzzy GSTIN
+            rg, _, _ = sm.resolve_gstin_from_memory(mem_db, "", "REGISTERED NAME AMAZON DISTRIBUTORS", client_gstin="29ABZPB5530G1ZE")
+            self.assertEqual(rg, "29AAFCA9197E1Z9")
+            rg_f, _, _ = sm.resolve_gstin_from_memory(mem_db, "29AAPCA9197E1ZZ", "P4 LTD", client_gstin="29ABZPB5530G1ZE")
+            self.assertEqual(rg_f, "29AAFCA9197E1Z9")
+
+            amz_sd_raw = """
+            <table>
+              <tr><td>REGISTERED NAME AMAZON DISTRIBUTORS</td><td>Invoice No: ABTMK-26/019506</td><td>DISTRIBUTOR OF P & G</td></tr>
+              <tr><td>CUSTOMER Name Balaji Trading Co</td><td>23-Jul-2026</td><td></td></tr>
+            </table>
+            <table>
+              <tr><th>Particulars</th><th>Per</th><th>Gross Amt</th><th>Sch Amt</th><th>Oth Disc Amt</th><th>Taxable Amt</th><th>Total Margin</th><th>Margin %</th><th>Credit Note Amt</th><th>Net Payable</th></tr>
+              <tr><td>COST 9 000 + SCST 0 000</td><td>12</td><td>351 52</td><td>133 79</td><td>52 18</td><td>5165 55</td><td>0.00</td><td></td><td></td><td></td></tr>
+              <tr><td>COST 2 500 + SCST 2 500</td><td>254</td><td>8923 08</td><td>923 69</td><td>104 30</td><td>7895 29</td><td>394 78</td><td></td><td></td><td></td></tr>
+              <tr><td>COST 9 000 + SCST 9 000</td><td>57</td><td>7959 97</td><td>765 65</td><td>71 94</td><td>7122 38</td><td>1282 02</td><td></td><td></td><td></td></tr>
+              <tr><td>Total</td><td></td><td>22234 57</td><td>1822 93</td><td>228 42</td><td>20183 22</td><td>1676 80</td><td>33 77</td><td>21860.00</td><td>181 00</td></tr>
+              <tr><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td>21679.00</td><td></td></tr>
+            </table>
+            <table>
+              <tr><th>SI</th><th>P Code</th><th>Item Description</th><th>HSN</th><th>UPC/MRP/ Ch.Pcs</th><th>PC</th><th>Gross Amt</th><th>SCH</th><th>Disc %</th><th>Taxable Amt</th><th>CST</th><th>SCST</th><th>IGST</th><th>Net Amt</th></tr>
+              <tr><td>1</td><td>80895629</td><td>VCD 70+5 worth Rs 10 off</td><td>30049011</td><td>32</td><td>140 00</td><td>12</td><td>111 27</td><td>1335 24</td><td>120 17</td><td>3.00</td><td>36 45</td><td>1178 62</td><td>29 47</td></tr>
+              <tr><td>2</td><td>80890917</td><td>H&S S&Y 500ml</td><td>33051096</td><td>12</td><td>400 00</td><td>1</td><td>346.32</td><td>346.32</td><td>8.66</td><td>1.00</td><td>3.38</td><td>334 28</td><td>5.00</td></tr>
+              <tr><td>3</td><td>8093344</td><td>whisper Choice Easy Pack 96190010</td><td></td><td>12</td><td>550 00</td><td>1</td><td>443 96</td><td>5351 52</td><td>133 79</td><td>1.00</td><td>52 18</td><td>5165 55</td><td>0.00</td></tr>
+            </table>
+            """
+            amz_sd = gst_parser.parse_document_text_to_canonical(
+                amz_sd_raw, known_client_gstin="29ABZPB5530G1ZE", memory_db=mem_db
+            )
+            self.assertEqual(amz_sd["seller"]["gstin"], "29AAFCA9197E1Z9")
+            self.assertAlmostEqual(amz_sd["taxableTotal"], 20183.22, places=2)
+            self.assertAlmostEqual(amz_sd["cgstTotal"] + amz_sd["sgstTotal"], 1676.78, places=2)
+            self.assertAlmostEqual(amz_sd["creditNoteTotal"], 181.00, places=2)
+            self.assertAlmostEqual(amz_sd["invoiceTotal"], 21679.00, places=2)
+            self.assertTrue(amz_sd["_audit"]["fully_balanced"], amz_sd["_audit"].get("blocking_issues"))
+
+            # 3. Confirmed Accounting Invoice summary reconciliation rescues missing item row (E44765 style)
+            sm.record_supplier_learning(
+                mem_db,
+                gstin="29AAQFM2308H1Z3",
+                canonical_name="NANDI MARKETING",
+                original_ocr_name="NANDI MARKETING",
+                preferred_direction="Purchase",
+                preferred_recognition_mode="Accounting Invoice",
+                client_gstin="29ABZPB5530G1ZE",
+            )
+            e44765_like = {
+                "seller": {"name": "NANDI MARKETING", "gstin": "29AAQFM2308H1Z3"},
+                "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+                "invoiceNumber": "E44765",
+                "invoiceDate": "2026-08-07",
+                "taxableTotal": 16265.99,
+                "cgstTotal": 469.42,
+                "sgstTotal": 469.42,
+                "igstTotal": 0.0,
+                "invoiceTotal": 17890.00,
+                "rows": [
+                    {"description": "PARTIAL ROW", "hsnSac": "09023020", "quantity": 1, "rate": 16265.99, "taxable": 16265.99, "gstRate": 5.0, "cgst": 406.65, "sgst": 406.65, "lineTotal": 17079.29},
+                ],
+                "_meta": {
+                    "printed_total_found": True,
+                    "summary_pre_tax_disc": 301.27,
+                    "summary_slabs_detail": [
+                        {"rate": 5.0, "taxable": 16249.09, "cgst": 406.23, "sgst": 406.23, "igst": 0.0, "cess": 0.0},
+                        {"rate": 18.0, "taxable": 702.09, "cgst": 63.19, "sgst": 63.19, "igst": 0.0, "cess": 0.0},
+                    ],
+                },
+            }
+            rec_e44 = gst_parser.normalize_canonical_dict(e44765_like, known_client_gstin="29ABZPB5530G1ZE", memory_db=mem_db)
+            self.assertAlmostEqual(rec_e44["taxableTotal"], 16951.18, places=2)
+            self.assertAlmostEqual(rec_e44["invoiceTotal"], 17890.00, places=2)
+            self.assertTrue(rec_e44["_audit"]["fully_balanced"], rec_e44["_audit"].get("blocking_issues"))
+
+            # Guard: REFUSE to reconcile when Amount-in-Words disagrees (E87029 12375 vs 42362) or when invoiceNumber is empty
+            e87029_bad = dict(e44765_like)
+            e87029_bad["_meta"] = {
+                "printed_total_found": True,
+                "amount_in_words": 42362.00,
+                "summary_slabs_detail": e44765_like["_meta"]["summary_slabs_detail"],
+            }
+            no_rec = gst_parser.normalize_canonical_dict(e87029_bad, known_client_gstin="29ABZPB5530G1ZE", memory_db=mem_db)
+            self.assertFalse(no_rec["_audit"]["fully_balanced"])
+
+        # 4. _splice_truncated_page_band retains SL 14 even when price/tax matches SL 13
+        p1_tr = (
+            "<table><tr><th>SL</th><th>Product</th><th>Taxable</th><th>CGST</th><th>Net Amt</th></tr>"
+            "<tr><td>13</td><td>SUNSILK BLACK SHINE</td><td>685.18</td><td>17.13</td><td>719.44</td></tr>"
+            "<tr><td>14</td><td>SUNSILK THICK"
+        )
+        b_cont = (
+            "<table>"
+            "<tr><td>13</td><td>SUNSILK BLACK SHINE</td><td>685.18</td><td>17.13</td><td>719.44</td></tr>"
+            "<tr><td>14</td><td>SUNSILK THICK&LONG</td><td>685.18</td><td>17.13</td><td>719.44</td></tr>"
+            "</table>"
+        )
+        sp_res = bm.ManagerAgent._splice_truncated_page_band(p1_tr, b_cont)
+        self.assertIn("SUNSILK THICK&LONG", sp_res)
+        self.assertEqual(sp_res.count("SUNSILK BLACK SHINE"), 1)
+
+        # 5. 13-digit barcode pseudo-row is rejected rather than creating 1.12 trillion taxableTotal
+        bc_norm = gst_parser.normalize_canonical_dict({
+            "invoiceNumber": "INV-BC-1",
+            "invoiceDate": "2026-08-01",
+            "seller": {"name": "NANDI MARKETING", "gstin": "29AAQFM2308H1Z3"},
+            "rows": [
+                {"description": "REAL ITEM", "taxable": 100.0, "gstRate": 5.0, "cgst": 2.5, "sgst": 2.5, "lineTotal": 105.0},
+                {"description": "EAN ROW", "taxable": 1121730803390.84, "gstRate": 0.0, "cgst": 0.0, "sgst": 0.0, "lineTotal": 1121730803390.84},
+            ],
+            "taxableTotal": 100.0,
+            "cgstTotal": 2.5,
+            "sgstTotal": 2.5,
+            "invoiceTotal": 105.0,
+        })
+        self.assertEqual(len(bc_norm["rows"]), 1)
+        self.assertTrue(bc_norm["_audit"]["fully_balanced"])
 
 
 if __name__ == "__main__":

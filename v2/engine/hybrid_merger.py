@@ -1763,10 +1763,22 @@ def merge_consensus(
         s_cands.append(sg)
     if s_cands:
         best["seller"]["gstin"] = Counter(s_cands).most_common(1)[0][0]
-    elif str(best.get("_source") or "") in ("qwen", "text_ai") and len(raw_lo_compact) >= 80:
+    elif str(best.get("_source") or "") in ("qwen", "text_ai"):
         cur_bg = str((best.get("seller") or {}).get("gstin") or "").strip().upper()
-        if is_valid_gstin(cur_bg) and cur_bg not in raw_lo_compact and cur_bg[2:12] not in raw_lo_compact:
+        cur_bg_grounded = False
+        if cur_bg and len(raw_lo_compact) >= 80:
+            cur_bg_grounded = (cur_bg in raw_lo_compact) or (len(cur_bg) >= 12 and cur_bg[2:12] in raw_lo_compact)
+            if not cur_bg_grounded:
+                best["seller"]["gstin"] = ""
+        elif cur_bg and not is_valid_gstin(cur_bg):
             best["seller"]["gstin"] = ""
+        # Prevent hallucinated AI seller name (e.g. "Sri Rama Traders" on Amazon Distributors) when AI seller GSTIN was ungrounded
+        if cur_bg and not cur_bg_grounded:
+            lo_cand = next((c for c in candidates if str(c.get("_source") or "") == "lighton"), None)
+            if lo_cand is not None:
+                lo_sname = _clean_party_name(str((lo_cand.get("seller") or {}).get("name") or "").strip())
+                if len(lo_sname) >= 4:
+                    best["seller"]["name"] = lo_sname
     best_seller_name = ((best.get("seller") or {}).get("name") or "").strip()
     if not best_seller_name or not _clean_party_name(best_seller_name):
         for c in candidates:

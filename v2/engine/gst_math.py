@@ -261,7 +261,7 @@ def clean_party_name_candidate(s: str) -> str:
     s = _strip_party_md(s)
     s = re.sub(r"^\(\s*(?:registered\s+as\s+)?(.+?)\s*\)$", r"\1", s, flags=re.IGNORECASE)
     s = re.sub(
-        r"^(?:retailer\s*name|party\s*name|customer\s*name|buyer\s*name|supplier\s*name|seller\s*name|"
+        r"^(?:registered\s*name|retailer\s*name|party\s*name|customer\s*name|buyer\s*name|supplier\s*name|seller\s*name|"
         r"company\s+known\s+as|formerly\s+known\s+as|registered\s+as|bill(?:ed)?\s*to|ship(?:ped)?\s*to|m/s\.?)\s*[:\-]?\s+",
         "",
         s,
@@ -288,6 +288,8 @@ def clean_party_name_candidate(s: str) -> str:
     if ADDRESS_HINT_RE.search(s) and not BUSINESS_KEYWORD_RE.search(s):
         return ""
     if re.fullmatch(r"[\d\W]+", s) or re.match(r"^[0-9]{6,}", s):
+        return ""
+    if " " not in s and re.search(r"[/-]", s) and re.search(r"\d{3,}", s):
         return ""
     ascii_letters = sum(1 for ch in s if ch.isascii() and ch.isalpha())
     non_ascii_letters = sum(1 for ch in s if not ch.isascii() and ch.isalpha())

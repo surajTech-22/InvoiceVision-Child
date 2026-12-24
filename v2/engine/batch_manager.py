@@ -708,11 +708,13 @@ class ManagerAgent:
             sl = _extract_sl(cells)
             is_summary_row = any(k in joined_low for k in ("total", "adjustment", "sub total", "subtotal", "round off", "net payable"))
             if not is_summary_row:
-                if sl is not None and last_sl > 0 and sl <= last_sl:
-                    continue
                 nums = [c for c in cells[-5:] if re.search(r"\d+\.\d{2}", c)]
                 sig = "|".join(nums[-3:]) if nums else ""
-                if sig and sig in seen_sigs:
+                if sl is not None and last_sl > 0:
+                    if sl <= last_sl:
+                        continue
+                    # Strictly higher serial number is always a new row even when price/tax matches previous item
+                elif sig and sig in seen_sigs:
                     continue
                 if sl is not None and sl > last_sl:
                     last_sl = sl
