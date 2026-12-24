@@ -1023,6 +1023,185 @@ def _refresh_canonical_after_memory(canon: Dict[str, Any], client_norm: str, kno
     canon["_audit"] = audit_invoice_math(canon, known_client_gstin=client_norm, known_client_name=eff_cname, qr_upi_meta=qr_upi)
 
 
+_INV_HOMOGLYPH_TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "G": "0", "I": "1", "L": "1", "J": "1", "S": "5", "B": "8", "Z": "2"}
+
+
+def _infer_supplier_invoice_templates(conn: sqlite3.Connection, gstin: str) -> List[Dict[str, Any]]:
+    """Learn fixed-prefix + trailing-digit invoice number templates per series from a supplier's confirmed bills."""
+    g = normalize_gstin(gstin)
+    if not is_valid_gstin(g):
+        return []
+    invs_seen: Dict[str, str] = {}
+    try:
+        for row in conn.execute(
+            "SELECT invoice_number FROM supplier_corrections WHERE gstin = ? AND invoice_number != '' ORDER BY id DESC LIMIT 120",
+            (g,),
+        ).fetchall():
+            raw = str(row["invoice_number"] or "").strip()
+            if len(raw) >= 6:
+                invs_seen.setdefault(raw.upper(), raw)
+    except Exception:
+        pass
+    try:
+        prow = conn.execute("SELECT best_example_json FROM supplier_profiles WHERE gstin = ?", (g,)).fetchone()
+        if prow and prow["best_example_json"]:
+            ex = json.loads(prow["best_example_json"])
+            raw = str(ex.get("invoiceNumber") or "").strip()
+            if len(raw) >= 6:
+                invs_seen.setdefault(raw.upper(), raw)
+    except Exception:
+        pass
+
+    clusters: Dict[Tuple[int, str], List[str]] = {}
+    for up_inv in invs_seen.keys():
+        alnum2 = re.sub(r"[^A-Z0-9]", "", up_inv)[:2]
+        if len(alnum2) < 2:
+            continue
+        clusters.setdefault((len(up_inv), alnum2), []).append(up_inv)
+
+    templates: List[Dict[str, Any]] = []
+    for (total_len, _key2), members in clusters.items():
+        if len(members) < 3:
+            continue
+        n = len(members)
+        thresh = 0.85 if total_len >= 8 else 0.90
+        fixed_chars: List[str] = []
+        for pos in range(total_len):
+            counts: Dict[str, int] = {}
+            for m in members:
+                ch = m[pos]
+                counts[ch] = counts.get(ch, 0) + 1
+            top_ch, top_cnt = max(counts.items(), key=lambda kv: kv[1])
+            if (top_cnt / n) >= thresh:
+                fixed_chars.append(top_ch)
+            else:
+                break
+        fixed_prefix = "".join(fixed_chars)
+        if len(fixed_prefix) < 2 or not any(c.isalpha() or c in "-/" for c in fixed_prefix):
+            continue
+        tail_len = total_len - len(fixed_prefix)
+        if tail_len < 4:
+            continue
+        digit_tail_ratio = sum(1 for m in members if m[len(fixed_prefix):].isdigit()) / n
+        if digit_tail_ratio < 0.85:
+            continue
+        alpha_prefix = fixed_prefix.rstrip("0123456789")
+        templates.append({
+            "totalLen": total_len,
+            "fixedPrefix": fixed_prefix,
+            "alphaPrefix": alpha_prefix,
+            "tailLen": tail_len,
+            "sampleCount": n,
+        })
+    templates.sort(key=lambda t: (t["sampleCount"], len(t["fixedPrefix"])), reverse=True)
+    return templates
+
+
+def repair_invoice_number_from_memory(
+    db_path: str,
+    gstin: str,
+    raw_invoice_no: str,
+    document_type: str = "",
+) -> Tuple[str, str]:
+    """Repair 1-2 char OCR homoglyph/separator/dropped-letter slips in fixed prefix using supplier's confirmed templates."""
+    cand_orig = str(raw_invoice_no or "").strip()
+    if not db_path or not Path(db_path).is_file() or len(cand_orig) < 5:
+        return cand_orig, ""
+    dt_low = str(document_type or "").strip().lower()
+    if "credit note" in dt_low or "debit note" in dt_low:
+        return cand_orig, ""
+    g = normalize_gstin(gstin)
+    if not is_valid_gstin(g):
+        return cand_orig, ""
+    try:
+        with _connect_tx(db_path) as conn:
+            templates = _infer_supplier_invoice_templates(conn, g)
+    except Exception:
+        return cand_orig, ""
+    if not templates:
+        return cand_orig, ""
+
+    cand = cand_orig.upper()
+    for tmpl in templates:
+        t_len = int(tmpl["totalLen"])
+        fp = str(tmpl["fixedPrefix"])
+        ap = str(tmpl["alphaPrefix"])
+        p_len = len(fp)
+
+        # Case 1: Exact total length — check fixed prefix chars against candidate prefix
+        if len(cand) == t_len:
+            if cand.startswith(fp):
+                return cand_orig, ""
+            if not cand[p_len:].isdigit():
+                continue
+            # Also check leading 2 alnum chars match so unrelated series never collide
+            if re.sub(r"[^A-Z0-9]", "", cand[:min(4, p_len)])[:2] != re.sub(r"[^A-Z0-9]", "", fp[:min(4, p_len)])[:2]:
+                continue
+            diffs = 0
+            repaired_prefix = list(cand[:p_len])
+            ok = True
+            for i in range(p_len):
+                c_ch = cand[i]
+                f_ch = fp[i]
+                if c_ch == f_ch:
+                    continue
+                diffs += 1
+                if diffs > 2:
+                    ok = False
+                    break
+                if f_ch in "-/" and c_ch in "-/. ":
+                    repaired_prefix[i] = f_ch
+                elif f_ch.isalpha():
+                    # Letter position in fixed prefix (e.g. 'I' in ABTMK-26-I or 'J' in JJGST)
+                    # Allow OCR misread digit/letter/slash (1/4/K/L/I/J) when rest of prefix matches
+                    if c_ch.isalnum() or c_ch in "/|":
+                        repaired_prefix[i] = f_ch
+                    else:
+                        ok = False
+                        break
+                elif f_ch.isdigit():
+                    # Digit position in fixed prefix (e.g. '0' in 29M310000): ONLY repair OCR letter homoglyph -> digit!
+                    # Never overwrite a real different digit (protects serial rollover like I099999 -> I100000).
+                    if c_ch.isalpha() and _INV_HOMOGLYPH_TO_DIGIT.get(c_ch) == f_ch:
+                        repaired_prefix[i] = f_ch
+                    elif c_ch.isdigit() and i >= len(ap):
+                        # Trailing serial-leading-zero rollover (e.g. '0' -> '1'): keep candidate's digit intact!
+                        diffs -= 1
+                    else:
+                        ok = False
+                        break
+                else:
+                    ok = False
+                    break
+            if ok and diffs >= 1:
+                repaired = "".join(repaired_prefix) + cand[p_len:]
+                if repaired != cand:
+                    return repaired, f"Repaired invoice number prefix '{cand_orig}' -> '{repaired}' from confirmed supplier template ({fp}*)"
+
+        # Case 2: Dropped 1-char fixed letter immediately before numeric serial (e.g. ABTMK-26/019506 -> ABTMK-26-I019506)
+        if len(cand) == t_len - 1 and len(ap) >= 3 and ap[-1].isalpha():
+            d_tail_len = t_len - len(ap)
+            if d_tail_len >= 4 and cand[-d_tail_len:].isdigit():
+                cand_lead = cand[:-d_tail_len]
+                exp_lead = ap[:-1]
+                if len(cand_lead) == len(exp_lead):
+                    lead_diffs = 0
+                    lead_ok = True
+                    for c_ch, e_ch in zip(cand_lead, exp_lead):
+                        if c_ch == e_ch:
+                            continue
+                        if e_ch in "-/" and c_ch in "-/. ":
+                            lead_diffs += 1
+                        else:
+                            lead_ok = False
+                            break
+                    if lead_ok and lead_diffs <= 1:
+                        repaired = ap + cand[-d_tail_len:]
+                        return repaired, f"Restored dropped prefix letter '{cand_orig}' -> '{repaired}' from confirmed supplier template ({ap}*)"
+
+    return cand_orig, ""
+
+
 def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str = "") -> Dict[str, Any]:
     seller = canon.get("seller") or {}
     buyer = canon.get("buyer") or {}
@@ -1241,6 +1420,22 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
 
     if _apply_client_supplier_rules(canon, db_path, seller_gstin, client_norm, meta):
         changed = True
+
+    # Repair OCR homoglyph/separator/dropped-letter prefix slips in invoiceNumber from supplier's confirmed bills
+    cur_inv_no = str(canon.get("invoiceNumber") or "").strip()
+    qr_ev = canon.get("qrEvidence") if isinstance(canon.get("qrEvidence"), dict) else {}
+    has_qr_docno = bool(str(qr_ev.get("docNo") or qr_ev.get("DocNo") or "").strip())
+    if cur_inv_no and not has_qr_docno and is_valid_gstin(cp_gstin):
+        rep_inv, rep_reason = repair_invoice_number_from_memory(
+            db_path,
+            cp_gstin,
+            cur_inv_no,
+            document_type=str(canon.get("documentType") or ""),
+        )
+        if rep_reason and rep_inv != cur_inv_no:
+            canon["invoiceNumber"] = rep_inv
+            meta["appliedRules"].append(rep_reason)
+            changed = True
 
     if changed:
         _refresh_canonical_after_memory(canon, client_norm)

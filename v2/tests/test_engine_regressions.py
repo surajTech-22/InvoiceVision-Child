@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.44")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.45")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4673,7 +4673,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.44")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.45")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4830,7 +4830,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.44")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.45")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5290,7 +5290,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.44")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.45")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5413,7 +5413,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.44")
+                self.assertEqual(health["workerVersion"], "2.10.45")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5614,7 +5614,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.44")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.45")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -8115,6 +8115,87 @@ Invoice NO: E87029
         })
         self.assertEqual(len(bc_norm["rows"]), 1)
         self.assertTrue(bc_norm["_audit"]["fully_balanced"])
+
+    def test_v21045_learned_supplier_invoice_number_template_repair(self):
+        """v2.10.45: Learn per-supplier fixed invoice-number prefix templates from confirmed bills and repair
+        OCR homoglyph/separator/dropped-letter prefix slips (e.g. ABTMK-26/1019506 -> ABTMK-26-I019506,
+        29M31G0003141841 -> 29M3100003141841) without altering serial rollovers, Credit Notes, or QR DocNo."""
+        import tempfile
+        import supplier_memory as sm
+        import gst_parser
+
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "supplier_memory.db")
+            sm.ensure_memory_db(db)
+            for inv in ("ABTMK-26-I020521", "ABTMK-26-I022847", "ABTMK-26-I029055", "ABTMK-26-I033369"):
+                sm.record_supplier_learning(
+                    db,
+                    gstin="29AAFCA9197E1Z9",
+                    canonical_name="Amazon Distributors Pvt.Ltd.",
+                    preferred_direction="Purchase",
+                    preferred_recognition_mode="Accounting Invoice",
+                    invoice_number=inv,
+                    client_gstin="29ABZPB5530G1ZE",
+                )
+            for inv in ("29M3100003397363", "29M3100003306358", "29M3100002486618", "29M3100002494347"):
+                sm.record_supplier_learning(
+                    db,
+                    gstin="29AACCM4684P1ZN",
+                    canonical_name="Metro",
+                    preferred_direction="Purchase",
+                    preferred_recognition_mode="Accounting Invoice",
+                    invoice_number=inv,
+                    client_gstin="29ABZPB5530G1ZE",
+                )
+
+            # Amazon OCR typos: 1/4/K for I, '/' for '-', and dropped 'I'
+            for bad, exp in (
+                ("ABTMK-26/1019506", "ABTMK-26-I019506"),
+                ("ABTMK-26-1042438", "ABTMK-26-I042438"),
+                ("ABTMK-26-4021836", "ABTMK-26-I021836"),
+                ("ABTMK-26-K024222", "ABTMK-26-I024222"),
+                ("ABTMK-26/019506", "ABTMK-26-I019506"),
+            ):
+                fixed, why = sm.repair_invoice_number_from_memory(db, "29AAFCA9197E1Z9", bad, "Tax Invoice")
+                self.assertEqual(fixed, exp, f"Failed repairing {bad}: {why}")
+                self.assertTrue(bool(why))
+
+            # Guards: rollover digit preserved, Credit Note untouched, Metro G->0 fixed
+            roll, roll_why = sm.repair_invoice_number_from_memory(db, "29AAFCA9197E1Z9", "ABTMK-26-I100001", "Tax Invoice")
+            self.assertEqual(roll, "ABTMK-26-I100001")
+            self.assertEqual(roll_why, "")
+
+            cn, cn_why = sm.repair_invoice_number_from_memory(db, "29AAFCA9197E1Z9", "ABTMK-26-C003975", "Credit Note")
+            self.assertEqual(cn, "ABTMK-26-C003975")
+            self.assertEqual(cn_why, "")
+
+            met, met_why = sm.repair_invoice_number_from_memory(db, "29AACCM4684P1ZN", "29M31G0003141841", "Tax Invoice")
+            self.assertEqual(met, "29M3100003141841")
+            self.assertTrue(bool(met_why))
+
+            # End-to-end via apply_supplier_memory & QR DocNo guard
+            canon = {
+                "invoiceNumber": "ABTMK-26/1019506",
+                "invoiceDate": "2026-07-31",
+                "documentType": "Tax Invoice",
+                "seller": {"name": "Amazon Distributors Pvt.Ltd.", "gstin": "29AAFCA9197E1Z9"},
+                "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+                "rows": [{"description": "ITEM", "taxable": 100.0, "gstRate": 5.0, "cgst": 2.5, "sgst": 2.5, "lineTotal": 105.0}],
+                "taxableTotal": 100.0, "cgstTotal": 2.5, "sgstTotal": 2.5, "invoiceTotal": 105.0,
+            }
+            sm.apply_supplier_memory(canon, db, client_gstin="29ABZPB5530G1ZE")
+            self.assertEqual(canon["invoiceNumber"], "ABTMK-26-I019506")
+
+            canon_qr = dict(canon, invoiceNumber="ABTMK-26-1019506", qrEvidence={"docNo": "ABTMK-26-1019506"})
+            sm.apply_supplier_memory(canon_qr, db, client_gstin="29ABZPB5530G1ZE")
+            self.assertEqual(canon_qr["invoiceNumber"], "ABTMK-26-1019506")
+
+            norm_repaired = gst_parser.normalize_canonical_dict(
+                dict(canon, invoiceNumber="ABTMK-26-1042438"),
+                known_client_gstin="29ABZPB5530G1ZE",
+                memory_db=db,
+            )
+            self.assertEqual(norm_repaired["invoiceNumber"], "ABTMK-26-I042438")
 
 
 if __name__ == "__main__":

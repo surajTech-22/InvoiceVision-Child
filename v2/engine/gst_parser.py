@@ -6498,6 +6498,14 @@ def normalize_canonical_dict(
                     s_gstin = _mg_h
                     if (not seller_name_val or seller_name_val.upper().startswith("REGISTERED NAME")) and _mn_h:
                         seller_name_val = str(_mn_h).strip()
+            _qr_ev_d = obj.get("qrEvidence") if isinstance(obj.get("qrEvidence"), dict) else {}
+            _has_qr_doc = bool(str(_qr_ev_d.get("docNo") or _qr_ev_d.get("DocNo") or "").strip())
+            if is_valid_gstin(s_gstin) and inv_no and not _has_qr_doc:
+                _rep_inv, _rep_why = _sm_heal.repair_invoice_number_from_memory(
+                    str(memory_db), s_gstin, inv_no, document_type=doc_type_val
+                )
+                if _rep_why and _rep_inv != inv_no:
+                    inv_no = _rep_inv
         except Exception:
             pass
 
