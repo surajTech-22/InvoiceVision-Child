@@ -1296,19 +1296,31 @@ class LlamaServerSession:
 
     @staticmethod
     def _detect_repetition_loop(text: str) -> Optional[int]:
-        """Detect stuck decoding loops: trailing identical blocks (16..800 chars), repeated/numbered lines,
-        repeated HTML table rows (ignoring serial number cell), runaway empty cells, or runaway blank lines."""
+        """O(N) zero-backtracking detector for stuck decoding loops: trailing identical blocks (16..800 chars),
+        repeated/numbered lines, repeated HTML table rows (ignoring serial number cell), runaway empty cells,
+        or runaway blank lines."""
         n = len(text)
         if n < 800:
             return None
-        # 1. Catch runaway blank/whitespace-only loops (e.g. 15+ blank lines)
-        m_ws = re.search(r"([ \t]*\n){15,}$", text)
+        tail4k = text[-4000:]
+        tail4k_off = n - len(tail4k)
+        # 1. Catch runaway blank/whitespace-only loops (15+ trailing blank lines — strictly \n-delimited, O(N))
+        m_ws = re.search(r"(?:\r?\n[ \t]*){15,}$", tail4k)
         if m_ws and len(m_ws.group(0)) >= 40:
-            return m_ws.start() + 2
-        # 2. Catch runaway empty HTML cells / empty rows (30+ consecutive empty <td></td> / <tr></tr>)
-        m_empty_td = re.search(r"(?:\s*<(?:t[dh]|tr)\b[^>]*>\s*</(?:t[dh]|tr)>\s*){30,}$", text, re.IGNORECASE)
-        if m_empty_td:
-            return m_empty_td.start()
+            return tail4k_off + m_ws.start() + 2
+        # 2. Catch runaway empty HTML cells/rows (30+ trailing empty <td></td> / <tr></tr> — strictly O(N), zero backtracking)
+        tail3k = text[-3000:]
+        tail3k_off = n - len(tail3k)
+        empty_spans = list(re.finditer(r"<(?:t[dh]|tr)\b[^>]*>[ \t\r\n]*</(?:t[dh]|tr)>", tail3k, re.IGNORECASE))
+        if len(empty_spans) >= 30 and not tail3k[empty_spans[-1].end():].strip():
+            run_start_idx = len(empty_spans) - 1
+            while run_start_idx > 0:
+                gap = tail3k[empty_spans[run_start_idx - 1].end():empty_spans[run_start_idx].start()]
+                if gap.strip():
+                    break
+                run_start_idx -= 1
+            if (len(empty_spans) - run_start_idx) >= 30:
+                return tail3k_off + empty_spans[run_start_idx].start()
         # 3. Catch trailing identical character blocks (16..800 chars, including full 18-column HTML rows)
         for win, reps in (
             (16, 10), (24, 8), (32, 7), (40, 6), (64, 6), (96, 6),

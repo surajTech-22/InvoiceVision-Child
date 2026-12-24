@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.42")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.43")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4673,7 +4673,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.42")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.43")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4830,7 +4830,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.42")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.43")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5290,7 +5290,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.42")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.43")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5413,7 +5413,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.42")
+                self.assertEqual(health["workerVersion"], "2.10.43")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5614,7 +5614,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.42")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.43")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -7867,9 +7867,13 @@ Invoice NO: E87029
         trim_idx = hm.LlamaServerSession._detect_repetition_loop(pad + loop_rows)
         self.assertIsNotNone(trim_idx)
         self.assertLess(trim_idx, len(pad + loop_rows))
-        # Empty <td> runaway guard
-        empty_run = pad + ("<td></td>" * 35)
+        # Empty <td> runaway guard (O(N), zero regex backtracking on indented HTML!)
+        empty_run = pad + ("      <td></td>\n" * 35)
         self.assertIsNotNone(hm.LlamaServerSession._detect_repetition_loop(empty_run))
+        adversarial_indented = pad + ("      <td></td>\n" * 28) + "      <td>RealCell</td>\n"
+        t_adv = __import__("time").monotonic()
+        self.assertIsNone(hm.LlamaServerSession._detect_repetition_loop(adversarial_indented))
+        self.assertLess(__import__("time").monotonic() - t_adv, 0.2)
 
         # 2. Truncated-page band splicing (23-row Nandi Marketing Page 1 + bottom continuation band)
         self.assertTrue(bm.ManagerAgent._is_hallucinated_band_output("The total amount is $2,000.00. Note: The above table is a simplified representation."))
