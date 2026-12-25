@@ -1134,6 +1134,54 @@ def lookup_layout_rules(
             except Exception:
                 pass
 
+        # FTS5 fallback retrieval when vector similarity returned no exemplars
+        if not empty["similarExamples"] and (sg or fp.get("headerSignature")):
+            try:
+                fts_terms: List[str] = []
+                if sg:
+                    fts_terms.append(sg)
+                for tok in re.findall(r"[A-Za-z0-9]{3,}", str(fp.get("headerSignature") or ""))[:6]:
+                    fts_terms.append(tok)
+                if fts_terms:
+                    q_fts = " OR ".join(f'"{t}"' for t in fts_terms[:7])
+                    fts_rows = conn.execute(
+                        """
+                        SELECT e.id, e.supplier_gstin, e.supplier_name, e.layout_hash,
+                               e.header_signature, e.invoice_number, e.ocr_excerpt,
+                               e.resolved_summary_json, e.rule_json
+                        FROM layout_examples_fts f
+                        JOIN layout_memory_examples e ON e.id = f.example_id
+                        WHERE layout_examples_fts MATCH ?
+                        ORDER BY bm25(layout_examples_fts) ASC
+                        LIMIT 3
+                        """,
+                        (q_fts,),
+                    ).fetchall()
+                    for fr in fts_rows:
+                        try:
+                            s_obj = json.loads(fr["resolved_summary_json"] or "{}")
+                        except Exception:
+                            s_obj = {}
+                        try:
+                            r_obj = json.loads(fr["rule_json"] or "{}")
+                        except Exception:
+                            r_obj = {}
+                        empty["similarExamples"].append({
+                            "id": int(fr["id"]),
+                            "similarity": 0.75,
+                            "supplierGstin": fr["supplier_gstin"],
+                            "supplierName": fr["supplier_name"],
+                            "layoutHash": fr["layout_hash"],
+                            "headerSignature": fr["header_signature"],
+                            "invoiceNumber": fr["invoice_number"],
+                            "ocrExcerpt": fr["ocr_excerpt"],
+                            "resolvedSummary": s_obj,
+                            "rule": r_obj,
+                            "retrieval": "fts5",
+                        })
+            except Exception:
+                pass
+
         # Attach recent supplier_corrections (support live `(gstin, invoice_number, field_diffs_json, learned_utc)` and legacy schema)
         corrections: List[Dict[str, Any]] = []
         if sg:
@@ -1152,6 +1200,10 @@ def lookup_layout_rules(
                         """,
                         (sg,),
                     ).fetchall()
+                    _SKIP_META_KEYS = {
+                        "originalOcrName", "verifiedName", "changedFields",
+                        "direction", "recognitionMode", "lineCount", "invoiceTotal", "taxableTotal",
+                    }
                     for r in c_rows:
                         try:
                             diffs = json.loads(str(r["field_diffs_json"] or "{}"))
@@ -1161,10 +1213,23 @@ def lookup_layout_rules(
                             if "originalOcrName" in diffs and "verifiedName" in diffs:
                                 o_n = str(diffs.get("originalOcrName") or "").strip()
                                 v_n = str(diffs.get("verifiedName") or "").strip()
-                                if v_n:
+                                if v_n and o_n != v_n:
                                     corrections.append({"field": "seller.name", "from": o_n, "to": v_n})
+                            # Read nested C# MobileSupplierMemoryStore `changedFields` map first
+                            cf = diffs.get("changedFields")
+                            if isinstance(cf, dict):
+                                for fk, fv in cf.items():
+                                    if isinstance(fv, dict) and ("from" in fv or "to" in fv or "verified" in fv):
+                                        corrections.append({
+                                            "field": str(fk),
+                                            "from": str(fv.get("from", fv.get("original", ""))),
+                                            "to": str(fv.get("to", fv.get("verified", ""))),
+                                        })
+                                    elif fv is not None and str(fv).strip():
+                                        corrections.append({"field": str(fk), "from": "", "to": str(fv).strip()})
+                            # Also read any flat top-level {field: {from, to}} entries
                             for fk, fv in diffs.items():
-                                if fk in ("originalOcrName", "verifiedName"):
+                                if fk in _SKIP_META_KEYS:
                                     continue
                                 if isinstance(fv, dict) and ("from" in fv or "to" in fv or "verified" in fv):
                                     corrections.append({

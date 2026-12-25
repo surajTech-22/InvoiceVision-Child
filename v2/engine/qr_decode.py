@@ -35,8 +35,12 @@ def parse_upi_invoice_meta(raw_text: str) -> Optional[Dict[str, Any]]:
         if not re.fullmatch(r"[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]", gstin):
             gstin = ""
         inv_no = (lowered.get("invoiceno") or lowered.get("tr") or "").strip()
+        inv_dt_raw = (lowered.get("invoicedate") or lowered.get("td") or "").strip()
+        inv_dt = inv_dt_raw.split(" ")[0].split("T")[0].strip() if inv_dt_raw else ""
         payee = (lowered.get("pn") or "").strip()
         amt = (lowered.get("am") or "").strip()
+        upi_pa = (lowered.get("pa") or "").strip()
+        upi_tn = (lowered.get("tn") or "").strip()
         upi_cgst = upi_sgst = upi_igst = upi_cess = 0.0
         brkup = (lowered.get("gstbrkup") or "").strip()
         if brkup:
@@ -58,7 +62,10 @@ def parse_upi_invoice_meta(raw_text: str) -> Optional[Dict[str, Any]]:
             "sellerGstin": gstin,
             "payeeName": payee,
             "invoiceNo": inv_no,
+            "invoiceDate": inv_dt,
             "amount": amt,
+            "vpa": upi_pa,
+            "note": upi_tn,
             "cgst": round(upi_cgst, 2),
             "sgst": round(upi_sgst, 2),
             "igst": round(upi_igst, 2),
@@ -99,42 +106,92 @@ def parse_einvoice_jwt(raw_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _try_wechat_sr_qr(img_bgr: np.ndarray) -> List[tuple[str, Optional[tuple[float, float, float, float]]]]:
+    """Optional WeChatQRCode CNN Super-Resolution fallback when opencv-contrib C++ binding is present."""
+    cls = getattr(cv2, "wechat_qrcode_WeChatQRCode", None)
+    if cls is None and hasattr(cv2, "wechat_qrcode"):
+        cls = getattr(cv2.wechat_qrcode, "WeChatQRCode", None)
+    if cls is None:
+        return []
+    out: List[tuple[str, Optional[tuple[float, float, float, float]]]] = []
+    h, w = img_bgr.shape[:2]
+    try:
+        det = cls()
+        texts, pts = det.detectAndDecode(img_bgr)
+        for idx_t, txt in enumerate(texts or ()):
+            if not txt:
+                continue
+            box_norm: Optional[tuple[float, float, float, float]] = None
+            try:
+                if pts is not None and idx_t < len(pts):
+                    poly = pts[idx_t]
+                    xs = [float(p[0]) / max(1, w) for p in poly]
+                    ys = [float(p[1]) / max(1, h) for p in poly]
+                    box_norm = (round(max(0.0, min(xs)), 4), round(max(0.0, min(ys)), 4), round(min(1.0, max(xs)), 4), round(min(1.0, max(ys)), 4))
+            except Exception:
+                box_norm = None
+            out.append((str(txt), box_norm))
+    except Exception:
+        return []
+    return out
+
+
 def _scan_array_with_boxes(
     img_bgr: np.ndarray,
     qr_det: cv2.QRCodeDetector,
     use_cv2: bool = True,
+    try_global_binarizer: bool = False,
 ) -> List[tuple[str, Optional[tuple[float, float, float, float]]]]:
     """Return list of (decoded_text, norm_box_in_img_bgr) pairs."""
     found: List[tuple[str, Optional[tuple[float, float, float, float]]]] = []
+    seen_local: set[str] = set()
     h, w = img_bgr.shape[:2]
-    try:
-        for res in zxingcpp.read_barcodes(img_bgr, try_rotate=True, try_downscale=True):
-            if not res.text:
-                continue
-            box_norm: Optional[tuple[float, float, float, float]] = None
-            try:
-                pos = res.position
-                xs = [
-                    float(pos.top_left.x) / max(1, w),
-                    float(pos.top_right.x) / max(1, w),
-                    float(pos.bottom_right.x) / max(1, w),
-                    float(pos.bottom_left.x) / max(1, w),
-                ]
-                ys = [
-                    float(pos.top_left.y) / max(1, h),
-                    float(pos.top_right.y) / max(1, h),
-                    float(pos.bottom_right.y) / max(1, h),
-                    float(pos.bottom_left.y) / max(1, h),
-                ]
-                bx1, by1 = max(0.0, min(xs)), max(0.0, min(ys))
-                bx2, by2 = min(1.0, max(xs)), min(1.0, max(ys))
-                if bx2 > bx1 + 0.005 and by2 > by1 + 0.005:
-                    box_norm = (round(bx1, 4), round(by1, 4), round(bx2, 4), round(by2, 4))
-            except Exception:
-                box_norm = None
-            found.append((res.text, box_norm))
-    except Exception:
-        pass
+    binarizers = (
+        [zxingcpp.Binarizer.LocalAverage, zxingcpp.Binarizer.GlobalHistogram]
+        if try_global_binarizer
+        else [zxingcpp.Binarizer.LocalAverage]
+    )
+    for bzr in binarizers:
+        try:
+            for res in zxingcpp.read_barcodes(
+                img_bgr,
+                formats=zxingcpp.BarcodeFormat.QRCode,
+                binarizer=bzr,
+                try_rotate=True,
+                try_downscale=True,
+            ):
+                if not res.text or res.text in seen_local:
+                    continue
+                seen_local.add(res.text)
+                box_norm: Optional[tuple[float, float, float, float]] = None
+                try:
+                    pos = res.position
+                    xs = [
+                        float(pos.top_left.x) / max(1, w),
+                        float(pos.top_right.x) / max(1, w),
+                        float(pos.bottom_right.x) / max(1, w),
+                        float(pos.bottom_left.x) / max(1, w),
+                    ]
+                    ys = [
+                        float(pos.top_left.y) / max(1, h),
+                        float(pos.top_right.y) / max(1, h),
+                        float(pos.bottom_right.y) / max(1, h),
+                        float(pos.bottom_left.y) / max(1, h),
+                    ]
+                    bx1, by1 = max(0.0, min(xs)), max(0.0, min(ys))
+                    bx2, by2 = min(1.0, max(xs)), min(1.0, max(ys))
+                    if bx2 > bx1 + 0.005 and by2 > by1 + 0.005:
+                        box_norm = (round(bx1, 4), round(by1, 4), round(bx2, 4), round(by2, 4))
+                except Exception:
+                    box_norm = None
+                found.append((res.text, box_norm))
+        except Exception:
+            pass
+    if not found:
+        for wt, wb in _try_wechat_sr_qr(img_bgr):
+            if wt not in seen_local:
+                seen_local.add(wt)
+                found.append((wt, wb))
     if not use_cv2 or found:
         return found
     try:
@@ -185,18 +242,25 @@ def _prep_variants(crop_bgr: np.ndarray, heavy: bool = False) -> List[tuple]:
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
     out.append(("clahe", cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR)))
     if heavy:
+        # Adaptive Gaussian threshold handles uneven mobile shadows & glare far better than global Otsu alone
+        adapt = cv2.adaptiveThreshold(clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 8)
+        out.append(("adapt", cv2.cvtColor(adapt, cv2.COLOR_GRAY2BGR)))
         _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         out.append(("otsu", cv2.cvtColor(otsu, cv2.COLOR_GRAY2BGR)))
-        if max(h, w) <= 2200:
-            up2 = cv2.resize(crop_bgr, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        if max(h, w) >= 1600:
+            # Downscale pass removes moire / camera grain on 12MP-48MP phone captures
+            down = cv2.resize(crop_bgr, None, fx=0.65, fy=0.65, interpolation=cv2.INTER_AREA)
+            out.append(("down065", down))
+        if max(h, w) <= 3200:
+            scale_up = 2.0 if max(h, w) <= 2200 else 1.5
+            up2 = cv2.resize(crop_bgr, None, fx=scale_up, fy=scale_up, interpolation=cv2.INTER_CUBIC)
             out.append(("up2", up2))
             up2_gray = cv2.cvtColor(up2, cv2.COLOR_BGR2GRAY)
             up2_clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(up2_gray)
             out.append(("up2_clahe", cv2.cvtColor(up2_clahe, cv2.COLOR_GRAY2BGR)))
-            if max(h, w) <= 1400:
-                blur = cv2.GaussianBlur(up2_gray, (0, 0), 1.0)
-                sharp = cv2.addWeighted(up2_gray, 1.6, blur, -0.6, 0)
-                out.append(("up2_sharp", cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)))
+            blur = cv2.GaussianBlur(up2_clahe, (0, 0), 1.0)
+            sharp = cv2.addWeighted(up2_clahe, 1.7, blur, -0.7, 0)
+            out.append(("up2_sharp", cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)))
     return out
 
 
@@ -229,7 +293,7 @@ def _decode_single(image_path: str) -> Dict[str, Any]:
         for vname, var in _prep_variants(region_bgr, heavy=heavy):
             if stop_event.is_set():
                 return False
-            hits = _scan_array_with_boxes(var, qr_det, use_cv2=(not heavy))
+            hits = _scan_array_with_boxes(var, qr_det, use_cv2=(not heavy), try_global_binarizer=heavy)
             for t, local_box in hits:
                 parsed = parse_einvoice_jwt(t)
                 mapped_box: Optional[List[float]] = None
@@ -261,40 +325,24 @@ def _decode_single(image_path: str) -> Dict[str, Any]:
     # Fast path: zxingcpp.read_barcodes(try_rotate=True) natively checks 0/90/180/270 in C++
     if not try_region("full_rot0", img_bgr, heavy=False, roi_frac=(0.0, 0.0, 1.0, 1.0)):
         h, w = full_h, full_w
-        # Wave 1: lightweight quadrant + top strip scan across natural orientation
+        # Wave 1: overlapping quadrant + top/bottom/center strips so centered QRs are never sliced
         quads = [
-            ("quad_tr", img_bgr[0:int(h * 0.50), int(w * 0.50):w], (0.50, 0.0, 1.0, 0.50)),
-            ("quad_br", img_bgr[int(h * 0.50):h, int(w * 0.50):w], (0.50, 0.50, 1.0, 1.0)),
-            ("quad_tl", img_bgr[0:int(h * 0.50), 0:int(w * 0.50)], (0.0, 0.0, 0.50, 0.50)),
-            ("quad_bl", img_bgr[int(h * 0.50):h, 0:int(w * 0.50)], (0.0, 0.50, 0.50, 1.0)),
+            ("quad_tr", img_bgr[0:int(h * 0.55), int(w * 0.45):w], (0.45, 0.0, 1.0, 0.55)),
+            ("quad_br", img_bgr[int(h * 0.45):h, int(w * 0.45):w], (0.45, 0.45, 1.0, 1.0)),
+            ("quad_tl", img_bgr[0:int(h * 0.55), 0:int(w * 0.55)], (0.0, 0.0, 0.55, 0.55)),
+            ("quad_bl", img_bgr[int(h * 0.45):h, 0:int(w * 0.55)], (0.0, 0.45, 0.55, 1.0)),
             ("quad_mid_r", img_bgr[int(h * 0.15):int(h * 0.65), int(w * 0.45):w], (0.45, 0.15, 1.0, 0.65)),
             ("top_50", img_bgr[0:int(h * 0.50), 0:w], (0.0, 0.0, 1.0, 0.50)),
+            ("bottom_50", img_bgr[int(h * 0.50):h, 0:w], (0.0, 0.50, 1.0, 1.0)),
         ]
         with ThreadPoolExecutor(max_workers=6, thread_name_prefix="QRChild") as pool:
             for f in [pool.submit(try_region, rn, reg, False, rf) for rn, reg, rf in quads]:
                 f.result()
             if not stop_event.is_set():
-                # Wave 2: upscaled/otsu zxingcpp pass on top header strip and corner quadrants
-                heavy_rois = [quads[5], quads[0], quads[2], quads[1], quads[3]]
+                # Wave 2: upscaled/adaptive/global-binarizer pass across all overlapping header/corner ROIs
+                heavy_rois = [quads[0], quads[5], quads[4], quads[2], quads[1], quads[6], quads[3]]
                 for f in [pool.submit(try_region, rn, reg, True, rf) for rn, reg, rf in heavy_rois]:
                     f.result()
-            if not stop_event.is_set() and "zxingcpp" not in globals():
-                # Wave 3: rotated quadrants fallback ONLY when zxingcpp native try_rotate is unavailable
-                rot_tasks: List[tuple] = []
-                for rot_name, k in [("rot90", 1), ("rot270", 3), ("rot180", 2)]:
-                    rot_img = np.rot90(img_bgr, k).copy()
-                    rh, rw = rot_img.shape[:2]
-                    rot_tasks.extend([
-                        (f"{rot_name}_tr", rot_img[0:int(rh * 0.50), int(rw * 0.50):rw]),
-                        (f"{rot_name}_br", rot_img[int(rh * 0.50):rh, int(rw * 0.50):rw]),
-                        (f"{rot_name}_tl", rot_img[0:int(rh * 0.50), 0:int(rw * 0.50)]),
-                        (f"{rot_name}_bl", rot_img[int(rh * 0.50):rh, 0:int(rw * 0.50)]),
-                    ])
-                for b0 in range(0, len(rot_tasks), 4):
-                    if stop_event.is_set():
-                        break
-                    for f in [pool.submit(try_region, rn, reg, True) for rn, reg in rot_tasks[b0:b0 + 4]]:
-                        f.result()
 
     return {
         "raw_codes": raw_codes,

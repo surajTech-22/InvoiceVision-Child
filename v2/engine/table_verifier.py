@@ -21,7 +21,9 @@ _HALF_RATE_SET = {1.5, 2.5, 6.0, 9.0, 14.0}
 _HSN_HDR_DESC_RE = re.compile(r"^\s*hsn(?:\s*/\s*sac)?\s*[:\-]?\s*([\d.\s]{4,16})\s*$", re.IGNORECASE)
 _SUMMARY_SECTION_RE = re.compile(
     r"^\s*(?:scheme\s+discount\s+details|total\s+scheme\s+discount|less\s*:\s*disc|discount\s+allowed|"
-    r"amount\s+(?:chargeable|in\s+words)|for\s+[a-z0-9]|declaration|e\.?\s*&\s*o\.?\s*e|"
+    r"amount\s+(?:chargeable|in\s+words)|authori[sz]ed\s+signatory|"
+    r"for\s+[a-z0-9&.,\s]{2,50}\b(?:pvt\.?|private|ltd\.?|limited|llp|traders|enterprises|agencies|marketing|distributors|industries|company|co\.?)\s*$|"
+    r"declaration|e\.?\s*&\s*o\.?\s*e|"
     r"gross\s*/\s*gst\s*totals?|grand\s*total|net\s+payable|net\s+invoice\s+amount|sub\s*total|subtotal)\b",
     re.IGNORECASE,
 )
@@ -204,6 +206,7 @@ def _verify_single_table(
     spatial_lines: List[List[Dict[str, Any]]],
     summary_taxable: float,
     invoice_total: float,
+    full_page_ocr_text: str = "",
 ) -> Tuple[str, Dict[str, Any]]:
     report: Dict[str, Any] = {
         "hsnRows": [],
@@ -286,11 +289,16 @@ def _verify_single_table(
         return _parse_num(r[taxable_idx]) if (0 <= taxable_idx < len(r)) else 0.0
 
     # 1. Truncate footer summary / discount-details / secondary HSN tax summary sections embedded inside tbody
+    hsn_idx = col_map["hsn"][0] if col_map["hsn"] else -1
     trimmed_rows: List[List[str]] = []
     for r in data_rows:
         d_txt = r[desc_idx] if desc_idx < len(r) else ""
         joined_row = " ".join(c for c in r if c).strip()
-        if trimmed_rows and _SUMMARY_SECTION_RE.match(d_txt or joined_row):
+        row_has_item_evidence = (
+            (0 <= hsn_idx < len(r) and bool(re.search(r"\b\d{4,8}\b", r[hsn_idx])))
+            and (_row_taxable(r) > 0.0 or (0 <= net_idx < len(r) and _parse_num(r[net_idx]) > 0.0))
+        )
+        if trimmed_rows and not row_has_item_evidence and _SUMMARY_SECTION_RE.match(d_txt or joined_row):
             report["droppedRows"].append(joined_row[:80])
             # Stop keeping further rows once summary/scheme footer section starts (except if blank rows remain)
             break
@@ -420,7 +428,7 @@ def _verify_single_table(
         # Repair individual shifted item row if Gross - abs(Disc) is printed cleanly and contradicts wrong Taxable
         exp_tx = _row_gross_minus_disc(r)
         if exp_tx is not None and exp_tx > 0.0 and taxable_idx >= 0 and abs(exp_tx - tx_v) > 2.0:
-            # Verify via spatial line tokens OR tax percentage consistency
+            # Verify via spatial line tokens, full_page_ocr_text, OR tax percentage consistency
             line_tokens_ok = not spatial_lines
             d_words = [w for w in re.findall(r"[a-z0-9]{3,}", d_txt.lower()) if not w.isdigit()]
             for sln in spatial_lines:
@@ -430,24 +438,42 @@ def _verify_single_table(
                     if any(abs(n - exp_tx) <= 0.60 for n in ln_nums):
                         line_tokens_ok = True
                     break
+            if not line_tokens_ok and full_page_ocr_text:
+                if f"{exp_tx:.2f}" in full_page_ocr_text.replace(",", ""):
+                    line_tokens_ok = True
             if line_tokens_ok:
                 r[taxable_idx] = f"{exp_tx:.2f}"
-                # Find active GST rate on row
+                # Find active GST rate on row (CGST+SGST, IGST, or combined GST%)
+                igst_pct_vals = [
+                    _parse_num(r[pi])
+                    for pi in col_map["igst_pct"]
+                    if pi < len(r) and _parse_num(r[pi]) in _RATE_SET and _parse_num(r[pi]) > 0.0
+                ]
                 pct_vals = [
                     _parse_num(r[pi])
                     for pi in (col_map["cgst_pct"] + col_map["sgst_pct"])
-                    if pi < len(r) and _parse_num(r[pi]) in _RATE_SET
+                    if pi < len(r) and _parse_num(r[pi]) in _RATE_SET and _parse_num(r[pi]) > 0.0
                 ]
-                gst_rt = pct_vals[0] * 2.0 if pct_vals else 0.0
+                is_igst_row = bool(igst_pct_vals) or (
+                    bool(col_map["igst_amt"])
+                    and sum(_parse_num(r[ii]) for ii in col_map["igst_amt"] if ii < len(r)) > 0.0
+                    and not pct_vals
+                )
+                gst_rt = igst_pct_vals[0] if igst_pct_vals else (pct_vals[0] * 2.0 if pct_vals else 0.0)
                 if gst_rt == 0.0 and col_map["gst_pct"]:
                     for gi in col_map["gst_pct"]:
                         gv = _parse_num(r[gi]) if gi < len(r) else 0.0
-                        if gv in _RATE_SET:
+                        if gv in _RATE_SET and gv > 0.0:
                             gst_rt = gv
                             break
                 if gst_rt > 0:
-                    half_tax = _round2(exp_tx * gst_rt / 200.0)
-                    if col_map["cgst_amt"] and col_map["sgst_amt"]:
+                    if is_igst_row and col_map["igst_amt"]:
+                        igst_tax = _round2(exp_tx * gst_rt / 100.0)
+                        r[col_map["igst_amt"][0]] = f"{igst_tax:.2f}"
+                        if 0 <= net_idx < len(r):
+                            r[net_idx] = f"{_round2(exp_tx + igst_tax):.2f}"
+                    elif col_map["cgst_amt"] and col_map["sgst_amt"]:
+                        half_tax = _round2(exp_tx * gst_rt / 200.0)
                         r[col_map["cgst_amt"][0]] = f"{half_tax:.2f}"
                         r[col_map["sgst_amt"][0]] = f"{half_tax:.2f}"
                         if 0 <= net_idx < len(r):
@@ -486,6 +512,7 @@ def verify_and_repair_table_html(
             spatial_lines,
             summary_taxable=float(summary_taxable or 0.0),
             invoice_total=float(invoice_total or 0.0),
+            full_page_ocr_text=str(full_page_ocr_text or ""),
         )
         agg_report["hsnRows"].extend(sub_rep["hsnRows"])
         agg_report["freeRows"].extend(sub_rep["freeRows"])

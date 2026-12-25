@@ -415,8 +415,22 @@ public partial class MainWindow : Window
         _currentResult.CgstTotal = ParseDec(CgstTotalBox.Text);
         _currentResult.SgstTotal = ParseDec(SgstTotalBox.Text);
         _currentResult.IgstTotal = ParseDec(IgstTotalBox.Text);
-        _currentResult.CreditNoteTotal = Math.Abs(ParseDec(CreditNoteBox.Text));
-        _currentResult.PostTaxDiscountTotal = 0m;
+        var enteredDed = Math.Abs(ParseDec(CreditNoteBox.Text));
+        var existingCombined = _currentResult.CreditNoteTotal > 0m && _currentResult.PostTaxDiscountTotal > 0m &&
+            Math.Abs(_currentResult.CreditNoteTotal - _currentResult.PostTaxDiscountTotal) > 0.01m
+            ? _currentResult.CreditNoteTotal + _currentResult.PostTaxDiscountTotal
+            : Math.Max(_currentResult.CreditNoteTotal, _currentResult.PostTaxDiscountTotal);
+        if (Math.Abs(enteredDed - existingCombined) > 0.005m)
+        {
+            // User explicitly edited the deduction box: assign cleanly without wiping PostTaxDiscountTotal when unchanged
+            if (_currentResult.PostTaxDiscountTotal > 0m && _currentResult.CreditNoteTotal == 0m)
+                _currentResult.PostTaxDiscountTotal = enteredDed;
+            else
+            {
+                _currentResult.CreditNoteTotal = enteredDed;
+                _currentResult.PostTaxDiscountTotal = 0m;
+            }
+        }
         _currentResult.RoundOff = ParseDec(RoundOffBox.Text);
         _currentResult.InvoiceTotal = ParseDec(InvoiceTotalBox.Text);
         _currentResult.Rows = _rows.ToList();

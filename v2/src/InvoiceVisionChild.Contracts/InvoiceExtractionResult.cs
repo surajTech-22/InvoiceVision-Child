@@ -106,6 +106,9 @@ public sealed class InvoiceExtractionResult
     [JsonPropertyName("creditNoteTotal")]
     public decimal CreditNoteTotal { get; set; }
 
+    [JsonPropertyName("otherCharges")]
+    public decimal OtherCharges { get; set; }
+
     [JsonPropertyName("roundOff")]
     public decimal RoundOff { get; set; }
 
@@ -177,6 +180,9 @@ public sealed class InvoiceExtractionResult
 
     [JsonPropertyName("separateInvoiceSummary")]
     public string SeparateInvoiceSummary { get; set; } = string.Empty;
+
+    [JsonPropertyName("verificationRoute")]
+    public System.Text.Json.JsonElement? VerificationRoute { get; set; }
 }
 
 public sealed class SupplierMemorySummary

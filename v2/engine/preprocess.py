@@ -432,6 +432,48 @@ def _predict_paddlex(model: object, image_path: Path) -> List[object]:
     return _run_on_paddlex_thread(_run)  # type: ignore[return-value]
 
 
+_ORI_CONFIDENCE_THRESHOLD = 0.65
+
+
+def _is_crisp_digital_or_flat_scan(img_bgr: np.ndarray, page_path: Optional[Path] = None) -> bool:
+    """Detect born-digital PDF renders or flat white-background flatbed scans where neural UVDoc
+    resampling and Gaussian-division/CLAHE lighting normalization degrade 6-8pt text sharpness."""
+    try:
+        if page_path is not None and "_pdf_p" in page_path.stem.lower():
+            return True
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        # Sample border pixels + overall paper percentile
+        p50 = float(np.percentile(gray, 50))
+        p85 = float(np.percentile(gray, 85))
+        border_vals = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+        border_med = float(np.median(border_vals))
+        # Flat digital render / clean flatbed scan: very bright uniform white page & bright border
+        if p50 >= 242.0 and p85 >= 250.0 and border_med >= 235.0:
+            hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+            sat_p90 = float(np.percentile(hsv[:, :, 1], 90))
+            if sat_p90 <= 25.0:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _save_exif_normalized_temp(img_bgr: np.ndarray, page_path: Path, dst_dir: Path) -> Path:
+    """Ensure PaddleX reads the exact EXIF-transposed pixels so JPEG EXIF orientation is never doubled."""
+    try:
+        with Image.open(page_path) as im:
+            exif = im.getexif()
+            ori_tag = int(exif.get(274, 1)) if exif else 1
+        if ori_tag == 1:
+            return page_path
+    except Exception:
+        return page_path
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    tmp_exif = dst_dir / f"{page_path.stem}_exif0.png"
+    cv2.imwrite(str(tmp_exif), img_bgr)
+    return tmp_exif
+
+
 def orient_image_upright(img_path: Path, dst_path: Path, paddlex_cache_dir: Optional[Path] = None) -> Path:
     """Detect page orientation with singleton PP-LCNet_x1_0_doc_ori and rotate upright when needed."""
     img_path = Path(img_path)
@@ -448,9 +490,18 @@ def orient_image_upright(img_path: Path, dst_path: Path, paddlex_cache_dir: Opti
             "180": cv2.ROTATE_180,
             "270": cv2.ROTATE_90_CLOCKWISE,
         }
-        ori_res = _predict_paddlex(ori_model, img_path)
-        ori_label = str((ori_res[0].get("label_names") or ["0"])[0]) if ori_res else "0"
-        rot_code = rot_map.get(ori_label)
+        ori_input = _save_exif_normalized_temp(img_bgr, img_path, dst_path.parent)
+        ori_res = _predict_paddlex(ori_model, ori_input)
+        ori_label = "0"
+        ori_score = 0.0
+        if ori_res:
+            r0 = ori_res[0]
+            labels = r0.get("label_names") or []
+            scores = r0.get("scores") or []
+            if labels:
+                ori_label = str(labels[0])
+                ori_score = float(scores[0]) if scores else 0.0
+        rot_code = rot_map.get(ori_label) if ori_score >= _ORI_CONFIDENCE_THRESHOLD else None
         if rot_code is None:
             return img_path
         dst_path.parent.mkdir(parents=True, exist_ok=True)
@@ -504,7 +555,7 @@ def crop_table_region(
     if img is None:
         return p2_img_path
     h, w = img.shape[:2]
-    if h < 400 or h < w:
+    if h < 400:
         return p2_img_path
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -550,7 +601,8 @@ def _preprocess_single_page(
         progress_cb(f"Preprocessing page {idx}/{total} (orientation, crop, UVDoc dewarp)...")
     img_p0 = load_exif_bgr(str(page_path))
 
-    ori_res = _predict_paddlex(ori_model, page_path)
+    ori_input = _save_exif_normalized_temp(img_p0, page_path, p2_dir)
+    ori_res = _predict_paddlex(ori_model, ori_input)
     ori_label = "0"
     ori_score = 0.0
     if ori_res:
@@ -561,33 +613,44 @@ def _preprocess_single_page(
             ori_label = str(labels[0])
             ori_score = float(scores[0]) if scores else 0.0
 
+    # Gate rotation on minimum orientation confidence so low-confidence guesses never flip upright bills
+    applied_ori = ori_label if ori_score >= _ORI_CONFIDENCE_THRESHOLD else "0"
     img_rot = img_p0
-    if ori_label in rot_map and rot_map[ori_label] is not None:
-        img_rot = cv2.rotate(img_p0, rot_map[ori_label])
+    if applied_ori in rot_map and rot_map[applied_ori] is not None:
+        img_rot = cv2.rotate(img_p0, rot_map[applied_ori])
 
-    img_p1, crop_info = safe_sheet_crop(img_rot)
-    img_p1_capped = resize_max_side(img_p1, 2048)
-    p1_path = p2_dir / f"{page_path.stem}_p1.png"
-    cv2.imwrite(str(p1_path), img_p1_capped)
-
-    unwarp_res = _predict_paddlex(unwarp_model, p1_path)
-    if unwarp_res and "doctr_img" in unwarp_res[0] and isinstance(unwarp_res[0]["doctr_img"], np.ndarray):
-        img_uv_bgr = cv2.cvtColor(unwarp_res[0]["doctr_img"], cv2.COLOR_RGB2BGR)
+    is_crisp_digital = _is_crisp_digital_or_flat_scan(img_rot, page_path=page_path)
+    if is_crisp_digital:
+        # Preserve razor-sharp strokes & 6-8pt numerals on born-digital PDFs and crisp flat scans
+        crop_info = "crisp_digital_bypass"
+        img_p2 = resize_max_side(img_rot, max_side)
     else:
-        img_uv_bgr = img_p1_capped
+        img_p1, crop_info = safe_sheet_crop(img_rot)
+        img_p1_capped = resize_max_side(img_p1, 2048)
+        p1_path = p2_dir / f"{page_path.stem}_p1.png"
+        cv2.imwrite(str(p1_path), img_p1_capped)
 
-    img_clean = normalize_lighting_gentle(img_uv_bgr)
-    img_p2 = resize_max_side(img_clean, max_side)
+        unwarp_res = _predict_paddlex(unwarp_model, p1_path)
+        if unwarp_res and "doctr_img" in unwarp_res[0] and isinstance(unwarp_res[0]["doctr_img"], np.ndarray):
+            img_uv_bgr = cv2.cvtColor(unwarp_res[0]["doctr_img"], cv2.COLOR_RGB2BGR)
+        else:
+            img_uv_bgr = img_p1_capped
+
+        img_clean = normalize_lighting_gentle(img_uv_bgr)
+        img_p2 = resize_max_side(img_clean, max_side)
+
     p2_path = p2_dir / f"{page_path.stem}_p2.png"
     cv2.imwrite(str(p2_path), img_p2)
 
     return {
         "raw_page": str(page_path),
         "p2_path": str(p2_path),
-        "ori_label": ori_label,
+        "ori_label": applied_ori,
         "ori_score": round(ori_score, 4),
+        "ori_detected": True,
         "crop_info": crop_info,
         "p2_shape": list(img_p2.shape[:2]),
+        "prep_mode": "digital_crisp" if is_crisp_digital else "paddlex_p2",
     }
 
 
@@ -604,9 +667,13 @@ def _preprocess_single_page_opencv_fallback(
     if progress_cb:
         progress_cb(f"Preprocessing page {idx}/{total} (OpenCV P2 fast fallback: {reason})...")
     img_p0 = load_exif_bgr(str(page_path))
-    img_p1, crop_info = safe_sheet_crop(img_p0)
-    img_clean = normalize_lighting_gentle(img_p1)
-    img_p2 = resize_max_side(img_clean, max_side)
+    if _is_crisp_digital_or_flat_scan(img_p0, page_path=page_path):
+        crop_info = "crisp_digital_bypass"
+        img_p2 = resize_max_side(img_p0, max_side)
+    else:
+        img_p1, crop_info = safe_sheet_crop(img_p0)
+        img_clean = normalize_lighting_gentle(img_p1)
+        img_p2 = resize_max_side(img_clean, max_side)
     p2_path = p2_dir / f"{page_path.stem}_p2.png"
     cv2.imwrite(str(p2_path), img_p2)
     return {
@@ -614,6 +681,7 @@ def _preprocess_single_page_opencv_fallback(
         "p2_path": str(p2_path),
         "ori_label": "0",
         "ori_score": 0.0,
+        "ori_detected": False,
         "crop_info": f"{crop_info}|opencv_fallback({reason})",
         "p2_shape": list(img_p2.shape[:2]),
         "prep_mode": "opencv_fallback",
@@ -624,7 +692,7 @@ def preprocess_pages_p2(
     raw_pages: List[Path],
     work_dir: Path,
     paddlex_cache_dir: Optional[Path] = None,
-    max_side: int = 1536,
+    max_side: int = 1800,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> List[Dict[str, object]]:
     """Run P2 preprocessing (singleton PP-LCNet_x1_0_doc_ori + safe crop + UVDoc dewarp + gentle LAB) per page."""

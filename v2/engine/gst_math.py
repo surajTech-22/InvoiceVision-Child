@@ -1104,7 +1104,8 @@ def independent_cross_verify_invoice(
     if has_raw and inv_no and ind_inv_no:
         n1 = re.sub(r"[^A-Z0-9]", "", inv_no.upper())
         n2 = re.sub(r"[^A-Z0-9]", "", ind_inv_no.upper())
-        if n1 and n2 and n1 != n2 and n1 not in n2 and n2 not in n1:
+        _hfold = str.maketrans({"1": "I", "L": "I", "0": "O", "5": "S", "8": "B"})
+        if n1 and n2 and n1 != n2 and n1 not in n2 and n2 not in n1 and n1.translate(_hfold) != n2.translate(_hfold):
             suspect_fields.append("invoiceNumber")
             mismatches.append(f"Invoice number '{inv_no}' differs from Audit independent '{ind_inv_no}'.")
 
@@ -1544,7 +1545,9 @@ def _audit_child_qr_authority(inv: Dict[str, Any], meta_ctx: Dict[str, Any]) -> 
     warnings: List[str] = []
     if qr_e:
         qtot = float(qr_e.get("TotInvVal") or 0.0)
-        if qtot > 0 and inv_tot > 0 and abs(qtot - inv_tot) > 1.05:
+        cn_ded = float(inv.get("creditNoteTotal") or 0.0) + float(inv.get("postTaxDiscountTotal") or 0.0)
+        tot_matches_with_ded = cn_ded > 0.50 and inv_tot > 0 and abs((inv_tot + cn_ded) - qtot) <= 1.05
+        if qtot > 0 and inv_tot > 0 and abs(qtot - inv_tot) > 1.05 and not tot_matches_with_ded:
             blocking.append(f"e-Invoice QR total ({qtot:.2f}) mismatches Invoice Total ({inv_tot:.2f}).")
         if qr_cnt > 0 and len(rows) > 0 and len(rows) != qr_cnt:
             warnings.append(f"QR reports {qr_cnt} item(s), extracted {len(rows)} row(s) ({free_rows} zero-value/free).")
@@ -1710,11 +1713,32 @@ def run_parallel_category_audits(
     pass_no: int = 1,
     qr_einvoice: Optional[Dict[str, Any]] = None,
     truncated: bool = False,
+    known_client_gstin: str = "",
+    direction_hint: str = "",
+    known_client_name: str = "",
+    qr_upi_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Spawn N parallel Stage-4 Audit Child Agents matching 1:1 with the N Stage-3 category sub-agents."""
     meta_map = inv.get("_meta") if isinstance(inv.get("_meta"), dict) else {}
     raw_text = str(meta_map.get("raw_text") or "")
-    base_audit = audit_invoice_math(inv, raw_text=raw_text, truncated=truncated, qr_einvoice=qr_einvoice)
+    eff_upi = qr_upi_meta if isinstance(qr_upi_meta, dict) else (meta_map.get("qr_upi_meta") if isinstance(meta_map.get("qr_upi_meta"), dict) else None)
+    base_audit = audit_invoice_math(
+        inv,
+        raw_text=raw_text,
+        truncated=truncated,
+        qr_einvoice=qr_einvoice,
+        known_client_gstin=known_client_gstin,
+        direction_hint=direction_hint,
+        known_client_name=known_client_name,
+        qr_upi_meta=eff_upi,
+    )
+    if isinstance(qr_einvoice, dict):
+        try:
+            qr_cnt = int(float(qr_einvoice.get("ItemCnt") or 0))
+            if qr_cnt > 0 and len(inv.get("rows") or []) < qr_cnt:
+                base_audit["qr_item_count_mismatch"] = True
+        except Exception:
+            pass
     meta_ctx = {
         "raw_text": raw_text,
         "truncated": bool(truncated or base_audit.get("truncated")),

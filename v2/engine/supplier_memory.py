@@ -162,6 +162,12 @@ def ensure_memory_db(db_path: str) -> None:
                 ensure_self_learning_schema(conn, db_path=db_path, load_vec=True)
             except Exception:
                 pass
+            try:
+                from field_table_memory import ensure_field_table_schema
+
+                ensure_field_table_schema(conn)
+            except Exception:
+                pass
         _MEMORY_SCHEMA_READY.add(key)
 
 
@@ -713,6 +719,21 @@ def _load_client_supplier_rule(db_path: str, supplier_gstin: str, client_gstin: 
                 parsed = json.loads(str(row["rule_json"]))
                 if isinstance(parsed, dict):
                     return parsed
+        # Fallback: also read best SHA-1 layout rule for this supplier so 291+ learned layout rules are never invisible
+        row_any = conn.execute(
+            """
+            SELECT rule_json FROM supplier_layout_rules
+            WHERE supplier_gstin = ?
+            ORDER BY CASE WHEN source = 'user_confirmed' THEN 0 ELSE 1 END,
+                     success_count DESC, updated_at DESC
+            LIMIT 1
+            """,
+            (supplier_gstin,),
+        ).fetchone()
+        if row_any and row_any["rule_json"]:
+            parsed_any = json.loads(str(row_any["rule_json"]))
+            if isinstance(parsed_any, dict):
+                return parsed_any
     except Exception:
         pass
     finally:
@@ -1003,24 +1024,56 @@ def resolve_upi_remaining_tax_gap(
     return True
 
 
-def _refresh_canonical_after_memory(canon: Dict[str, Any], client_norm: str, known_client_name: str = "") -> None:
+def _refresh_canonical_after_memory(
+    canon: Dict[str, Any],
+    client_norm: str,
+    known_client_name: str = "",
+    *,
+    db_path: str = "",
+    qr_einvoice: Optional[Dict[str, Any]] = None,
+) -> None:
     from gst_parser import normalize_canonical_dict  # local import avoids circular startup
 
     meta_c = canon.get("_meta") if isinstance(canon.get("_meta"), dict) else {}
     raw_text = str(canon.pop("_rawText", "") or meta_c.get("raw_text") or "")
     qr_upi = meta_c.get("qr_upi_meta") if isinstance(meta_c.get("qr_upi_meta"), dict) else None
     eff_cname = known_client_name or str(meta_c.get("known_client_name") or "")
+    eff_qr_einv = qr_einvoice
+    if eff_qr_einv is None and isinstance(canon.get("qrEvidence"), dict):
+        qev = canon["qrEvidence"]
+        if str(qev.get("source") or "") == "NIC_EINVOICE_QR":
+            eff_qr_einv = {
+                "SellerGstin": qev.get("sellerGstin") or "",
+                "BuyerGstin": qev.get("buyerGstin") or "",
+                "DocNo": qev.get("docNo") or "",
+                "DocDt": qev.get("docDt") or "",
+                "DocTyp": qev.get("docTyp") or "",
+                "TotInvVal": qev.get("totInvVal") or 0.0,
+                "ItemCnt": qev.get("itemCnt") or 0,
+                "MainHsnCode": qev.get("mainHsnCode") or "",
+                "Irn": qev.get("irn") or "",
+                "IrnDt": qev.get("irnDt") or "",
+            }
     canon.pop("_audit", None)
     refreshed = normalize_canonical_dict(
         canon,
         raw_text=raw_text,
+        qr_einvoice=eff_qr_einv,
         qr_upi_meta=qr_upi,
         known_client_gstin=client_norm,
         known_client_name=eff_cname,
+        memory_db=db_path,
     )
     canon.clear()
     canon.update(refreshed)
-    canon["_audit"] = audit_invoice_math(canon, known_client_gstin=client_norm, known_client_name=eff_cname, qr_upi_meta=qr_upi)
+    canon["_audit"] = audit_invoice_math(
+        canon,
+        raw_text=raw_text,
+        qr_einvoice=eff_qr_einv,
+        known_client_gstin=client_norm,
+        known_client_name=eff_cname,
+        qr_upi_meta=qr_upi,
+    )
 
 
 _INV_HOMOGLYPH_TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "G": "0", "I": "1", "L": "1", "J": "1", "S": "5", "B": "8", "Z": "2"}
@@ -1438,7 +1491,7 @@ def apply_supplier_memory(canon: Dict[str, Any], db_path: str, client_gstin: str
             changed = True
 
     if changed:
-        _refresh_canonical_after_memory(canon, client_norm)
+        _refresh_canonical_after_memory(canon, client_norm, db_path=db_path)
     return meta
 
 

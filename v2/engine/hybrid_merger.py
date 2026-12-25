@@ -1722,12 +1722,27 @@ def merge_consensus(
     candidates: List[Dict[str, Any]],
     qr_einv: Optional[Dict[str, Any]] = None,
     qr_upi_meta: Optional[Dict[str, Any]] = None,
+    *,
+    raw_text: str = "",
+    known_client_gstin: str = "",
+    direction_hint: str = "",
+    known_client_name: str = "",
+    memory_db: str = "",
 ) -> Dict[str, Any]:
-    """Math-aware consensus reconciliation across primary LightOnOCR-2-1B and escalated Qwen3-VL-4B."""
+    """Math-aware consensus reconciliation across primary OCR and cross-correction models."""
     if not candidates:
         return {}
     if len(candidates) == 1:
-        return normalize_canonical_dict(candidates[0], qr_einvoice=qr_einv, qr_upi_meta=qr_upi_meta)
+        return normalize_canonical_dict(
+            candidates[0],
+            raw_text=raw_text,
+            qr_einvoice=qr_einv,
+            qr_upi_meta=qr_upi_meta,
+            known_client_gstin=known_client_gstin,
+            direction_hint=direction_hint,
+            known_client_name=known_client_name,
+            memory_db=memory_db,
+        )
 
     ranked = sorted(candidates, key=math_fitness, reverse=True)
     best = json.loads(json.dumps(ranked[0]))
@@ -1779,6 +1794,17 @@ def merge_consensus(
                 lo_sname = _clean_party_name(str((lo_cand.get("seller") or {}).get("name") or "").strip())
                 if len(lo_sname) >= 4:
                     best["seller"]["name"] = lo_sname
+    # Strict OCR grounding for AI-proposed seller.name (even when AI kept a valid or blank GSTIN!)
+    if str(best.get("_source") or "") in ("qwen", "text_ai") and len(raw_lo_compact) >= 60:
+        cur_sname_chk = str((best.get("seller") or {}).get("name") or "").strip()
+        lo_cand_sn = next((c for c in candidates if str(c.get("_source") or "") == "lighton"), None)
+        if lo_cand_sn is not None and cur_sname_chk:
+            s_toks = [t for t in re.findall(r"[A-Z0-9]{3,}", cur_sname_chk.upper()) if t not in ("PVT", "LTD", "PRIVATE", "LIMITED", "INDIA")]
+            grounded_sn = bool(s_toks) and any(t in raw_lo_compact for t in s_toks)
+            if not grounded_sn:
+                lo_sname_clean = _clean_party_name(str((lo_cand_sn.get("seller") or {}).get("name") or "").strip())
+                if len(lo_sname_clean) >= 4:
+                    best["seller"]["name"] = lo_sname_clean
     best_seller_name = ((best.get("seller") or {}).get("name") or "").strip()
     if not best_seller_name or not _clean_party_name(best_seller_name):
         for c in candidates:
@@ -1898,8 +1924,14 @@ def merge_consensus(
         if l_inv and ai_inv and l_inv != ai_inv:
             ai_ok = bool(src_balanced.get(ai_src))
             lo_ok = bool(src_balanced.get("lighton"))
-            if not ai_ok and re.search(r"\d", l_inv):
-                # Never allow an unbalanced AI candidate to overwrite a valid LightOnOCR invoiceNumber
+            l_inv_compact = re.sub(r"[^A-Z0-9]", "", l_inv.upper())
+            ai_inv_compact = re.sub(r"[^A-Z0-9]", "", ai_inv.upper())
+            l_grounded = bool(l_inv_compact and raw_lo_compact and l_inv_compact in raw_lo_compact)
+            ai_grounded = bool(ai_inv_compact and raw_lo_compact and ai_inv_compact in raw_lo_compact)
+            if l_grounded and not ai_grounded and re.search(r"\d", l_inv):
+                # Never allow an ungrounded AI invoiceNumber (e.g. hallucinated '8844') to overwrite a grounded OCR invoiceNumber!
+                chosen_inv = l_inv
+            elif not ai_ok and re.search(r"\d", l_inv):
                 chosen_inv = l_inv
             elif (
                 len(top_inv) == 2
@@ -1924,7 +1956,17 @@ def merge_consensus(
         if not best.get("rawTablesHtml") and c.get("rawTablesHtml"):
             best["rawTablesHtml"] = c["rawTablesHtml"]
 
-    return normalize_canonical_dict(best, qr_einvoice=qr_einv, qr_upi_meta=qr_upi_meta)
+    eff_raw = raw_text or str((best.get("_meta") or {}).get("raw_text") or "")
+    return normalize_canonical_dict(
+        best,
+        raw_text=eff_raw,
+        qr_einvoice=qr_einv,
+        qr_upi_meta=qr_upi_meta,
+        known_client_gstin=known_client_gstin,
+        direction_hint=direction_hint,
+        known_client_name=known_client_name,
+        memory_db=memory_db,
+    )
 
 
 @contextmanager
@@ -1992,13 +2034,13 @@ def escalate_with_qwen(
     qwen_dir.mkdir(parents=True, exist_ok=True)
     log_dir = work_dir / "logs"
     qwen_replies: List[str] = []
-    # v2.10.38: Use 1024px max side (saves ~40% Qwen vision tokens & prevents 6 GB VRAM WDDM spill),
-    # smart per-page max_tokens (1800 single / 1400 multi-page), 120s per-page timeout, and 210s total
-    # multi-page budget so a 3-page invoice can NEVER stall for 8 minutes (497s).
-    qwen_max_side = 1024
-    per_page_max_tokens = 1800 if len(p2_paths) <= 1 else 1400
-    per_page_timeout_s = 120
-    total_budget_s = 210.0
+    # v2.10.46: Keep 1600px resolution so small invoice numbers, GSTINs, and decimals stay crisp for Qwen3-VL-4B,
+    # and never artificially cap max_tokens on Remote GPU (linear repetition-loop detector stops runaway loops).
+    qwen_max_side = 1600
+    is_remote_qwen = isinstance(server_session, RemoteLlamaSession) or bool(getattr(server_session, "_is_remote_gpu_session", False))
+    per_page_max_tokens: Optional[int] = None if is_remote_qwen else (2400 if len(p2_paths) <= 1 else 2000)
+    per_page_timeout_s = 150
+    total_budget_s = 240.0
     t_qwen_start = time.monotonic()
     with _vision_server_ctx(llama_server, qwen_model, qwen_mmproj, log_dir, threads=threads, server_session=server_session) as srv:
         for idx, p2_img in enumerate(p2_paths, 1):
@@ -2091,6 +2133,7 @@ def escalate_with_qwen(
             qr_einvoice=qr_einv,
             known_client_gstin=client_gstin,
             direction_hint=direction,
+            qr_upi_meta=qr_upi_meta,
         )
         # If primary LightOnOCR is already 100% math-balanced and escalation only ran to recover a missing date,
         # never risk overwriting balanced rows/totals with Qwen vision rows — only merge the recovered header date/fields.
@@ -2108,7 +2151,15 @@ def escalate_with_qwen(
             c_lo = dict(canon_lighton)
             c_lo["_source"] = "lighton"
             canon_qwen["_source"] = "qwen"
-            final_canon = merge_consensus([c_lo, canon_qwen], qr_einv=qr_einv, qr_upi_meta=qr_upi_meta)
+            final_canon = merge_consensus(
+                [c_lo, canon_qwen],
+                qr_einv=qr_einv,
+                qr_upi_meta=qr_upi_meta,
+                raw_text=combined_lighton,
+                known_client_gstin=client_gstin,
+                direction_hint=direction,
+                memory_db=memory_db,
+            )
         engine_used = "Hybrid(LightOnOCR-2-1B+Qwen3-VL-4B)"
         final_raw = combined_lighton + "\n\n===== QWEN3-VL-4B VERIFICATION =====\n" + "\n\n".join(qwen_replies)
     else:
@@ -2369,7 +2420,15 @@ def analyze_html_with_text_ai(
         c_base = dict(base_canon)
         c_base["_source"] = "lighton"
         canon_ai["_source"] = "text_ai"
-        merged_canon = merge_consensus([c_base, canon_ai], qr_einv=qr_einv, qr_upi_meta=qr_upi_meta)
+        merged_canon = merge_consensus(
+            [c_base, canon_ai],
+            qr_einv=qr_einv,
+            qr_upi_meta=qr_upi_meta,
+            raw_text=raw_html,
+            known_client_gstin=client_gstin,
+            direction_hint=direction,
+            memory_db=memory_db,
+        )
     else:
         merged_canon = canon_ai
 
@@ -2655,7 +2714,18 @@ def cross_verify_with_text_ai(
 
     ai_inv_no = str(ai_obj.get("invoiceNumber") or "").strip()
     cur_inv_no = str(canon.get("invoiceNumber") or "").strip()
-    if ai_inv_no and (not cur_inv_no or ("invoiceNumber" in suspect_set and str(cross_s1.get("independentInvoiceNumber") or "").upper() == ai_inv_no.upper())):
+    _inv_hfold = str.maketrans({"1": "I", "L": "I", "0": "O", "5": "S", "8": "B"})
+    _inv_homoglyph_only = bool(
+        cur_inv_no
+        and ai_inv_no
+        and re.sub(r"[^A-Z0-9]", "", cur_inv_no.upper()).translate(_inv_hfold)
+        == re.sub(r"[^A-Z0-9]", "", ai_inv_no.upper()).translate(_inv_hfold)
+    )
+    if (
+        ai_inv_no
+        and not _inv_homoglyph_only
+        and (not cur_inv_no or ("invoiceNumber" in suspect_set and str(cross_s1.get("independentInvoiceNumber") or "").upper() == ai_inv_no.upper()))
+    ):
         if len(ai_inv_no) >= 2 and ai_inv_no != cur_inv_no:
             corrections.append(f"invoiceNumber: '{cur_inv_no or '<empty>'}' -> '{ai_inv_no}' (AI cross-check)")
             canon["invoiceNumber"] = ai_inv_no
@@ -3713,10 +3783,17 @@ def apply_targeted_region_reocr_to_worker_payload(
                         cand_canon["buyer"]["gstin"] = h_bg
 
                 cur_sname = str(cand_canon["seller"].get("name") or "").strip()
+                raw_compact_reocr = re.sub(r"[^A-Z0-9]", "", str(raw_orig or "").upper())
+                qr_ev_reocr = cand_canon.get("qrEvidence") if isinstance(cand_canon.get("qrEvidence"), dict) else {}
+                qr_doc_locked = bool(str(qr_ev_reocr.get("docNo") or qr_ev_reocr.get("DocNo") or "").strip())
+                qr_dt_locked = bool(str(qr_ev_reocr.get("docDt") or qr_ev_reocr.get("DocDt") or "").strip())
                 if h_sname and not is_suspicious_party_name(h_sname)[0] and (not cur_sname or is_suspicious_party_name(cur_sname)[0] or "seller.name" in suspect_low):
-                    if cur_sname != h_sname:
-                        corrections.append(f"seller.name -> {h_sname} (header region re-OCR)")
-                    cand_canon["seller"]["name"] = h_sname
+                    s_toks_h = [t for t in re.findall(r"[A-Z0-9]{3,}", h_sname.upper()) if t not in ("PVT", "LTD", "PRIVATE", "LIMITED", "INDIA")]
+                    h_sname_grounded = (not cur_sname) or is_suspicious_party_name(cur_sname)[0] or (bool(s_toks_h) and any(t in raw_compact_reocr for t in s_toks_h))
+                    if h_sname_grounded:
+                        if cur_sname != h_sname:
+                            corrections.append(f"seller.name -> {h_sname} (header region re-OCR)")
+                        cand_canon["seller"]["name"] = h_sname
 
                 cur_bname = str(cand_canon["buyer"].get("name") or "").strip()
                 if h_bname and not is_suspicious_party_name(h_bname)[0] and (not cur_bname or is_suspicious_party_name(cur_bname)[0] or "buyer.name" in suspect_low):
@@ -3724,12 +3801,17 @@ def apply_targeted_region_reocr_to_worker_payload(
                         corrections.append(f"buyer.name -> {h_bname} (header region re-OCR)")
                     cand_canon["buyer"]["name"] = h_bname
 
-                if h_inv and (not str(cand_canon.get("invoiceNumber") or "").strip() or "invoicenumber" in suspect_low):
-                    if cand_canon.get("invoiceNumber") != h_inv:
-                        corrections.append(f"invoiceNumber -> {h_inv} (header region re-OCR)")
-                    cand_canon["invoiceNumber"] = h_inv
+                cur_inv_r = str(cand_canon.get("invoiceNumber") or "").strip()
+                if h_inv and not qr_doc_locked and (not cur_inv_r or "invoicenumber" in suspect_low):
+                    h_inv_c = re.sub(r"[^A-Z0-9]", "", h_inv.upper())
+                    cur_inv_c = re.sub(r"[^A-Z0-9]", "", cur_inv_r.upper())
+                    h_inv_grounded = (not cur_inv_r) or (h_inv_c in raw_compact_reocr) or (cur_inv_c not in raw_compact_reocr)
+                    if h_inv_grounded:
+                        if cur_inv_r != h_inv:
+                            corrections.append(f"invoiceNumber -> {h_inv} (header region re-OCR)")
+                        cand_canon["invoiceNumber"] = h_inv
 
-                if h_dt and (base_audit.get("missing_invoice_date") or not str(cand_canon.get("invoiceDate") or "").strip() or "invoicedate" in suspect_low):
+                if h_dt and not qr_dt_locked and (base_audit.get("missing_invoice_date") or not str(cand_canon.get("invoiceDate") or "").strip() or "invoicedate" in suspect_low):
                     if cand_canon.get("invoiceDate") != h_dt:
                         corrections.append(f"invoiceDate -> {h_dt} (header region re-OCR)")
                     cand_canon["invoiceDate"] = h_dt

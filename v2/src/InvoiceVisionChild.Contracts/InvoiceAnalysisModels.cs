@@ -57,6 +57,21 @@ public sealed class InvoiceAnalysisRequest
     [JsonPropertyName("cessTotal")]
     public decimal CessTotal { get; set; }
 
+    [JsonPropertyName("creditNoteTotal")]
+    public decimal CreditNoteTotal { get; set; }
+
+    [JsonPropertyName("postTaxDiscountTotal")]
+    public decimal PostTaxDiscountTotal { get; set; }
+
+    [JsonPropertyName("otherCharges")]
+    public decimal OtherCharges { get; set; }
+
+    [JsonPropertyName("reverseCharge")]
+    public bool ReverseCharge { get; set; }
+
+    [JsonPropertyName("financialYear")]
+    public string FinancialYear { get; set; } = string.Empty;
+
     [JsonPropertyName("roundOff")]
     public decimal RoundOff { get; set; }
 

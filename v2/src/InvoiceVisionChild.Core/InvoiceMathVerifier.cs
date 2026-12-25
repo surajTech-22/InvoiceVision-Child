@@ -7,9 +7,16 @@ namespace InvoiceVisionChild.Core;
 /// </summary>
 public static class InvoiceMathVerifier
 {
-    public static void Verify(InvoiceExtractionResult result) => Verify(result, null, null);
+    public static void Verify(InvoiceExtractionResult result) => Verify(result, null, null, null);
 
-    public static void Verify(InvoiceExtractionResult result, string? clientGstin, string? directionHint)
+    public static void Verify(InvoiceExtractionResult result, string? clientGstin, string? directionHint) =>
+        Verify(result, clientGstin, directionHint, null);
+
+    public static void Verify(
+        InvoiceExtractionResult result,
+        string? clientGstin,
+        string? directionHint,
+        IReadOnlyCollection<string>? clientAdditionalGstins)
     {
         ArgumentNullException.ThrowIfNull(result);
 
@@ -40,17 +47,29 @@ public static class InvoiceMathVerifier
             errors.Add($"Seller GSTIN and Buyer GSTIN cannot be identical ({result.Seller.Gstin}).");
         }
 
+        var normClientGstins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var normClientGstin = GstChecksumValidator.NormalizeGstin(clientGstin);
-        var normDir = (directionHint ?? "Auto").Trim();
         if (normClientGstin.Length == 15 && GstChecksumValidator.IsValidGstin(normClientGstin))
+            normClientGstins.Add(normClientGstin);
+        if (clientAdditionalGstins is not null)
+        {
+            foreach (var ag in clientAdditionalGstins)
+            {
+                var ng = GstChecksumValidator.NormalizeGstin(ag);
+                if (ng.Length == 15 && GstChecksumValidator.IsValidGstin(ng))
+                    normClientGstins.Add(ng);
+            }
+        }
+        var normDir = (directionHint ?? "Auto").Trim();
+        if (normClientGstins.Count > 0)
         {
             if (!normDir.Equals("Sales", StringComparison.OrdinalIgnoreCase) &&
-                result.Seller.Gstin.Equals(normClientGstin, StringComparison.OrdinalIgnoreCase))
+                normClientGstins.Contains(result.Seller.Gstin))
             {
                 errors.Add($"Purchase invoice Seller GSTIN ({result.Seller.Gstin}) cannot be client's own GSTIN.");
             }
             if (normDir.Equals("Sales", StringComparison.OrdinalIgnoreCase) &&
-                result.Buyer.Gstin.Equals(normClientGstin, StringComparison.OrdinalIgnoreCase))
+                normClientGstins.Contains(result.Buyer.Gstin))
             {
                 errors.Add($"Sales invoice Buyer GSTIN ({result.Buyer.Gstin}) cannot be client's own GSTIN.");
             }
@@ -69,7 +88,27 @@ public static class InvoiceMathVerifier
             passed.Add($"Invoice number present ({result.InvoiceNumber}).");
 
         if (string.IsNullOrWhiteSpace(result.InvoiceDate))
+        {
             warnings.Add("Invoice date is missing or could not be parsed.");
+        }
+        else if (DateOnly.TryParseExact(result.InvoiceDate.Trim(), "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var parsedInvDate))
+        {
+            if (parsedInvDate.Year < 2017 || parsedInvDate.Year > 2035)
+                errors.Add($"Invoice date '{result.InvoiceDate}' is outside valid GST years (2017-2035).");
+            else if (!string.IsNullOrWhiteSpace(result.FinancialYear))
+            {
+                var fyMatch = System.Text.RegularExpressions.Regex.Match(result.FinancialYear, @"(20\d{2})\s*[-/]\s*(\d{2,4})");
+                if (fyMatch.Success && int.TryParse(fyMatch.Groups[1].Value, out var fyStartYear))
+                {
+                    var fyStart = new DateOnly(fyStartYear, 4, 1);
+                    var fyEnd = new DateOnly(fyStartYear + 1, 3, 31);
+                    if (parsedInvDate < fyStart || parsedInvDate > fyEnd)
+                        warnings.Add($"Invoice date '{result.InvoiceDate}' is outside selected FY {result.FinancialYear} ({fyStart:yyyy-MM-dd} to {fyEnd:yyyy-MM-dd}).");
+                }
+            }
+        }
+        if (Math.Abs(result.RoundOff) > 2.00m)
+            warnings.Add($"Round Off ({result.RoundOff:+0.00;-0.00}) exceeds Rs 2.00 — verify if a Credit Note or Post-Tax Discount leaked into Round Off.");
 
         // Recompute missing line totals / validate each line item
         var rowIndex = 0;
@@ -343,7 +382,7 @@ public static class InvoiceMathVerifier
             Errors = errors
         };
 
-        if (result.Status != "Failed")
+        if (result.Status != "Failed" && !(result.SeparateInvoicesDetected && result.Status == "ActionRequired"))
         {
             result.Status = (errors.Count == 0 && warnings.Count == 0 && result.InvoiceTotal > 0m &&
                              !string.IsNullOrWhiteSpace(result.InvoiceNumber))

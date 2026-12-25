@@ -234,7 +234,7 @@ public static class AgentCalculationEngine
         if (invDiscount > 0m)
         {
             var discTargets = result.Rows
-                .Where(r => r.RowKind == "Item" && r.OcrBaseAmount > 0m)
+                .Where(r => (r.RowKind == "Item" || r.RowKind == "AccountingSlabSummary") && r.OcrBaseAmount > 0m)
                 .ToList();
             if (dMode == "PreTax" && discTargets.Count > 0)
             {
@@ -393,19 +393,23 @@ public static class AgentCalculationEngine
         if (syncRoundOff && result.InvoiceTotal > 0m)
         {
             var taxSum = result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal;
-            result.RoundOff = Round2(result.InvoiceTotal - (result.TaxableTotal + taxSum - result.CreditNoteTotal - postTaxDed));
+            result.RoundOff = Round2(result.InvoiceTotal - (result.TaxableTotal + taxSum + result.OtherCharges - result.CreditNoteTotal - postTaxDed));
         }
         else if (result.InvoiceTotal <= 0m)
         {
             var taxSum = result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal;
-            result.InvoiceTotal = Round2(result.TaxableTotal + taxSum - result.CreditNoteTotal - postTaxDed + result.RoundOff);
+            result.InvoiceTotal = Round2(result.TaxableTotal + taxSum + result.OtherCharges - result.CreditNoteTotal - postTaxDed + result.RoundOff);
         }
 
-        // Clear stale Python worker math blockers once user recalculation balances the invoice
-        var calcGrand = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal - postTaxDed + result.RoundOff);
+        // Clear ONLY stale Python worker math blockers once user recalculation balances the invoice (keep GSTIN/QR/date blockers!)
+        var calcGrand = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal + result.OtherCharges - result.CreditNoteTotal - postTaxDed + result.RoundOff);
         if (result.InvoiceTotal > 0m && Math.Abs(calcGrand - result.InvoiceTotal) <= 1.00m)
         {
-            result.WorkerBlockingIssues.Clear();
+            result.WorkerBlockingIssues.RemoveAll(msg =>
+                !msg.Contains("GSTIN", StringComparison.OrdinalIgnoreCase) &&
+                !msg.Contains("QR", StringComparison.OrdinalIgnoreCase) &&
+                !msg.Contains("date", StringComparison.OrdinalIgnoreCase) &&
+                !msg.Contains("separate invoice", StringComparison.OrdinalIgnoreCase));
         }
 
         InvoiceMathVerifier.Verify(result);
@@ -531,6 +535,7 @@ public static class AgentCalculationEngine
         {
             var s when s.Equals("FreeZeroValue", StringComparison.OrdinalIgnoreCase) => "FreeZeroValue",
             var s when s.Equals("IgnoredSummary", StringComparison.OrdinalIgnoreCase) => "IgnoredSummary",
+            var s when s.Equals("AccountingSlabSummary", StringComparison.OrdinalIgnoreCase) => "AccountingSlabSummary",
             _ => "Item"
         };
 
@@ -752,7 +757,7 @@ public static class AgentCalculationEngine
 
             case "totals_words":
                 var twPostTax = GetPostTaxDiscount(result);
-                var calc = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal - twPostTax + result.RoundOff);
+                var calc = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal + result.OtherCharges - result.CreditNoteTotal - twPostTax + result.RoundOff);
                 var diff = Round2(calc - result.InvoiceTotal);
                 box.Passed = result.InvoiceTotal > 0m && Math.Abs(diff) <= 1.00m;
                 box.Summary = $"Calc {calc:N2} vs Printed {result.InvoiceTotal:N2} (diff {diff:+0.00;-0.00;0.00})";

@@ -28,6 +28,9 @@ public sealed class InvoiceExtractionRequest
     [JsonPropertyName("clientGstin")]
     public string ClientGstin { get; set; } = string.Empty;
 
+    [JsonPropertyName("clientAdditionalGstins")]
+    public List<string> ClientAdditionalGstins { get; set; } = [];
+
     [JsonPropertyName("financialYear")]
     public string FinancialYear { get; set; } = string.Empty;
 

@@ -14,9 +14,7 @@ from gst_math import (
     clean_party_name_candidate,
     enforce_post_extraction_ground_rules,
     is_supported_gst_rate,
-    is_suspicious_party_name,
     is_valid_gstin,
-    names_match_client,
     repair_gstin,
     round2,
 )
@@ -51,6 +49,27 @@ def _normalize_unicode_digits(s: str) -> str:
     return "".join(out)
 
 
+def _fix_indian_or_euro_commas(text: str) -> str:
+    """Safely strip Indian (1,20,000.00) and Western (120,000.00) thousands commas without
+    corrupting 2-digit lakh groups into decimals, while still fixing isolated European decimal
+    commas like '450,50' (single comma followed by exactly 2 digits at token end, no dot)."""
+    if "," not in text:
+        return text
+
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        # Never treat comma as decimal if a dot is already present or there are multiple commas
+        # (e.g. Indian 1,20,000 or 2,45,678.50 or 12,34,567.89).
+        if "." in tok or tok.count(",") > 1:
+            return tok.replace(",", "")
+        # Single comma, no dot: treat as European decimal ONLY if exactly 2 digits follow (e.g. 450,50)
+        if re.fullmatch(r"[-+]?\d+,\d{2}", tok):
+            return tok.replace(",", ".")
+        return tok.replace(",", "")
+
+    return re.sub(r"[-+]?\d[\d,]*(?:\.\d+)?", _repl, text)
+
+
 def clean_num(val: Any) -> float:
     if val is None:
         return 0.0
@@ -64,8 +83,10 @@ def clean_num(val: Any) -> float:
         neg = True
     s = s.replace("₹", "").replace("Rs.", "").replace("Rs", "").replace("INR", "").strip()
     s = re.sub(r"(\d)\s+\.(\d)", r"\1.\2", s)
-    s = re.sub(r",(\d{2})(?!\d)", r".\1", s)
-    s = s.replace(",", "")
+    # Repair OCR space-decimals like "123 45" or "1,234 50" when the whole cell is one number
+    if re.fullmatch(r"[-+]?\d[\d,]*\s+\d{2}", s):
+        s = re.sub(r"\s+(\d{2})$", r".\1", s)
+    s = _fix_indian_or_euro_commas(s)
     m = re.search(r"[-+]?\d+(?:\.\d+)?", s)
     if not m:
         return 0.0
@@ -81,7 +102,7 @@ def parse_nums_in_cell(text: str) -> List[float]:
     text = _normalize_unicode_digits(text)
     s = re.sub(r"(\d)\s+\.(\d)", r"\1.\2", text)
     s = re.sub(r"(\d+\.\d)\s+(\d)\b", r"\1\2", s)
-    s = re.sub(r",(\d{2})(?!\d)", r".\1", s).replace(",", "")
+    s = _fix_indian_or_euro_commas(s)
     return [float(x) for x in re.findall(r"[-+]?\d+(?:\.\d+)?", s)]
 
 
@@ -1148,6 +1169,19 @@ def _try_parse_shifted_distributor_table(
                 score = 12.0
                 if best_match is None or score > best_match[6]:
                     best_match = (ti, tx, rt, half, half, lt_cand, score)
+            # Pattern D: 0%-GST exempt row in full distributor table [..., gross, sch, disc_pct, disc_amt, taxable, 0.0, 0.0, 0.0, (0.0?), net==taxable]
+            if (
+                ti >= 4
+                and ti + 2 < n_len
+                and abs(tail_nums[ti + 1]) < 0.01
+                and abs(tail_nums[ti + 2]) < 0.01
+                and 0.0 <= tail_nums[ti - 2] <= 35.0
+                and abs((tail_nums[ti - 4] - tail_nums[ti - 3] - tail_nums[ti - 1]) - tx) <= max(0.50, tx * 0.006)
+                and any(abs(tail_nums[li] - tx) <= max(0.50, tx * 0.006) for li in range(ti + 2, n_len))
+            ):
+                score = 14.0
+                if best_match is None or score > best_match[6]:
+                    best_match = (ti, tx, 0.0, 0.0, 0.0, round2(tx), score)
 
         if best_match is None:
             continue
@@ -1738,8 +1772,20 @@ def _parse_item_rows_from_matrix(
             if sub_nums and sub_nums[-1] > 0:
                 footer_hints["subtotal"] = sub_nums[-1]
             continue
+        is_words_footer_row = (
+            not has_hsn_col_val
+            and bool(re.search(r"\b(?:rupees|rs\.?|inr)\b", low_clean))
+            and bool(re.search(r"\b(?:thousand|hundred|lakh|lac|crore|paise|paisa|only)\b", low_clean))
+        )
+        is_tax_slab_summary_row = (
+            not has_hsn_col_val
+            and bool(re.match(r"^(?:c[\s\-]?gst|cost|s[\s\-]?gst|scst|i[\s\-]?gst|utgst)\s*\d", label_joined))
+        )
+        if is_tax_slab_summary_row:
+            continue
         is_summary_label_row = bool(
-            re.fullmatch(
+            is_words_footer_row
+            or re.fullmatch(
                 r"(?:taxable\s*(?:value|val|amt|amount)|net\s*(?:amt|amount|payable)|(?:gross|collectable|receivable|bill)\s*(?:amt|amount)|"
                 r"total\s*(?:amount|amt|value)|sub\s*total|subtotal|grand\s*total|ut\s*/\s*sgst|cgst|sgst|igst|cess|"
                 r"(?:(?:bill|cash|trade|spl|special|scheme|sch|other)\s*)?disc(?:ount)?(?:\s+allowed)?(?:\s*[:%0-9.\-]*))(?:\s*[:\-])?",
@@ -1750,7 +1796,8 @@ def _parse_item_rows_from_matrix(
         if (
             not has_hsn_col_val
             and (
-                low.startswith("total")
+                is_words_footer_row
+                or low.startswith("total")
                 or bool(re.search(r"\btotals?\b|\bbill\s*summary\b", low))
                 or re.match(r"^no\.?\s*of\s*items", low)
                 or (is_summary_label_row and len(rows) > 0)
@@ -4901,6 +4948,54 @@ def parse_document_text_to_canonical(
             if r_pct > 0:
                 summary_slabs[round2(r_pct)] = r_tx
 
+    # Merged horizontal summary banner (in plain text or inside a tax summary HTML table):
+    # e.g. header cell "Net Amt Credit Note Amt Net Payable" followed later in the same table (Total row)
+    # by space-separated numbers ending in "... 21860.00 181.00 21679.00" (self-verified by Net - CN == NetPayable).
+    if summary_net_payable == 0.0 or summary_credit_note == 0.0:
+        _ban_found = False
+        for _mat_b in tables:
+            _has_ban_hdr = any(
+                re.search(r"Net\s*(?:Amt|Amount)\s+Credit\s*Note\s*(?:Amt|Amount)?\s+Net\s*Payable", " ".join(str(c or "") for c in _rb), re.IGNORECASE)
+                for _rb in _mat_b
+            )
+            if not _has_ban_hdr:
+                continue
+            for _rb in reversed(_mat_b):
+                _rb_txt = " ".join(str(c or "") for c in _rb)
+                _ban_nums = [clean_num(x) for x in re.findall(r"-?[0-9][0-9,]*(?:\.\d{1,2})?", _rb_txt)]
+                if len(_ban_nums) >= 3:
+                    _bn_net, _bn_cn, _bn_pay = _ban_nums[-3], _ban_nums[-2], _ban_nums[-1]
+                    if _bn_net > 0.0 and _bn_pay > 0.0 and 0.0 <= _bn_cn < _bn_net and abs((_bn_net - _bn_cn) - _bn_pay) <= 1.00:
+                        if summary_net_payable == 0.0:
+                            summary_net_payable = round2(_bn_pay)
+                        if _bn_cn > 0.0:
+                            if summary_credit_note == 0.0:
+                                summary_credit_note = round2(_bn_cn)
+                            if round2(_bn_cn) not in summary_cn_candidates:
+                                summary_cn_candidates.append(round2(_bn_cn))
+                        _ban_found = True
+                        break
+            if _ban_found:
+                break
+        if not _ban_found:
+            for _m_ban in re.finditer(
+                r"Net\s*(?:Amt|Amount)\s+Credit\s*Note\s*(?:Amt|Amount)?\s+Net\s*Payable[^\n]{0,80}\n\s*([^\n]{6,220})",
+                plain,
+                re.IGNORECASE,
+            ):
+                _ban_nums = [clean_num(x) for x in re.findall(r"-?[0-9][0-9,]*(?:\.\d{1,2})?", _m_ban.group(1))]
+                if len(_ban_nums) >= 3:
+                    _bn_net, _bn_cn, _bn_pay = _ban_nums[-3], _ban_nums[-2], _ban_nums[-1]
+                    if _bn_net > 0.0 and _bn_pay > 0.0 and 0.0 <= _bn_cn < _bn_net and abs((_bn_net - _bn_cn) - _bn_pay) <= 1.00:
+                        if summary_net_payable == 0.0:
+                            summary_net_payable = round2(_bn_pay)
+                        if _bn_cn > 0.0:
+                            if summary_credit_note == 0.0:
+                                summary_credit_note = round2(_bn_cn)
+                            if round2(_bn_cn) not in summary_cn_candidates:
+                                summary_cn_candidates.append(round2(_bn_cn))
+                        break
+
     # ANVI Marketing: "Gross/GST Totals: 5589.60 -317.3 5272.30 131.81 131.81 5535.92"
     m_anvi_tot = re.search(
         r"Gross\s*/\s*GST\s*Totals\s*[:\-]?\s*([0-9,]+\.\d{2})\s+(-?[0-9,]+\.\d{1,2})\s+([0-9,]+\.\d{2})\s+([0-9,]+\.\d{2})\s+([0-9,]+\.\d{2})\s+([0-9,]+\.\d{2})",
@@ -6379,32 +6474,133 @@ def normalize_canonical_dict(
             if _rate_ok0 and _ham == 1 and _hdr_ok:
                 r0["lineTotal"] = _calc_lt
 
+    # Snapshot OCR values before QR Priority Authority so we can build explicit QR-vs-OCR comparison
+    ocr_pre_qr = {
+        "sellerGstin": s_gstin,
+        "buyerGstin": b_gstin,
+        "invoiceNumber": inv_no,
+        "invoiceDate": inv_date,
+        "invoiceTotal": inv_total,
+        "cgstTotal": cgst_total,
+        "sgstTotal": sgst_total,
+        "igstTotal": igst_total,
+        "cessTotal": cess_total,
+    }
+    qr_evidence_out: Optional[Dict[str, Any]] = None
+    qr_comparison: Dict[str, Any] = {}
+    qr_item_cnt = 0
+    qr_main_hsn = ""
+
     if qr_einvoice:
+        qr_ev: Dict[str, Any] = {"source": "NIC_EINVOICE_QR", "verified": True}
         if qr_einvoice.get("SellerGstin"):
             qg, qok, _ = repair_gstin(qr_einvoice["SellerGstin"])
             if qok:
+                qr_ev["sellerGstin"] = qg
+                qr_comparison["sellerGstin"] = {"ocr": s_gstin, "qr": qg, "match": (s_gstin == qg)}
                 s_gstin = qg
         if qr_einvoice.get("BuyerGstin"):
             qg, qok, _ = repair_gstin(qr_einvoice["BuyerGstin"])
             if qok:
+                qr_ev["buyerGstin"] = qg
+                qr_comparison["buyerGstin"] = {"ocr": b_gstin, "qr": qg, "match": (b_gstin == qg)}
                 b_gstin = qg
         if qr_einvoice.get("DocNo"):
-            inv_no = str(qr_einvoice["DocNo"]).strip()
+            q_doc = str(qr_einvoice["DocNo"]).strip()
+            qr_ev["docNo"] = q_doc
+            qr_comparison["invoiceNumber"] = {"ocr": inv_no, "qr": q_doc, "match": (inv_no.upper() == q_doc.upper())}
+            inv_no = q_doc
         if qr_einvoice.get("DocDt"):
-            inv_date = normalize_date(str(qr_einvoice["DocDt"]))
+            q_dt = normalize_date(str(qr_einvoice["DocDt"]))
+            qr_ev["docDt"] = q_dt
+            qr_comparison["invoiceDate"] = {"ocr": inv_date, "qr": q_dt, "match": (inv_date == q_dt)}
+            if q_dt:
+                inv_date = q_dt
+        if qr_einvoice.get("DocTyp"):
+            qr_ev["docTyp"] = str(qr_einvoice["DocTyp"]).strip()
+        if qr_einvoice.get("Irn"):
+            qr_ev["irn"] = str(qr_einvoice["Irn"]).strip()
+        if qr_einvoice.get("IrnDt"):
+            qr_ev["irnDt"] = str(qr_einvoice["IrnDt"]).strip()
         if qr_einvoice.get("TotInvVal"):
-            inv_total = round2(clean_num(qr_einvoice["TotInvVal"]))
+            q_tot = round2(clean_num(qr_einvoice["TotInvVal"]))
+            qr_ev["totInvVal"] = q_tot
+            if q_tot > 0.0:
+                # Respect printed post-tax Credit Note / Post-Tax Discount when Net Payable + Deductions == QR TotInvVal
+                ded_sum = round2(credit_note + post_tax_disc_hdr)
+                net_plus_ded = round2(inv_total + ded_sum) if inv_total > 0.0 else 0.0
+                if ded_sum > 0.50 and inv_total > 0.0 and abs(net_plus_ded - q_tot) <= 1.05:
+                    qr_comparison["invoiceTotal"] = {
+                        "ocr": inv_total,
+                        "qr": q_tot,
+                        "deductions": ded_sum,
+                        "match": True,
+                        "note": "NetPayable + CreditNote/PostTaxDiscount == QR TotInvVal",
+                    }
+                else:
+                    qr_comparison["invoiceTotal"] = {"ocr": inv_total, "qr": q_tot, "match": (abs(inv_total - q_tot) <= 1.05)}
+                    inv_total = q_tot
+        try:
+            qr_item_cnt = int(clean_num(qr_einvoice.get("ItemCnt")))
+        except Exception:
+            qr_item_cnt = 0
+        if qr_item_cnt > 0:
+            qr_ev["itemCnt"] = qr_item_cnt
+            qr_comparison["itemCount"] = {
+                "ocr": len(norm_rows),
+                "qr": qr_item_cnt,
+                "match": (len(norm_rows) >= qr_item_cnt),
+            }
+        qr_main_hsn = re.sub(r"\D", "", str(qr_einvoice.get("MainHsnCode") or ""))[:8]
+        if len(qr_main_hsn) >= 4:
+            qr_ev["mainHsnCode"] = qr_main_hsn
+            # Heal rows with missing/invalid HSN when invoice has single item or uniform HSN
+            missing_hsn_rows = [r for r in norm_rows if len(re.sub(r"\D", "", str(r.get("hsnSac") or ""))) < 4 and r.get("taxable", 0.0) > 0.0]
+            if missing_hsn_rows and (qr_item_cnt == 1 or len(norm_rows) == 1):
+                for mr in missing_hsn_rows:
+                    mr["hsnSac"] = qr_main_hsn
+        qr_evidence_out = qr_ev
 
     seller_name_raw = str(seller_obj.get("name") or obj.get("sellerName") or "").strip()
     seller_name_val = _clean_party_name(seller_name_raw) or seller_name_raw
     if qr_upi_meta:
         upi_g = str(qr_upi_meta.get("sellerGstin") or "").strip().upper()
-        if upi_g and is_valid_gstin(upi_g) and not is_valid_gstin(s_gstin) and upi_g != b_gstin:
-            s_gstin = upi_g
+        if upi_g and is_valid_gstin(upi_g) and not qr_einvoice:
+            qr_comparison.setdefault("sellerGstin", {"ocr": s_gstin, "qr": upi_g, "match": (s_gstin == upi_g), "source": "UPI_QR"})
+            if not is_valid_gstin(s_gstin) and upi_g != b_gstin:
+                s_gstin = upi_g
+        upi_inv = str(qr_upi_meta.get("invoiceNo") or "").strip()
+        if upi_inv and not (qr_einvoice and qr_einvoice.get("DocNo")):
+            qr_comparison.setdefault("invoiceNumber", {"ocr": inv_no, "qr": upi_inv, "match": (inv_no.upper() == upi_inv.upper()), "source": "UPI_QR"})
+            if not inv_no or (len(upi_inv) >= 5 and upi_inv.upper() != inv_no.upper() and sum(1 for a, b in zip(upi_inv.upper(), inv_no.upper()) if a != b) <= 2 and len(upi_inv) == len(inv_no)):
+                inv_no = upi_inv
+        upi_dt = normalize_date(str(qr_upi_meta.get("invoiceDate") or ""))
+        if upi_dt and not (qr_einvoice and qr_einvoice.get("DocDt")):
+            qr_comparison.setdefault("invoiceDate", {"ocr": inv_date, "qr": upi_dt, "match": (inv_date == upi_dt), "source": "UPI_QR"})
+            if not inv_date:
+                inv_date = upi_dt
+        upi_amt = round2(clean_num(qr_upi_meta.get("amount")))
+        if upi_amt > 0.0 and not (qr_einvoice and qr_einvoice.get("TotInvVal")):
+            qr_comparison.setdefault("invoiceTotal", {"ocr": inv_total, "qr": upi_amt, "match": (abs(inv_total - upi_amt) <= 1.05), "source": "UPI_QR"})
+            if inv_total <= 0.0:
+                inv_total = upi_amt
         if not seller_name_val or not _clean_party_name(seller_name_val):
             upi_payee = str(qr_upi_meta.get("payeeName") or "").strip()
             if upi_payee:
                 seller_name_val = _clean_party_name(upi_payee) or upi_payee
+        if qr_evidence_out is None and (upi_g or upi_inv or upi_amt > 0.0):
+            qr_evidence_out = {
+                "source": "UPI_GST_QR",
+                "verified": True,
+                "sellerGstin": upi_g,
+                "docNo": upi_inv,
+                "docDt": upi_dt,
+                "totInvVal": upi_amt,
+                "cgst": round2(clean_num(qr_upi_meta.get("cgst"))),
+                "sgst": round2(clean_num(qr_upi_meta.get("sgst"))),
+                "igst": round2(clean_num(qr_upi_meta.get("igst"))),
+                "cess": round2(clean_num(qr_upi_meta.get("cess"))),
+            }
 
     buyer_name_raw = str(buyer_obj.get("name") or obj.get("buyerName") or "").strip()
     buyer_name_val = _clean_party_name(buyer_name_raw) or buyer_name_raw
@@ -6412,6 +6608,12 @@ def normalize_canonical_dict(
     raw_meta = dict(obj.get("_meta")) if isinstance(obj.get("_meta"), dict) else {}
     if isinstance(qr_upi_meta, dict) and qr_upi_meta and not raw_meta.get("qr_upi_meta"):
         raw_meta["qr_upi_meta"] = dict(qr_upi_meta)
+    if qr_comparison:
+        raw_meta["qrComparison"] = qr_comparison
+    if qr_item_cnt > 0:
+        raw_meta["qrItemCount"] = qr_item_cnt
+    if qr_main_hsn:
+        raw_meta["qrMainHsnCode"] = qr_main_hsn
     eff_raw_text = raw_text or str(raw_meta.get("raw_text") or "")
 
     def _clean_addr(val: Any) -> str:
@@ -6498,7 +6700,7 @@ def normalize_canonical_dict(
                     s_gstin = _mg_h
                     if (not seller_name_val or seller_name_val.upper().startswith("REGISTERED NAME")) and _mn_h:
                         seller_name_val = str(_mn_h).strip()
-            _qr_ev_d = obj.get("qrEvidence") if isinstance(obj.get("qrEvidence"), dict) else {}
+            _qr_ev_d = qr_evidence_out if isinstance(qr_evidence_out, dict) else (obj.get("qrEvidence") if isinstance(obj.get("qrEvidence"), dict) else {})
             _has_qr_doc = bool(str(_qr_ev_d.get("docNo") or _qr_ev_d.get("DocNo") or "").strip())
             if is_valid_gstin(s_gstin) and inv_no and not _has_qr_doc:
                 _rep_inv, _rep_why = _sm_heal.repair_invoice_number_from_memory(
@@ -6700,6 +6902,10 @@ def normalize_canonical_dict(
         "gstSlabs": [],
         "rawTablesHtml": list(obj.get("rawTablesHtml") or []),
     }
+    if qr_evidence_out is not None:
+        canon["qrEvidence"] = qr_evidence_out
+    elif isinstance(obj.get("qrEvidence"), dict) and obj.get("qrEvidence"):
+        canon["qrEvidence"] = dict(obj["qrEvidence"])
     if raw_meta:
         canon["_meta"] = raw_meta
     enforce_post_extraction_ground_rules(
@@ -6738,5 +6944,6 @@ def normalize_canonical_dict(
         known_client_gstin=known_client_gstin,
         direction_hint=direction_hint,
         known_client_name=known_client_name,
+        qr_upi_meta=qr_upi_meta,
     )
     return canon

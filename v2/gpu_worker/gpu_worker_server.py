@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.45"
+WORKER_VERSION = "2.10.46"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()
@@ -520,9 +520,9 @@ class SingleSlotGpuSupervisor:
             return min(base, 8192) if coresident else base
         vram = float(self.machine_specs.get("vramGb") or 0.0)
         if 0.0 < vram <= 6.5:
-            per_slot = 4096 if coresident else 5120
+            per_slot = 5120 if coresident else 7168
         else:
-            per_slot = 6144
+            per_slot = 8192
         target = eff_slots * per_slot
         if coresident:
             return target
@@ -789,7 +789,9 @@ class SingleSlotGpuSupervisor:
             mmproj = Path(self.args.lighton_mmproj)
             slots = max(1, int(self.ocr_parallel_slots))
             ctx_val = self._resolve_ocr_ctx(slots, coresident=coresident)
-            rp = "1.12"
+            # v2.10.46: Never penalize repeated HTML table tokens (<td>, 0.00, 9.00, HSNs);
+            # runaway loops are caught safely by the linear O(N) stream repetition detector.
+            rp = "1.0"
             ngl = str(self.args.ocr_ngl)
         ctx = str(ctx_val)
         if not model.is_file():

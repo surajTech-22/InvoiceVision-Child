@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.45")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.46")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4673,7 +4673,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.45")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.46")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4830,7 +4830,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.45")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.46")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5290,7 +5290,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.45")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.46")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5413,7 +5413,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.45")
+                self.assertEqual(health["workerVersion"], "2.10.46")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5614,7 +5614,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.45")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.46")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -5657,13 +5657,14 @@ Net Amount Payable 7515.00"""
                 auto_download_bank_ocr=False,
             )
 
-            # 1. 6 GB VRAM / 7.3 GB RAM laptop: OCR -> -np 2 -c 10240 (fits dedicated VRAM without PCIe spill), Qwen -> -c 5120 -lm none
+            # 1. 6 GB VRAM / 7.3 GB RAM laptop: OCR -> -np 2 -c 14336 (2 * 7168, rp=1.0), Qwen -> -c 5120 -lm none
             with mock.patch.object(gws, "_probe_machine_specs", return_value={"vramGb": 6.0, "ramGb": 7.3, "gpuName": "RTX 3050 6GB"}):
                 sup = gws.SingleSlotGpuSupervisor(args)
             self.assertEqual(sup.ocr_parallel_slots, 2)
             ocr_cmd, _ = sup._role_cmd("ocr", 55601)
             self.assertEqual(ocr_cmd[ocr_cmd.index("-np") + 1], "2")
-            self.assertEqual(ocr_cmd[ocr_cmd.index("-c") + 1], "10240")
+            self.assertEqual(ocr_cmd[ocr_cmd.index("-c") + 1], "14336")
+            self.assertEqual(ocr_cmd[ocr_cmd.index("--repeat-penalty") + 1], "1.0")
             self.assertIn("-fa", ocr_cmd)
             self.assertIn("q8_0", ocr_cmd)
 
@@ -5675,7 +5676,7 @@ Net Amount Payable 7515.00"""
 
             snap = sup.status_snapshot()
             self.assertEqual(snap["ocrParallelSlots"], 2)
-            self.assertEqual(snap["ocrContextTokens"], 10240)
+            self.assertEqual(snap["ocrContextTokens"], 14336)
             self.assertEqual(snap["qwenContextTokens"], 5120)
 
             # 2. 12 GB VRAM / 32 GB RAM desktop: OCR -> -np 5, Qwen -> -c 8192 without -lm none
@@ -7140,14 +7141,14 @@ Invoice NO: E87029
                 }
                 while not mgr._q_dispatch.empty():
                     mgr._q_dispatch.get_nowait()
-                # Remote 6 GB GPU reports coResidencyEnabled=False -> GLM-OCR must be skipped to prevent VRAM swap thrashing
+                # v2.10.46: Remote 6 GB GPU with tableHelperReady=True unlocks GLM-OCR via clean single-slot role swap!
                 with mock.patch.object(
                     batch_manager,
                     "get_remote_gpu_config",
                     return_value={"url": "http://192.168.1.11:8081", "apiKey": "", "health": {"tableHelperReady": True, "coResidencyEnabled": False}},
-                ), mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages") as mock_glm:
+                ), mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages", return_value={"ran": True, "adopted": False}) as mock_glm:
                     mgr._table_one_job(pkt)
-                self.assertFalse(mock_glm.called, "GLM-OCR must be skipped on <=6.5 GB non-coresident GPUs")
+                self.assertTrue(mock_glm.called, "GLM-OCR must be unlocked on 6 GB GPUs via single-slot role swap")
 
                 # Local CPU llama-server sessions are reclaimed immediately when Remote GPU comes back online
                 fake_local_ocr = mock.MagicMock()
@@ -7593,9 +7594,9 @@ Invoice NO: E87029
         hm_src = (v2_root / "engine" / "hybrid_merger.py").read_text(encoding="utf-8")
         ew_src = (v2_root / "engine" / "extract_worker.py").read_text(encoding="utf-8")
         orch_src = (v2_root / "src" / "InvoiceVisionChild.Core" / "InvoiceExtractionOrchestrator.cs").read_text(encoding="utf-8")
-        self.assertIn("qwen_max_side = 1024", hm_src)
-        self.assertIn("per_page_timeout_s = 120", hm_src)
-        self.assertIn("total_budget_s = 210.0", hm_src)
+        self.assertIn("qwen_max_side = 1600", hm_src)
+        self.assertIn("per_page_timeout_s = 150", hm_src)
+        self.assertIn("total_budget_s = 240.0", hm_src)
         self.assertIn('stage25Attempted', ew_src)
         self.assertIn("tmp_out.parent.mkdir(parents=True, exist_ok=True)", ew_src)
         self.assertIn('"ReocrWork"', orch_src)
@@ -8196,6 +8197,143 @@ Invoice NO: E87029
                 memory_db=db,
             )
             self.assertEqual(norm_repaired["invoiceNumber"], "ABTMK-26-I042438")
+
+    def test_v21046_indian_lakh_commas_qr_priority_otsl_table_memory_and_3round_verify(self):
+        """v2.10.46: Verify Indian lakh/crore comma fix, For-item table survival + IGST shift repair,
+        OTSL->HTML converter, QR priority (NIC+UPI) & qrEvidence lock, automatic field/table memory,
+        mandatory 3-round verification (R1->R2->R3), FY date guard, and ai_analyst deduction math."""
+        import tempfile
+        import ai_analyst
+        import ai_self_learning as asl
+        import field_table_memory as ftm
+        import qr_decode
+        import table_verifier
+
+        # 1. Indian lakh/crore comma parsing (was 1,20,000 -> 1.2!)
+        self.assertAlmostEqual(gst_parser.clean_num("1,20,000"), 120000.0, places=2)
+        self.assertAlmostEqual(gst_parser.clean_num("2,45,678.50"), 245678.50, places=2)
+        self.assertAlmostEqual(gst_parser.clean_num("12,34,567.89"), 1234567.89, places=2)
+        self.assertAlmostEqual(gst_parser.clean_num("1,05,000.00"), 105000.0, places=2)
+        self.assertAlmostEqual(gst_parser.clean_num("450,50"), 450.50, places=2)
+        self.assertAlmostEqual(gst_parser.clean_num("123 45"), 123.45, places=2)
+        self.assertEqual(gst_parser.parse_nums_in_cell("2,45,678.50 / 1,20,000"), [245678.5, 120000.0])
+
+        # 2. table_verifier: item starting with "For " must NEVER be truncated; IGST shift repair works
+        tbl_for = (
+            "<table><thead><tr><th>Sl</th><th>HSN</th><th>Item Name</th><th>Gross</th><th>Disc</th><th>Taxable</th><th>IGST%</th><th>IGST Amt</th><th>Net Amt</th></tr></thead>"
+            "<tbody>"
+            "<tr><td>1</td><td>87141090</td><td>For Hero Splendor Brake Shoe</td><td>1000.00</td><td>100.00</td><td>50.00</td><td>18</td><td>9.00</td><td>59.00</td></tr>"
+            "<tr><td>2</td><td>87141090</td><td>For 12V Battery Cable</td><td>500.00</td><td>0.00</td><td>500.00</td><td>18</td><td>90.00</td><td>590.00</td></tr>"
+            "</tbody></table>"
+        )
+        rep_html, tv_rep = table_verifier.verify_and_repair_table_html(tbl_for, full_page_ocr_text="900.00 162.00 1062.00")
+        self.assertEqual(len(tv_rep["itemRows"]), 2)
+        self.assertIn("For Hero Splendor Brake Shoe", rep_html)
+        self.assertIn("For 12V Battery Cable", rep_html)
+        self.assertIn("900.00", rep_html)
+        self.assertIn("162.00", rep_html)
+
+        # 3. OTSL -> HTML converter (PaddleOCR-VL-1.6 Table Recognition output)
+        otsl_sample = (
+            "<fcel>SL<fcel>HSN No<fcel>Product Name<fcel>Taxable Amt<fcel>GST %<fcel>CGST Amt<fcel>SGST Amt<fcel>Net Amt<nl>"
+            "<fcel>1<fcel>34025000<fcel>VIM GEL 250ML<fcel>301.40<fcel>18<fcel>27.13<fcel>27.13<fcel>355.65<nl>"
+        )
+        html_out = ftm.otsl_to_html_table(otsl_sample)
+        self.assertIn("<table>", html_out)
+        self.assertIn("355.65", html_out)
+        self.assertIn("VIM GEL 250ML", html_out)
+
+        # 4. UPI QR invoiceDate + invoiceNo + amount priority & NIC QR qrEvidence lock
+        upi_url = "upi://pay?tr=29M3100003276847&pn=RelianceCashAndCarry&am=34167.97&gstBrkUp=(SGST:975.74|CGST:975.74|IGST:0.0|CESS:0.0)&invoiceNo=29M3100003276847&invoiceDate=2026-11-21 13:56:17&gstIn=29AACCM4684P1ZN"
+        upi_meta = qr_decode.parse_upi_invoice_meta(upi_url)
+        self.assertEqual(upi_meta["invoiceNo"], "29M3100003276847")
+        self.assertEqual(upi_meta["invoiceDate"], "2026-11-21")
+        self.assertEqual(upi_meta["amount"], "34167.97")
+
+        base_canon = {
+            "invoiceNumber": "",
+            "invoiceDate": "",
+            "seller": {"name": "Metro", "gstin": ""},
+            "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+            "taxableTotal": 32216.49,
+            "cgstTotal": 975.74,
+            "sgstTotal": 975.74,
+            "igstTotal": 0.0,
+            "invoiceTotal": 0.0,
+            "rows": [{"description": "Goods", "hsnSac": "19023010", "taxable": 32216.49, "gstRate": 6.0, "cgst": 975.74, "sgst": 975.74, "lineTotal": 34167.97}],
+        }
+        norm_upi = gst_parser.normalize_canonical_dict(base_canon, qr_upi_meta=upi_meta, known_client_gstin="29ABZPB5530G1ZE")
+        self.assertEqual(norm_upi["invoiceNumber"], "29M3100003276847")
+        self.assertEqual(norm_upi["invoiceDate"], "2026-11-21")
+        self.assertAlmostEqual(norm_upi["invoiceTotal"], 34167.97, places=2)
+        self.assertIsInstance(norm_upi.get("qrEvidence"), dict)
+        self.assertEqual(norm_upi["qrEvidence"]["source"], "UPI_GST_QR")
+
+        # 5. Automatic field & table blueprint memory + memory-first missing sub-table detection + 3-Round Verification
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "mem.db")
+            amz_html = (
+                "<table><tr><th>Particulars</th><th>Pcs</th><th>Taxable Amt</th><th>Tax Amt</th><th>Net Amt</th><th>Credit Note Amt</th><th>Net Payable</th></tr>"
+                "<tr><td>CGST 2.500 + SGST 2.500</td><td>10</td><td>1000.00</td><td>50.00</td><td>1050.00</td><td>50.00</td><td>1000.00</td></tr></table>"
+                "<table><tr><th>Sl</th><th>HSN</th><th>Item Description</th><th>Taxable</th><th>GST%</th><th>CGST</th><th>SGST</th><th>Net Amt</th></tr>"
+                "<tr><td>1</td><td>34025000</td><td>Ariel 1kg</td><td>1000.00</td><td>5</td><td>25.00</td><td>25.00</td><td>1050.00</td></tr></table>"
+                "<table><tr><th>Credit Note Number</th><th>Date</th><th>Particulars</th><th>Amount</th></tr>"
+                "<tr><td>ABTMK-26-C001</td><td>31-Jul-2026</td><td>Scheme</td><td>50.00</td></tr></table>"
+            )
+            amz_canon = {
+                "invoiceNumber": "ABTMK-26-I019506",
+                "invoiceDate": "2026-07-31",
+                "seller": {"name": "Amazon Distributors Pvt.Ltd.", "gstin": "29AAFCA9197E1Z9"},
+                "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+                "taxBasis": "Exclusive",
+                "taxableTotal": 1000.0, "cgstTotal": 25.0, "sgstTotal": 25.0, "creditNoteTotal": 50.0, "invoiceTotal": 1000.0,
+                "rows": [{"description": "Ariel 1kg", "hsnSac": "34025000", "taxable": 1000.0, "gstRate": 5.0, "cgst": 25.0, "sgst": 25.0, "lineTotal": 1050.0}],
+            }
+            # Confirm twice so credit_note_deduction becomes required_on_invoice=1
+            ftm.save_confirmed_field_and_table_memory(db, "29AAFCA9197E1Z9", amz_canon, raw_text=amz_html)
+            saved2 = ftm.save_confirmed_field_and_table_memory(db, "29AAFCA9197E1Z9", amz_canon, raw_text=amz_html)
+            self.assertGreaterEqual(saved2["fieldsSaved"], 8)
+            self.assertEqual(saved2["tablesSaved"], 3)
+
+            # Truncated scan missing the bottom Credit Note table must trigger needsMultiModelRecovery!
+            trunc_html = amz_html.split("<table><tr><th>Credit Note Number")[0]
+            chk = ftm.cross_check_tables_against_memory(trunc_html, amz_canon, db, supplier_gstin="29AAFCA9197E1Z9")
+            self.assertIn("credit_note_deduction", chk["missingRequiredSubtables"])
+            self.assertTrue(chk["needsMultiModelRecovery"])
+
+            # Mandatory 3-Round Verification runs R1 -> R2 -> R3 even on 100% clean bill & catches bad FY date (1998)
+            vr_ok = ftm.run_three_round_verification(
+                amz_canon, {"fully_balanced": True}, amz_html, memory_db=db, client_gstin="29ABZPB5530G1ZE", financial_year="2026-27"
+            )
+            self.assertTrue(vr_ok["memoryFirstApplied"])
+            self.assertTrue(vr_ok["round1"]["passed"])
+            self.assertTrue(vr_ok["round2"]["passed"])
+            self.assertTrue(vr_ok["round3"]["executed"])
+            self.assertEqual(vr_ok["round3"]["verdict"], "Verified")
+
+            bad_fy = dict(amz_canon, invoiceDate="1998-08-07")
+            vr_fy = ftm.run_three_round_verification(
+                bad_fy, {"fully_balanced": True}, amz_html, memory_db=db, client_gstin="29ABZPB5530G1ZE", financial_year="2026-27"
+            )
+            self.assertEqual(vr_fy["round1"]["fieldVerdicts"]["invoiceDate"]["status"], "FAIL")
+            self.assertEqual(vr_fy["overallVerdict"], "Action Required")
+
+        # 6. ai_analyst properly subtracts creditNoteTotal & postTaxDiscountTotal
+        det = ai_analyst.run_deterministic_audit({
+            "invoiceNumber": "ABTMK-26-I019506",
+            "invoiceDate": "2026-07-31",
+            "direction": "Purchase",
+            "clientGstin": "29ABZPB5530G1ZE",
+            "sellerName": "Amazon Distributors Pvt.Ltd.",
+            "sellerGstin": "29AAFCA9197E1Z9",
+            "buyerName": "Balaji Trading Co",
+            "buyerGstin": "29ABZPB5530G1ZE",
+            "taxableTotal": 20183.22, "cgstTotal": 838.39, "sgstTotal": 838.39,
+            "creditNoteTotal": 181.00, "invoiceTotal": 21679.00,
+            "financialYear": "2026-27",
+            "rows": [{"taxable": 20183.22, "gstRate": 5.0, "cgst": 838.39, "sgst": 838.39}],
+        })
+        self.assertEqual(det["verdict"], "Verified")
 
 
 if __name__ == "__main__":

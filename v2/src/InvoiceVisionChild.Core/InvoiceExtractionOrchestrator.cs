@@ -116,6 +116,20 @@ public static class InvoiceExtractionOrchestrator
             psi.ArgumentList.Add("--client-name");
             psi.ArgumentList.Add(request.ClientName);
         }
+        if (request.ClientAdditionalGstins is { Count: > 0 })
+        {
+            var extraGstins = string.Join(",", request.ClientAdditionalGstins.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()));
+            if (!string.IsNullOrWhiteSpace(extraGstins))
+            {
+                psi.ArgumentList.Add("--client-additional-gstins");
+                psi.ArgumentList.Add(extraGstins);
+            }
+        }
+        if (!string.IsNullOrWhiteSpace(request.FinancialYear))
+        {
+            psi.ArgumentList.Add("--financial-year");
+            psi.ArgumentList.Add(request.FinancialYear.Trim());
+        }
         if (!string.IsNullOrWhiteSpace(request.DirectionHint))
         {
             psi.ArgumentList.Add("--direction");
@@ -164,54 +178,74 @@ public static class InvoiceExtractionOrchestrator
 
         onProgress?.Invoke(2, "Starting InvoiceVision v2 OCR worker...");
 
-        using var proc = new Process { StartInfo = psi };
-        if (!proc.Start())
-            throw new IOException("Failed to launch InvoiceVision Python OCR worker.");
-
-        var idleTimeout = TimeSpan.FromMinutes(8);
-        var maxWallMinutes = Math.Clamp(resolvedFiles.Length * 12, 45, 240);
-        using var hardCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        hardCts.CancelAfter(TimeSpan.FromMinutes(maxWallMinutes));
-        using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(hardCts.Token);
-        idleCts.CancelAfter(idleTimeout);
-
+        // Auto-retry once on transient Windows warm-daemon / console termination codes (e.g. 1073807364 / 0x40010004)
+        var stderr = string.Empty;
         var stdoutLog = new StringBuilder();
-        var stderrTask = proc.StandardError.ReadToEndAsync(idleCts.Token);
-        var stdoutTask = Task.Run(async () =>
+        var exitCode = -1;
+        for (var attempt = 1; attempt <= 2; attempt++)
         {
-            string? line;
-            while ((line = await proc.StandardOutput.ReadLineAsync(idleCts.Token).ConfigureAwait(false)) is not null)
+            stdoutLog.Clear();
+            using var proc = new Process { StartInfo = psi };
+            if (!proc.Start())
+                throw new IOException("Failed to launch InvoiceVision Python OCR worker.");
+
+            var idleTimeout = TimeSpan.FromMinutes(8);
+            var maxWallMinutes = Math.Clamp(resolvedFiles.Length * 12, 45, 240);
+            using var hardCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            hardCts.CancelAfter(TimeSpan.FromMinutes(maxWallMinutes));
+            using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(hardCts.Token);
+            idleCts.CancelAfter(idleTimeout);
+
+            var stderrTask = proc.StandardError.ReadToEndAsync(idleCts.Token);
+            var stdoutTask = Task.Run(async () =>
             {
-                try { idleCts.CancelAfter(idleTimeout); } catch { }
-                stdoutLog.AppendLine(line);
-                if (line.StartsWith("PROGRESS|", StringComparison.Ordinal))
+                string? line;
+                while ((line = await proc.StandardOutput.ReadLineAsync(idleCts.Token).ConfigureAwait(false)) is not null)
                 {
-                    var parts = line.Split('|', 3);
-                    if (parts.Length == 3 && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var pct))
-                        onProgress?.Invoke(pct, parts[2]);
+                    try { idleCts.CancelAfter(idleTimeout); } catch { }
+                    stdoutLog.AppendLine(line);
+                    if (line.StartsWith("PROGRESS|", StringComparison.Ordinal))
+                    {
+                        var parts = line.Split('|', 3);
+                        if (parts.Length == 3 && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var pct))
+                            onProgress?.Invoke(pct, parts[2]);
+                    }
                 }
+            }, idleCts.Token);
+
+            try
+            {
+                await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync(idleCts.Token)).ConfigureAwait(false);
             }
-        }, idleCts.Token);
+            catch (OperationCanceledException)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                if (cancellationToken.IsCancellationRequested) throw;
+                if (hardCts.IsCancellationRequested)
+                    throw new TimeoutException($"InvoiceVision OCR extraction exceeded {maxWallMinutes} minutes total.");
+                throw new TimeoutException("InvoiceVision OCR extraction stalled for 8 minutes without progress.");
+            }
 
-        try
-        {
-            await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync(idleCts.Token)).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-            if (cancellationToken.IsCancellationRequested) throw;
-            if (hardCts.IsCancellationRequested)
-                throw new TimeoutException($"InvoiceVision OCR extraction exceeded {maxWallMinutes} minutes total.");
-            throw new TimeoutException("InvoiceVision OCR extraction stalled for 8 minutes without progress.");
+            stderr = await stderrTask.ConfigureAwait(false);
+            exitCode = proc.ExitCode;
+            if (exitCode == 0 && File.Exists(workerOutput))
+                break;
+
+            var isTransientTerm = exitCode is 1073807364 or -1073741510 or -1073741819;
+            if (attempt == 1 && isTransientTerm && !cancellationToken.IsCancellationRequested)
+            {
+                onProgress?.Invoke(5, $"Warm OCR daemon restarted (exit {exitCode}) — auto-retrying cleanly...");
+                await Task.Delay(1500, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+            break;
         }
 
-        var stderr = await stderrTask.ConfigureAwait(false);
-        if (proc.ExitCode != 0 || !File.Exists(workerOutput))
+        if (exitCode != 0 || !File.Exists(workerOutput))
         {
             var detail = (stderr + "\n" + stdoutLog).Trim();
             if (detail.Length > 1000) detail = detail[^1000..];
-            throw new InvalidOperationException($"InvoiceVision worker failed (exit {proc.ExitCode}): {detail}");
+            throw new InvalidOperationException($"InvoiceVision worker failed (exit {exitCode}): {detail}");
         }
 
         // Verify source files were never mutated during extraction
@@ -224,7 +258,7 @@ public static class InvoiceExtractionOrchestrator
 
         var workerJson = await File.ReadAllTextAsync(workerOutput, cancellationToken).ConfigureAwait(false);
         var result = ConvertWorkerPayloadToResult(workerJson, request, initialDigests);
-        InvoiceMathVerifier.Verify(result, request.ClientGstin, request.DirectionHint);
+        InvoiceMathVerifier.Verify(result, request.ClientGstin, request.DirectionHint, request.ClientAdditionalGstins);
         AgentCalculationEngine.BuildOrRefreshAgentViews(result);
 
         if (!string.IsNullOrWhiteSpace(request.OutputPath))
@@ -267,6 +301,7 @@ public static class InvoiceExtractionOrchestrator
             IgstTotal = ReadDec(canon, "igstTotal"),
             CessTotal = ReadDec(canon, "cessTotal"),
             CreditNoteTotal = ReadDec(canon, "creditNoteTotal"),
+            OtherCharges = ReadDec(canon, "otherCharges"),
             RoundOff = ReadDec(canon, "roundOff"),
             InvoiceTotal = ReadDec(canon, "invoiceTotal"),
             TaxBasis = ReadStr(canon, "taxBasis", "Exclusive"),
@@ -277,7 +312,8 @@ public static class InvoiceExtractionOrchestrator
             RawTablesHtml = ReadStrArray(root, "rawTablesHtml"),
             RenderedPageImages = ReadStrArray(root, "renderedPageImages"),
             PreprocessedPageImages = ReadStrArray(root, "preprocessedImages"),
-            SourceFiles = sourceDigests.ToList()
+            SourceFiles = sourceDigests.ToList(),
+            VerificationRoute = root.TryGetProperty("verificationRoute", out var vrEl) && vrEl.ValueKind == JsonValueKind.Object ? vrEl.Clone() : null
         };
 
         if ((result.CgstTotal + result.SgstTotal + result.IgstTotal) > 0m &&
@@ -321,6 +357,28 @@ public static class InvoiceExtractionOrchestrator
                 .Where(s => s.Length > 0)
                 .ToArray();
             result.QrEvidence = EInvoiceQrDecoder.TryDecode(rawCodes);
+            // Fall back to Python's parsed UPI GST QR metadata when no signed NIC e-Invoice JWT was present
+            if (result.QrEvidence is null &&
+                qrInfo.TryGetProperty("upi_meta", out var upiEl) &&
+                upiEl.ValueKind == JsonValueKind.Object)
+            {
+                var uSeller = ReadStr(upiEl, "sellerGstin");
+                var uDoc = ReadStr(upiEl, "invoiceNo");
+                var uDate = ReadStr(upiEl, "invoiceDate");
+                var uAmt = ReadDec(upiEl, "amount");
+                if (!string.IsNullOrWhiteSpace(uSeller) || !string.IsNullOrWhiteSpace(uDoc) || uAmt > 0m)
+                {
+                    result.QrEvidence = new EInvoiceQrInfo
+                    {
+                        Detected = true,
+                        SellerGstin = uSeller,
+                        DocNo = uDoc,
+                        DocDate = uDate,
+                        TotalValue = uAmt,
+                        DocType = "UPI-GST-QR"
+                    };
+                }
+            }
         }
 
         if (result.QrEvidence is { } qrEv)
@@ -412,10 +470,20 @@ public static class InvoiceExtractionOrchestrator
             };
         }
 
-        // Resolve Seller/Buyer vs Client GSTIN to assign Purchase/Sales direction cleanly
+        // Resolve Seller/Buyer vs primary + additional Client GSTINs to assign Purchase/Sales direction cleanly
         var clientGstin = GstChecksumValidator.NormalizeGstin(request.ClientGstin);
-        var clientIsSeller = clientGstin.Length == 15 && clientGstin.Equals(result.Seller.Gstin, StringComparison.OrdinalIgnoreCase);
-        var clientIsBuyer = clientGstin.Length == 15 && clientGstin.Equals(result.Buyer.Gstin, StringComparison.OrdinalIgnoreCase);
+        var allClientGstins = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (clientGstin.Length == 15) allClientGstins.Add(clientGstin);
+        if (request.ClientAdditionalGstins is not null)
+        {
+            foreach (var ag in request.ClientAdditionalGstins)
+            {
+                var ng = GstChecksumValidator.NormalizeGstin(ag);
+                if (ng.Length == 15) allClientGstins.Add(ng);
+            }
+        }
+        var clientIsSeller = allClientGstins.Count > 0 && allClientGstins.Contains(result.Seller.Gstin);
+        var clientIsBuyer = allClientGstins.Count > 0 && allClientGstins.Contains(result.Buyer.Gstin);
 
         if (clientIsSeller && !clientIsBuyer) result.Direction = "Sales";
         else if (clientIsBuyer && !clientIsSeller) result.Direction = "Purchase";
@@ -790,6 +858,7 @@ public static class InvoiceExtractionOrchestrator
             {
                 return new AgentRegionReocrItem
                 {
+                    RegionId = r.RegionId,
                     AgentName = r.AgentName,
                     PageIndex = r.PageIndex,
                     X1 = r.X1,
@@ -797,9 +866,11 @@ public static class InvoiceExtractionOrchestrator
                     X2 = r.X2,
                     Y2 = r.Y2,
                     UserHint = r.UserHint,
+                    EngineHint = r.EngineHint,
                     DiscountMode = r.DiscountMode,
                     ImagePath = mappedPath,
-                    DetectedOrientationDeg = r.DetectedOrientationDeg
+                    DetectedOrientationDeg = r.DetectedOrientationDeg,
+                    PreprocessOrientationDeg = r.PreprocessOrientationDeg
                 };
             }
             if (File.Exists(r.ImagePath))
@@ -813,6 +884,7 @@ public static class InvoiceExtractionOrchestrator
                     snappedMap[r.ImagePath] = extraDst;
                     return new AgentRegionReocrItem
                     {
+                        RegionId = r.RegionId,
                         AgentName = r.AgentName,
                         PageIndex = r.PageIndex,
                         X1 = r.X1,
@@ -820,9 +892,11 @@ public static class InvoiceExtractionOrchestrator
                         X2 = r.X2,
                         Y2 = r.Y2,
                         UserHint = r.UserHint,
+                        EngineHint = r.EngineHint,
                         DiscountMode = r.DiscountMode,
                         ImagePath = extraDst,
-                        DetectedOrientationDeg = r.DetectedOrientationDeg
+                        DetectedOrientationDeg = r.DetectedOrientationDeg,
+                        PreprocessOrientationDeg = r.PreprocessOrientationDeg
                     };
                 }
                 catch { }
@@ -907,6 +981,35 @@ public static class InvoiceExtractionOrchestrator
             ["invoiceTotal"] = current.InvoiceTotal
         };
 
+        var qrInfoMap = new Dictionary<string, object?>();
+        if (current.QrEvidence is { Detected: true } curQr)
+        {
+            if (string.Equals(curQr.DocType, "UPI-GST-QR", StringComparison.OrdinalIgnoreCase))
+            {
+                qrInfoMap["upi_meta"] = new Dictionary<string, object?>
+                {
+                    ["sellerGstin"] = curQr.SellerGstin,
+                    ["invoiceNo"] = curQr.DocNo,
+                    ["invoiceDate"] = curQr.DocDate,
+                    ["amount"] = curQr.TotalValue
+                };
+            }
+            else
+            {
+                qrInfoMap["einvoice_found"] = true;
+                qrInfoMap["einvoice"] = new Dictionary<string, object?>
+                {
+                    ["SellerGstin"] = curQr.SellerGstin,
+                    ["BuyerGstin"] = curQr.BuyerGstin,
+                    ["DocNo"] = curQr.DocNo,
+                    ["DocDt"] = curQr.DocDate,
+                    ["TotInvVal"] = curQr.TotalValue,
+                    ["ItemCnt"] = curQr.ItemCount,
+                    ["Irn"] = curQr.Irn
+                };
+            }
+        }
+
         var reocrReq = new AgentRegionReocrRequest
         {
             SourceFiles = current.SourceFiles.Select(s => s.Path).ToList(),
@@ -918,6 +1021,7 @@ public static class InvoiceExtractionOrchestrator
             ClientGstin = baseRequest.ClientGstin ?? string.Empty,
             Direction = baseRequest.DirectionHint ?? "Auto",
             Canonical = canonMap,
+            QrInfo = qrInfoMap,
             EngineUsed = current.EngineUsed ?? string.Empty,
             RawOcrText = current.RawOcrText ?? string.Empty,
             Regions = snappedRegions,

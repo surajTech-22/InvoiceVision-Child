@@ -869,8 +869,14 @@ public partial class MainWindow
                            b.Properties.TryGetValue("boxDiscountMode", out var bdm)
                 ? bdm
                 : string.Empty,
-            ImagePath = b.PageIndex == activePage ? (_activeDisplayedImagePath ?? string.Empty) : string.Empty,
-            DetectedOrientationDeg = b.DetectedOrientationDeg
+            // Drawn boxes live in P2 (preprocessed/rotated) coordinate space; prefer preprocessed page when rotated!
+            ImagePath = b.PageIndex >= 0 && b.PageIndex < _currentResult.PreprocessedPageImages.Count &&
+                        !string.IsNullOrWhiteSpace(_currentResult.PreprocessedPageImages[b.PageIndex]) &&
+                        System.IO.File.Exists(_currentResult.PreprocessedPageImages[b.PageIndex])
+                ? _currentResult.PreprocessedPageImages[b.PageIndex]
+                : (b.PageIndex == activePage ? (_activeDisplayedImagePath ?? string.Empty) : string.Empty),
+            DetectedOrientationDeg = b.DetectedOrientationDeg,
+            PreprocessOrientationDeg = b.PreprocessOrientationDeg
         }).ToList();
 
         _runCts?.Cancel();

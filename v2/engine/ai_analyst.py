@@ -23,7 +23,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from gst_math import VALID_STATE_CODES, is_valid_gstin  # noqa: E402
+from gst_math import is_valid_gstin  # noqa: E402
+from field_table_memory import is_date_within_fy  # noqa: E402
 from hybrid_merger import LlamaServerSession, RemoteLlamaSession, get_remote_gpu_config  # noqa: E402
 from supplier_memory import lookup_supplier_profile, normalize_gstin  # noqa: E402
 
@@ -64,8 +65,13 @@ def run_deterministic_audit(req: Dict[str, Any], memory_db: str = "") -> Dict[st
     sgst_total = _f(req.get("sgstTotal"))
     igst_total = _f(req.get("igstTotal"))
     cess_total = _f(req.get("cessTotal"))
+    credit_note = _f(req.get("creditNoteTotal"))
+    post_tax_disc = _f(req.get("postTaxDiscountTotal"))
+    other_charges = _f(req.get("otherCharges"))
     round_off = _f(req.get("roundOff"))
     inv_total = _f(req.get("invoiceTotal"))
+    reverse_charge = bool(req.get("reverseCharge", False))
+    financial_year = str(req.get("financialYear") or "").strip()
 
     rows = req.get("rows") or []
     slabs = req.get("gstSlabs") or []
@@ -78,6 +84,18 @@ def run_deterministic_audit(req: Dict[str, Any], memory_db: str = "") -> Dict[st
     if not inv_date:
         severity = max(severity, 2)
         findings.append("Invoice Date is blank.")
+    else:
+        ok_fy, fy_msg = is_date_within_fy(inv_date, financial_year)
+        if not ok_fy:
+            severity = max(severity, 2)
+            findings.append(fy_msg)
+            recommendations.append("Verify the Invoice Date against the source bill and selected Financial Year.")
+    if reverse_charge:
+        findings.append("Reverse Charge (RCM) is flagged on this invoice.")
+    if abs(round_off) > 2.0:
+        severity = max(severity, 1)
+        findings.append(f"Round Off ({round_off:+.2f}) exceeds Rs 2.00 — check if a Credit Note or Post-Tax Discount leaked into Round Off.")
+        recommendations.append("Inspect Credit Note / Post-Tax Discount lines on the source invoice.")
 
     if seller_gstin:
         if is_valid_gstin(seller_gstin):
@@ -101,7 +119,7 @@ def run_deterministic_audit(req: Dict[str, Any], memory_db: str = "") -> Dict[st
 
     if is_valid_gstin(client_gstin) and is_valid_gstin(seller_gstin) and is_valid_gstin(buyer_gstin):
         expected_dir = "Sales" if client_gstin == seller_gstin else "Purchase" if client_gstin == buyer_gstin else ""
-        if expected_dir and direction and expected_dir.lower() != direction.lower():
+        if expected_dir and direction and direction.lower() not in ("auto", "unknown") and expected_dir.lower() != direction.lower():
             severity = max(severity, 2)
             findings.append(f"Direction '{direction}' disagrees with Client GSTIN ({client_gstin} matches {expected_dir}).")
         elif expected_dir:
@@ -129,18 +147,29 @@ def run_deterministic_audit(req: Dict[str, Any], memory_db: str = "") -> Dict[st
         severity = max(severity, 1)
         findings.append("Zero item rows extracted; summary totals only.")
 
-    computed_grand = round(tx_total + cgst_total + sgst_total + igst_total + cess_total + round_off, 2)
+    computed_grand = round(
+        tx_total + cgst_total + sgst_total + igst_total + cess_total + other_charges - credit_note - post_tax_disc + round_off,
+        2,
+    )
     grand_diff = abs(inv_total - computed_grand)
     if inv_total > 0.0 and grand_diff <= 0.25:
+        ded_str = ""
+        if credit_note > 0.001:
+            ded_str += f" - CreditNote {credit_note:.2f}"
+        if post_tax_disc > 0.001:
+            ded_str += f" - PostTaxDisc {post_tax_disc:.2f}"
+        if abs(other_charges) > 0.001:
+            ded_str += f" + OtherCharges {other_charges:.2f}"
         findings.append(
             f"Grand total reconciles: {tx_total:.2f} + CGST {cgst_total:.2f} + SGST {sgst_total:.2f} + IGST {igst_total:.2f}"
+            + ded_str
             + (f" + RoundOff {round_off:+.2f}" if abs(round_off) > 0.001 else "")
             + f" = {inv_total:.2f}."
         )
     elif inv_total > 0.0:
         severity = max(severity, 2)
-        findings.append(f"Invoice Total {inv_total:.2f} disagrees with Taxable+GST+RoundOff ({computed_grand:.2f}, diff {grand_diff:.2f}).")
-        recommendations.append("Check Credit Note deduction, Freight/TCS charges, or Round Off sign on the original bill.")
+        findings.append(f"Invoice Total {inv_total:.2f} disagrees with Taxable+GST+Charges-Deductions+RoundOff ({computed_grand:.2f}, diff {grand_diff:.2f}).")
+        recommendations.append("Check Credit Note deduction, Post-Tax Discount, Freight/TCS charges, or Round Off sign on the original bill.")
 
     if igst_total <= 0.05 and abs(cgst_total - sgst_total) > 0.005:
         severity = max(severity, 2)
@@ -244,7 +273,7 @@ def run_llm_explanation(
         f"Invoice No: {req.get('invoiceNumber', '')} | Date: {req.get('invoiceDate', '')} | Direction: {req.get('direction', '')} | Mode: {req.get('recognitionMode', 'Accounting Invoice')}\n"
         f"Seller: {req.get('sellerName', '')} ({req.get('sellerGstin', '')})\n"
         f"Buyer: {req.get('buyerName', '')} ({req.get('buyerGstin', '')})\n"
-        f"Totals: Taxable={_f(req.get('taxableTotal')):.2f}, CGST={_f(req.get('cgstTotal')):.2f}, SGST={_f(req.get('sgstTotal')):.2f}, IGST={_f(req.get('igstTotal')):.2f}, RoundOff={_f(req.get('roundOff')):.2f}, Grand={_f(req.get('invoiceTotal')):.2f}\n"
+        f"Totals: Taxable={_f(req.get('taxableTotal')):.2f}, CGST={_f(req.get('cgstTotal')):.2f}, SGST={_f(req.get('sgstTotal')):.2f}, IGST={_f(req.get('igstTotal')):.2f}, CreditNote={_f(req.get('creditNoteTotal')):.2f}, PostTaxDisc={_f(req.get('postTaxDiscountTotal')):.2f}, OtherCharges={_f(req.get('otherCharges')):.2f}, RoundOff={_f(req.get('roundOff')):.2f}, Grand={_f(req.get('invoiceTotal')):.2f}\n"
         f"Posting Preview: {audit['postingPreview']}\n"
         f"Memory Status: {audit['supplierMemoryStatus']}\n"
         f"Deterministic Findings:\n- " + "\n- ".join(audit["findings"][:8]) + "\n\n"
@@ -304,7 +333,8 @@ def main() -> int:
     def_ls, def_qm = resolve_default_qwen_paths()
     llama_server = Path(args.llama_server or def_ls)
     qwen_model = Path(args.qwen_model or def_qm)
-    use_llm = (not args.no_llm) and bool(req.get("useLlm", True)) and llama_server.is_file() and qwen_model.is_file()
+    has_remote_gpu = get_remote_gpu_config() is not None
+    use_llm = (not args.no_llm) and bool(req.get("useLlm", True)) and (has_remote_gpu or (llama_server.is_file() and qwen_model.is_file()))
 
     llm_explanation = ""
     llm_engine = "Deterministic GST & Memory Auditor"

@@ -26,10 +26,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from gst_math import audit_invoice_math
-from gst_parser import normalize_canonical_dict, parse_document_text_to_canonical
+from gst_parser import parse_document_text_to_canonical
 from hybrid_merger import (
-    QWEN_INVOICE_JSON_PROMPT,
-    QWEN_INVOICE_JSON_SCHEMA,
     LlamaServerSession,
     RemoteLlamaSession,
     apply_qwen_escalation_to_worker_payload,
@@ -39,13 +37,11 @@ from hybrid_merger import (
     get_remote_gpu_config,
     img_to_data_url,
     is_partial_continuation_payload,
-    math_fitness,
-    merge_consensus,
     should_attempt_stage25_text_ai,
 )
-from preprocess import configure_isolated_paddlex, preprocess_pages_p2, render_input_to_images, resize_max_side
+from preprocess import configure_isolated_paddlex, preprocess_pages_p2, render_input_to_images
 from qr_decode import decode_qr_from_image
-from supplier_memory import apply_supplier_memory, build_few_shot_prompt_hint
+from supplier_memory import apply_supplier_memory
 
 LIGHTON_PROMPT = "Extract all text and tables from this invoice accurately."
 
@@ -602,6 +598,8 @@ def main() -> int:
     parser.add_argument("--mode", default="auto", choices=["auto", "fast", "hybrid", "qwen"])
     parser.add_argument("--client-gstin", default="")
     parser.add_argument("--client-name", default="")
+    parser.add_argument("--client-additional-gstins", default="")
+    parser.add_argument("--financial-year", default="")
     parser.add_argument("--direction", default="Auto")
     parser.add_argument("--llama-server")
     parser.add_argument("--lighton-model")
@@ -872,7 +870,7 @@ def main() -> int:
             return False
         q_txt = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
         text_model = q_txt if q_txt.is_file() else Path(args.qwen_model or defaults["qwen_model"])
-        if not text_model.is_file():
+        if not text_model.is_file() and get_remote_gpu_config(cache_dir) is None:
             return False
         mmproj_p = Path(getattr(args, "qwen_mmproj", "") or defaults["qwen_mmproj"])
         work_p = Path(args.work_dir).resolve() if args.work_dir else out_path.parent
@@ -973,7 +971,7 @@ def main() -> int:
             return False
         q_txt = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
         text_model = q_txt if q_txt.is_file() else Path(args.qwen_model or defaults["qwen_model"])
-        if not text_model.is_file():
+        if not text_model.is_file() and get_remote_gpu_config(cache_dir) is None:
             return False
         mmproj_p = Path(getattr(args, "qwen_mmproj", "") or defaults["qwen_mmproj"])
         work_p = Path(args.work_dir).resolve() if args.work_dir else out_path.parent
@@ -1033,15 +1031,13 @@ def main() -> int:
             return False
 
     def _needs_qwen_escalation(payload_dict: Dict[str, Any]) -> bool:
-        if mode != "hybrid":
+        if mode not in ("auto", "hybrid"):
             return False
         audit_pl = payload_dict.get("audit") or {}
         if audit_pl.get("fully_balanced") and not audit_pl.get("missing_invoice_date"):
             return False
         if payload_dict.get("separateInvoicesDetected") or is_partial_continuation_payload(payload_dict):
             return False
-        # v2.10.40: Max ONE Qwen pass per invoice — if Targeted RegionReOCR already ran on a bill whose
-        # table/tax/slab/grand math is ALREADY balanced, never chain a 2nd full-page Qwen3-VL-4B pass!
         trace_pl = payload_dict.get("agentPipelineTrace") if isinstance(payload_dict.get("agentPipelineTrace"), dict) else {}
         table_clean = bool(
             int(audit_pl.get("row_count") or 0) > 0
@@ -1053,6 +1049,8 @@ def main() -> int:
         )
         if trace_pl.get("qwenPassUsed") and table_clean:
             return False
+        if get_remote_gpu_config(cache_dir) is not None:
+            return True
         qwen_txt_m = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
         qwen_m = Path(args.qwen_model or defaults["qwen_model"])
         qwen_mm = Path(args.qwen_mmproj or defaults["qwen_mmproj"])
@@ -1082,6 +1080,8 @@ def main() -> int:
                     "mode": mode,
                     "clientGstin": args.client_gstin,
                     "clientName": getattr(args, "client_name", "") or "",
+                    "clientAdditionalGstins": getattr(args, "client_additional_gstins", "") or "",
+                    "financialYear": getattr(args, "financial_year", "") or "",
                     "direction": args.direction,
                     "memoryDb": args.memory_db,
                     "cachedOcrJson": args.cached_ocr_json,
@@ -1316,6 +1316,8 @@ def main() -> int:
                                     "qwenMmproj": str(qwen_mm),
                                     "workDir": str(Path(args.work_dir).resolve() if args.work_dir else out_path.parent),
                                     "clientGstin": args.client_gstin,
+                                    "clientName": getattr(args, "client_name", "") or "",
+                                    "financialYear": getattr(args, "financial_year", "") or "",
                                     "direction": args.direction,
                                     "memoryDb": args.memory_db,
                                     "waitOffsetSec": 0.0,
@@ -1359,6 +1361,8 @@ def main() -> int:
             mode=mode,
             client_gstin=args.client_gstin,
             client_name=getattr(args, "client_name", "") or "",
+            client_additional_gstins=getattr(args, "client_additional_gstins", "") or "",
+            financial_year=getattr(args, "financial_year", "") or "",
             direction=args.direction,
             memory_db=Path(args.memory_db) if args.memory_db else None,
             cached_ocr_json=Path(args.cached_ocr_json) if args.cached_ocr_json else None,

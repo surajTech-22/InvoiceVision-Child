@@ -18,12 +18,10 @@ from typing import Any, Callable, Dict, List, Optional
 from agent_bus import PeerBus
 from gst_parser import (
     _clean_party_name,
-    _subset_match_indices,
     build_gst_slabs,
     clean_num,
     extract_amount_in_words,
     find_gstins_in_text,
-    normalize_canonical_dict,
     parse_document_text_to_canonical,
     repair_gstin,
     round2,
@@ -511,6 +509,11 @@ def _handle_invoice_header(ctx: InvoiceWorkContext, bus: PeerBus, directive: Opt
     qr_hdr = bus.latest_payload("invoice_header", ctx.invoice_id, "qr_header")
     if qr_hdr.get("docNo") and not ctx.canonical.get("invoiceNumber"):
         ctx.canonical["invoiceNumber"] = str(qr_hdr["docNo"])
+    if qr_hdr.get("docDt") and not ctx.canonical.get("invoiceDate"):
+        from gst_parser import normalize_date
+        norm_qdt = normalize_date(str(qr_hdr["docDt"]))
+        if norm_qdt:
+            ctx.canonical["invoiceDate"] = norm_qdt
     inv_no = str(ctx.canonical.get("invoiceNumber") or "")
     inv_dt = str(ctx.canonical.get("invoiceDate") or "")
     doc_t = str(ctx.canonical.get("documentType") or "Tax Invoice")
