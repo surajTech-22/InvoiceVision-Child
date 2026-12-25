@@ -2498,6 +2498,9 @@ QWEN_CROSS_VERIFY_SCHEMA = {
         "invoiceNumber": {"type": "string"},
         "invoiceDate": {"type": "string"},
         "invoiceTotal": {"type": "number"},
+        "irn": {"type": "string"},
+        "ackNo": {"type": "string"},
+        "ackDate": {"type": "string"},
         "stage3Accurate": {"type": "boolean"},
         "issueNotes": {"type": "string"},
     },
@@ -2576,6 +2579,36 @@ def _pick_verified_party_name(
     return cur
 
 
+def _crop_native_header_data_url(image_path: Optional[str], work_dir: Path) -> str:
+    """Crop the top 32% header directly from the upright source image at crisp native resolution (up to 1500px wide)
+    so Round-3 Qwen3-VL-4B can read exact Invoice No, Invoice Date, GSTIN, IRN, Ack No & Ack Date pixels."""
+    if not image_path:
+        return ""
+    try:
+        p = Path(str(image_path))
+        if not p.is_file():
+            return ""
+        from PIL import Image, ImageOps
+
+        with Image.open(p) as im:
+            im_up = ImageOps.exif_transpose(im).convert("RGB")
+            w, h = im_up.size
+            if w < 120 or h < 120:
+                return ""
+            crop_h = max(120, int(h * 0.32))
+            crop = im_up.crop((0, 0, w, crop_h))
+            if crop.width > 1500:
+                sc = 1500.0 / float(crop.width)
+                crop = crop.resize((1500, max(80, int(crop.height * sc))), Image.Resampling.LANCZOS)
+            hdr_dir = work_dir / "header_verify"
+            hdr_dir.mkdir(parents=True, exist_ok=True)
+            out_p = hdr_dir / f"{p.stem}_hdr32.jpg"
+            crop.save(out_p, format="JPEG", quality=92)
+            return img_to_data_url(str(out_p))
+    except Exception:
+        return ""
+
+
 def cross_verify_with_text_ai(
     *,
     llama_server: Path,
@@ -2591,6 +2624,7 @@ def cross_verify_with_text_ai(
     threads: int = 8,
     server_session: Optional[Any] = None,
     mmproj_path: Optional[Path] = None,
+    header_image_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Stage-2 Verification Pass: Run compact Qwen3-VL-4B (or text model) header/party/totals cross-check
@@ -2649,14 +2683,60 @@ def cross_verify_with_text_ai(
     )
 
     log_dir = work_dir / "logs"
+    used_visual_header = False
     with _text_server_ctx(llama_server, text_model, log_dir, threads=threads, ctx=8192, server_session=server_session, mmproj_path=mmproj_path) as srv:
-        reply = srv.chat_text(
-            CROSS_VERIFY_SYSTEM_PROMPT,
-            user_prompt,
-            max_tokens=260,
-            timeout_s=180,
-            json_schema=QWEN_CROSS_VERIFY_SCHEMA,
+        has_vision_cap = bool(
+            hasattr(srv, "chat_image")
+            and (
+                (mmproj_path is not None and Path(str(mmproj_path)).is_file())
+                or bool(getattr(srv, "_remote_gpu_url", "") or getattr(srv, "base_url", ""))
+            )
         )
+        hdr_data_url = (
+            _crop_native_header_data_url(header_image_path, work_dir)
+            if (has_vision_cap and not qr_einv and header_image_path)
+            else ""
+        )
+        if hdr_data_url:
+            # Omit few_shot_hint on visual header read so Qwen NEVER copies an old example invoice number from memory!
+            vis_user_prompt = (
+                f"Known client GSTIN (our firm): {client_gstin or 'Unknown'} | Direction hint: {direction}\n"
+                f"Stage-3 Extraction: {json.dumps(stage3_snap, ensure_ascii=False)}\n"
+                f"OCR Header Excerpt:\n{_compact_ocr_for_cross_verify(raw_html)[:1800]}\n/no_think"
+            )
+            vis_prompt = (
+                f"{CROSS_VERIFY_SYSTEM_PROMPT}\n\n"
+                "IMPORTANT: A crisp high-resolution photograph of the invoice header is attached.\n"
+                "Read Invoice Number, Invoice Date, Seller GSTIN, Buyer GSTIN, 64-character hex IRN, Ack No, and Ack Date "
+                "DIRECTLY from the photograph pixels. Do NOT copy OCR digit typos or extra/missing digits.\n"
+                "If a field like Ack No or IRN is not printed on the photograph, return empty string \"\" for it.\n\n"
+                f"{vis_user_prompt}"
+            )
+            try:
+                reply = srv.chat_image(
+                    hdr_data_url,
+                    vis_prompt,
+                    max_tokens=360,
+                    timeout_s=180,
+                    json_schema=QWEN_CROSS_VERIFY_SCHEMA,
+                )
+                used_visual_header = True
+            except Exception:
+                reply = srv.chat_text(
+                    CROSS_VERIFY_SYSTEM_PROMPT,
+                    user_prompt,
+                    max_tokens=260,
+                    timeout_s=180,
+                    json_schema=QWEN_CROSS_VERIFY_SCHEMA,
+                )
+        else:
+            reply = srv.chat_text(
+                CROSS_VERIFY_SYSTEM_PROMPT,
+                user_prompt,
+                max_tokens=260,
+                timeout_s=180,
+                json_schema=QWEN_CROSS_VERIFY_SCHEMA,
+            )
 
     m_json = re.search(r"\{.*\}", reply, re.DOTALL)
     ai_obj = json.loads(m_json.group(0) if m_json else reply)
@@ -2697,21 +2777,25 @@ def cross_verify_with_text_ai(
     cur_s_gst = str(seller_obj.get("gstin") or "").upper()
     if not is_valid_gstin(cur_s_gst) and len(ai_s_gst) >= 14:
         rep_s, ok_s, _ = repair_gstin(ai_s_gst)
-        if ok_s and rep_s in raw_flat_lower.upper():
-            corrections.append(f"seller.gstin: '{cur_s_gst or '<empty>'}' -> '{rep_s}' ({model_tag} AI)")
+        if ok_s and (used_visual_header or rep_s in raw_flat_lower.upper()):
+            corrections.append(f"seller.gstin: '{cur_s_gst or '<empty>'}' -> '{rep_s}' ({model_tag} {'Visual' if used_visual_header else 'AI'})")
             seller_obj["gstin"] = rep_s
 
     ai_b_gst = re.sub(r"[^A-Za-z0-9]", "", str(ai_obj.get("buyerGstin") or "").upper())
     cur_b_gst = str(buyer_obj.get("gstin") or "").upper()
     if not is_valid_gstin(cur_b_gst) and len(ai_b_gst) >= 14:
         rep_b, ok_b, _ = repair_gstin(ai_b_gst)
-        if ok_b and rep_b != seller_obj.get("gstin") and rep_b in raw_flat_lower.upper():
-            corrections.append(f"buyer.gstin: '{cur_b_gst or '<empty>'}' -> '{rep_b}' ({model_tag} AI)")
+        if ok_b and rep_b != seller_obj.get("gstin") and (used_visual_header or rep_b in raw_flat_lower.upper()):
+            corrections.append(f"buyer.gstin: '{cur_b_gst or '<empty>'}' -> '{rep_b}' ({model_tag} {'Visual' if used_visual_header else 'AI'})")
             buyer_obj["gstin"] = rep_b
 
     canon["seller"] = seller_obj
     canon["buyer"] = buyer_obj
 
+    qr_locked_inv = bool(
+        (isinstance(qr_einv, dict) and str(qr_einv.get("DocNo") or "").strip())
+        or (isinstance(qr_upi_meta, dict) and str(qr_upi_meta.get("invoiceNo") or "").strip())
+    )
     ai_inv_no = str(ai_obj.get("invoiceNumber") or "").strip()
     cur_inv_no = str(canon.get("invoiceNumber") or "").strip()
     _inv_hfold = str.maketrans({"1": "I", "L": "I", "0": "O", "5": "S", "8": "B"})
@@ -2721,8 +2805,35 @@ def cross_verify_with_text_ai(
         and re.sub(r"[^A-Z0-9]", "", cur_inv_no.upper()).translate(_inv_hfold)
         == re.sub(r"[^A-Z0-9]", "", ai_inv_no.upper()).translate(_inv_hfold)
     )
-    if (
+    _inv_from_few_shot_leak = bool(
+        few_shot_hint
+        and ai_inv_no
+        and len(ai_inv_no) >= 5
+        and ai_inv_no.upper() in few_shot_hint.upper()
+        and ai_inv_no.upper() not in raw_flat_lower.upper()
+    )
+    _vis_inv_plausible = bool(
+        used_visual_header
+        and not qr_locked_inv
+        and not _inv_from_few_shot_leak
+        and ai_inv_no
+        and 3 <= len(ai_inv_no) <= 32
+        and sum(1 for ch in ai_inv_no if ch.isdigit()) >= 2
+        and not re.search(r"\b(?:invoice|bill|date|gstin|irn|page|total)\b", ai_inv_no, re.IGNORECASE)
+        and (
+            not cur_inv_no
+            or (
+                ai_inv_no.upper() != cur_inv_no.upper()
+                and not _inv_homoglyph_only
+            )
+        )
+    )
+    if _vis_inv_plausible:
+        corrections.append(f"invoiceNumber: '{cur_inv_no or '<empty>'}' -> '{ai_inv_no}' (Visual Header AI)")
+        canon["invoiceNumber"] = ai_inv_no
+    elif (
         ai_inv_no
+        and not qr_locked_inv
         and not _inv_homoglyph_only
         and (not cur_inv_no or ("invoiceNumber" in suspect_set and str(cross_s1.get("independentInvoiceNumber") or "").upper() == ai_inv_no.upper()))
     ):
@@ -2730,9 +2841,25 @@ def cross_verify_with_text_ai(
             corrections.append(f"invoiceNumber: '{cur_inv_no or '<empty>'}' -> '{ai_inv_no}' (AI cross-check)")
             canon["invoiceNumber"] = ai_inv_no
 
+    # Recover 64-char hex IRN, Ack No, and Ack Date from crisp native header photograph when OCR missed them
+    if used_visual_header:
+        ai_irn_clean = re.sub(r"[^0-9a-fA-F]", "", str(ai_obj.get("irn") or "")).lower()
+        cur_irn_clean = re.sub(r"[^0-9a-fA-F]", "", str(canon.get("irn") or "")).lower()
+        if len(ai_irn_clean) == 64 and len(cur_irn_clean) != 64:
+            canon["irn"] = ai_irn_clean
+            corrections.append(f"irn: recovered 64-char IRN from Visual Header AI")
+        ai_ack_clean = re.sub(r"[^0-9]", "", str(ai_obj.get("ackNo") or ""))
+        if 10 <= len(ai_ack_clean) <= 20 and not str(canon.get("ackNo") or "").strip():
+            canon["ackNo"] = ai_ack_clean
+            corrections.append(f"ackNo: recovered '{ai_ack_clean}' from Visual Header AI")
+        ai_ack_dt = _guard_indian_ddmm_date(str(ai_obj.get("ackDate") or "").strip(), raw_html)
+        if ai_ack_dt and not str(canon.get("ackDate") or "").strip():
+            canon["ackDate"] = ai_ack_dt
+            corrections.append(f"ackDate: recovered '{ai_ack_dt}' from Visual Header AI")
+
     ai_inv_dt = _guard_indian_ddmm_date(str(ai_obj.get("invoiceDate") or "").strip(), raw_html)
     if ai_inv_dt and not str(canon.get("invoiceDate") or "").strip():
-        if not raw_html or _is_date_grounded_in_text(ai_inv_dt, raw_html):
+        if used_visual_header or not raw_html or _is_date_grounded_in_text(ai_inv_dt, raw_html):
             canon["invoiceDate"] = ai_inv_dt
 
     canon = normalize_canonical_dict(
@@ -2759,6 +2886,7 @@ def cross_verify_with_text_ai(
         qr_einvoice=qr_einv,
         known_client_gstin=client_gstin,
         direction_hint=direction,
+        qr_upi_meta=qr_upi_meta,
     )
     canon.pop("_audit", None)
     post_cross = updated_audit.get("cross_verification") or {}
@@ -2772,7 +2900,7 @@ def cross_verify_with_text_ai(
         "stage1Passed": bool(cross_s1.get("stage1Passed", True)),
         "stage2AiCrossChecked": True,
         "stage2Model": text_model.name,
-        "stage2Method": "compact_header_footer_crosscheck",
+        "stage2Method": "visual_header_crop_crosscheck" if used_visual_header else "compact_header_footer_crosscheck",
         "agreed": (
             bool(updated_audit.get("fully_balanced"))
             and bool(post_cross.get("stage1Passed", True))
@@ -2948,8 +3076,15 @@ def apply_two_stage_cross_verify_to_worker_payload(
     threads: int = 8,
     server_session: Optional[LlamaServerSession] = None,
     mmproj_path: Optional[Path] = None,
+    header_image_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run compact Stage-2 Qwen3-1.7B AI cross-check on a worker output payload in-place."""
+    """Run compact Stage-2 Qwen3-VL-4B (with crisp native header crop vision when NIC QR is absent) cross-check."""
+    eff_hdr_img = header_image_path
+    if not eff_hdr_img:
+        for cand_list in (wo.get("preprocessedImages"), wo.get("renderedPageImages")):
+            if isinstance(cand_list, list) and cand_list and Path(str(cand_list[0])).is_file():
+                eff_hdr_img = str(cand_list[0])
+                break
     xv = cross_verify_with_text_ai(
         llama_server=llama_server,
         text_model=text_model,
@@ -2964,6 +3099,7 @@ def apply_two_stage_cross_verify_to_worker_payload(
         threads=threads,
         server_session=server_session,
         mmproj_path=mmproj_path,
+        header_image_path=eff_hdr_img,
     )
     wo["canonical"] = xv["canonical"]
     wo["audit"] = xv["audit"]
@@ -3152,6 +3288,51 @@ def _is_footer_or_summary_table(tbl_html: str) -> bool:
     return False
 
 
+def _preserve_leading_header_rows(target_tbl_html: str, replacement_html: str) -> str:
+    """When OCR merges the entire page (invoice header, GSTIN, Invoice No, top Tax Summary/Credit Note)
+    and the item table inside a single <table>, preserve every leading row before the item-table header row
+    so GLM-OCR item-table replacement never wipes out Seller/Buyer/GSTIN/InvoiceNo/CreditNote."""
+    trs = list(re.finditer(r"<tr\b[^>]*>.*?</tr>", target_tbl_html, flags=re.IGNORECASE | re.DOTALL))
+    if len(trs) < 3:
+        return ""
+    item_hdr_idx: Optional[int] = None
+    for idx, m_tr in enumerate(trs):
+        row_txt = re.sub(r"<[^>]+>", " ", m_tr.group(0)).lower()
+        row_txt = re.sub(r"\s+", " ", row_txt).strip()
+        if re.search(r"\b(?:registered\s+name|tax\s+invoice|invoice\s*no|customer\s+name|gstin|bill\s+to)\b", row_txt):
+            continue
+        item_hits = sum(
+            1
+            for pat in (
+                r"\b(?:item\s*(?:desc|description|name)|description\s+of\s+goods|product\s+name)\b",
+                r"\b(?:hsn|sac|pcode)\b",
+                r"\b(?:mrp|rate|price)\b",
+                r"\b(?:qty|quantity|pcs|cs)\b",
+                r"\b(?:gross|taxable|net\s*amt)\b",
+            )
+            if re.search(pat, row_txt)
+        )
+        if item_hits >= 3:
+            item_hdr_idx = idx
+            break
+    # Fallback when OCR dropped the item-table header row and jumped straight from invoice header into row '1'
+    if item_hdr_idx is None:
+        for idx, m_tr in enumerate(trs):
+            if idx == 0:
+                continue
+            cells = [re.sub(r"<[^>]+>", "", c).strip() for _, c in re.findall(r"<(t[hd])\b[^>]*>(.*?)</\1>", m_tr.group(0), flags=re.IGNORECASE | re.DOTALL)]
+            if len(cells) >= 6 and cells[0] in ("1", "1.") and any(re.fullmatch(r"\d{6,8}", c) for c in cells[1:5]):
+                item_hdr_idx = idx
+                break
+    if item_hdr_idx is None or item_hdr_idx <= 0:
+        return ""
+    lead_trs = [m.group(0).strip() for m in trs[:item_hdr_idx]]
+    lead_blob = " ".join(lead_trs).lower()
+    if not re.search(r"\b(?:gstin|gstn|invoice|registered\s+name|customer|net\s+payable|credit\s+note|cgst|sgst|pan)\b", lead_blob):
+        return ""
+    return "<table><tbody>\n" + "\n".join(lead_trs) + "\n</tbody></table>"
+
+
 def _preserve_trailing_footer_rows(target_tbl_html: str, replacement_html: str) -> str:
     """If an OCR item table also swallowed trailing footer summary rows (Round Off, Net Payable, etc.),
     preserve those rows cleanly below replacement_html when replacement_html does not already have them."""
@@ -3216,6 +3397,9 @@ def splice_table_helper_html(base_page_text: str, helper_table_text: str) -> str
         ),
     )
     replacement_html = "\n\n".join(helper_tables) if len(base_matches) == 1 else best_helper_tbl
+    preserved_header_tbl = _preserve_leading_header_rows(target_m.group(0), replacement_html)
+    if preserved_header_tbl:
+        replacement_html = f"{preserved_header_tbl}\n\n{replacement_html}"
     preserved_footer_tbl = _preserve_trailing_footer_rows(target_m.group(0), replacement_html)
     if preserved_footer_tbl:
         replacement_html = f"{replacement_html}\n\n{preserved_footer_tbl}"
@@ -3382,9 +3566,15 @@ def run_primary_table_analyzer_on_pages(
     base_ro = abs(float(base_canon.get("roundOff") or 0.0))
     cand_ro = abs(float(cand_canon.get("roundOff") or 0.0))
     lost_roundoff_or_total = (base_ro > 0.001 and cand_ro <= 0.001 and cand_tot < base_tot - 0.01) or (base_tot > 0.0 and cand_tot <= 0.0)
+    base_sg = str((base_canon.get("seller") or {}).get("gstin") or "").strip()
+    cand_sg = str((cand_canon.get("seller") or {}).get("gstin") or "").strip()
+    base_inv = str(base_canon.get("invoiceNumber") or "").strip()
+    cand_inv = str(cand_canon.get("invoiceNumber") or "").strip()
+    lost_header_identity = (is_valid_gstin(base_sg) and not is_valid_gstin(cand_sg)) or (len(base_inv) >= 4 and not cand_inv)
     adopt = bool(
         cand_rows > 0
         and not lost_roundoff_or_total
+        and not lost_header_identity
         and (
             cand_fit >= base_fit
             or (cand_bal and not base_bal)

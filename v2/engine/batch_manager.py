@@ -67,8 +67,9 @@ from field_table_memory import (
     run_three_round_verification,
 )
 from table_verifier import verify_and_repair_table_html
+from logo_matcher import match_supplier_logo, suppress_colored_letterhead_overprint
 
-_OCR_CACHE_VERSION = "v4"
+_OCR_CACHE_VERSION = "v5"
 
 LIGHTON_PROMPT = "Extract all text and tables from this invoice accurately."
 LIGHTON_RERUN_PROMPT = (
@@ -1310,6 +1311,20 @@ class ManagerAgent:
                 prep_records = fut_p2.result()
                 p2_paths = [Path(str(r["p2_path"])) for r in prep_records]
                 known_upright_pages = [bool(r.get("ori_detected", True)) for r in prep_records]
+                # v2.10.47: Suppress colored pre-printed letterhead logos (e.g. METRO yellow/blue banner)
+                # colliding with top-of-page tables on continuation pages BEFORE OCR & Table Analyzer.
+                for pi_deov, p2_img in enumerate(list(p2_paths)):
+                    if pi_deov >= 1:
+                        try:
+                            deov_out = work_dir / "preprocessed" / f"{p2_img.stem}_deoverprint.png"
+                            deov_res = suppress_colored_letterhead_overprint(p2_img, deov_out, is_continuation_page=True)
+                            if deov_res.get("applied") and Path(str(deov_res["outputPath"])).is_file():
+                                p2_paths[pi_deov] = Path(str(deov_res["outputPath"]))
+                                if pi_deov < len(prep_records) and isinstance(prep_records[pi_deov], dict):
+                                    prep_records[pi_deov]["letterheadDeoverprinted"] = True
+                                    prep_records[pi_deov]["p2_path"] = str(p2_paths[pi_deov])
+                        except Exception:
+                            pass
                 # Post-UVDoc QR retry: if raw mobile photo missed NIC e-Invoice QR due to paper curl,
                 # retry QR decode on UVDoc-dewarped P2 images immediately.
                 try:
@@ -1387,6 +1402,26 @@ class ManagerAgent:
                 except Exception:
                     return None
 
+            # v2.10.47: Memory-First Supplier Logo Matcher (~20ms CPU, BEFORE OCR)
+            logo_match_res: Dict[str, Any] = {"matched": False}
+            if job.memory_db and p2_paths:
+                try:
+                    t_lg = time.perf_counter()
+                    logo_match_res = match_supplier_logo(str(job.memory_db), p2_paths[0])
+                    self.tracker.record_child_agent(
+                        job.invoice_id,
+                        "PREP_QR",
+                        "logo_matcher_child",
+                        (time.perf_counter() - t_lg) * 1000.0,
+                        detail={
+                            "matched": bool(logo_match_res.get("matched")),
+                            "supplierGstin": str(logo_match_res.get("supplierGstin") or ""),
+                            "confidence": float(logo_match_res.get("confidence") or 0.0),
+                        },
+                    )
+                except Exception:
+                    logo_match_res = {"matched": False}
+
             job.source_sha256 = src_meta
             pkt.update(
                 {
@@ -1395,6 +1430,7 @@ class ManagerAgent:
                     "p2_paths": p2_paths,
                     "page_shas": page_shas,
                     "all_cached_ready": all_cached_ready,
+                    "logo_match": logo_match_res,
                 }
             )
             if rcfg_prep is not None:
@@ -2366,7 +2402,19 @@ class ManagerAgent:
                                     low_t = tbl_html.lower()
                                     is_item = bool(re.search(r"\b(?:item\s*(?:name|description)|description\s*of\s*goods|net\s*price|mrp|sr\.?\s*no|pcode|qty)\b", low_t))
                                     is_tax_sum = bool(re.search(r"\b(?:tax\s*summary|hsn\s*(?:code)?/sac|credit\s*note|net\s*payable)\b", low_t))
-                                    return "" if (is_item and not is_tax_sum) else tbl_html
+                                    if is_item and not is_tax_sum:
+                                        return ""
+                                    if is_item and is_tax_sum:
+                                        # Combined page table recovered by footer crop: keep summary/credit-note rows,
+                                        # drop duplicate numbered item rows (Sl 1..99 + 6-8 digit PCode/HSN) so rows never double!
+                                        def _drop_item_tr(m_tr: re.Match[str]) -> str:
+                                            tr_s = m_tr.group(0)
+                                            cells = [re.sub(r"<[^>]+>", "", c).strip() for _, c in re.findall(r"<(t[hd])\b[^>]*>(.*?)</\1>", tr_s, flags=re.IGNORECASE | re.DOTALL)]
+                                            if len(cells) >= 5 and re.fullmatch(r"\d{1,3}\.?", cells[0]) and any(re.fullmatch(r"\d{6,8}", c) for c in cells[1:5]):
+                                                return ""
+                                            return tr_s
+                                        return re.sub(r"<tr\b[^>]*>.*?</tr>", _drop_item_tr, tbl_html, flags=re.IGNORECASE | re.DOTALL)
+                                    return tbl_html
                                 joined_recovery = re.sub(r"<table\b[^>]*>.*?</table>", _strip_dup_item_tbl, joined_recovery, flags=re.IGNORECASE | re.DOTALL).strip()
                             if joined_recovery:
                                 ctx.raw_ocr_text = base_txt + "\n\n" + joined_recovery
@@ -2700,6 +2748,23 @@ class ManagerAgent:
                     _deg_v = 0
                 _page_prep_orients.append(_deg_v if _deg_v in (0, 90, 180, 270) else 0)
 
+            logo_match_ho = pkt.get("logo_match") or {"matched": False}
+            # If Logo Matcher confidently identified the supplier and OCR still has missing/invalid seller GSTIN, restore it!
+            if (
+                logo_match_ho.get("matched")
+                and str(logo_match_ho.get("supplierGstin") or "").strip()
+                and not is_valid_gstin(str((canon.get("seller") or {}).get("gstin") or ""))
+                and str(logo_match_ho.get("supplierGstin") or "").upper() != str(job.client_gstin or "").upper()
+            ):
+                sel_lg = dict(canon.get("seller") or {})
+                sel_lg["gstin"] = str(logo_match_ho["supplierGstin"]).upper()
+                if logo_match_ho.get("canonicalName") and not str(sel_lg.get("name") or "").strip():
+                    sel_lg["name"] = str(logo_match_ho["canonicalName"])
+                canon["seller"] = sel_lg
+                trace["agentWarnings"].append(f"Supplier GSTIN restored via Logo Matcher ({sel_lg['gstin']}, conf={logo_match_ho.get('confidence')}).")
+            if isinstance(trace, dict):
+                trace["logoMatch"] = logo_match_ho
+
             payload = {
                 "schema": "AAH-INVOICEVISION-WORKER-V1",
                 "engineUsed": engine_tag,
@@ -2709,6 +2774,7 @@ class ManagerAgent:
                 "preprocessedImages": [str(p) for p in pkt["p2_paths"]],
                 "renderedPageImages": [str(p) for p in pkt["raw_pages"]],
                 "qrInfo": pkt["qr_info"],
+                "logoMatch": logo_match_ho,
                 "sourceFiles": job.source_sha256,
                 "canonical": canon,
                 "audit": audit,
@@ -2969,12 +3035,18 @@ class ManagerAgent:
                         trace["agentWarnings"].append(f"Stage2.5 TextAI skipped: {type(s25_ex).__name__}: {s25_ex}")
                     cur_audit = payload.get("audit") or {}
 
-                # v2.10.46 MANDATORY ROUND 3 AI CROSS-CHECK:
+                # v2.10.47 MANDATORY ROUND 3 AI CROSS-CHECK (with native-res header crop vision when NIC QR is absent):
                 # Runs on EVERY SINGLE BILL (even when 100% balanced!) unless fast-only mode was explicitly requested.
                 two_stg = cur_audit.get("two_stage_verification") or {}
                 if not two_stg.get("stage2AiCrossChecked") and job.mode != "fast":
                     if isinstance(trace, dict):
                         trace["stage25Attempted"] = True
+                    _hdr_img_p = ""
+                    _ori0 = _page_prep_orients[0] if _page_prep_orients else 0
+                    if _ori0 == 0 and pkt.get("raw_pages") and Path(str(pkt["raw_pages"][0])).is_file():
+                        _hdr_img_p = str(pkt["raw_pages"][0])
+                    elif pkt.get("p2_paths") and Path(str(pkt["p2_paths"][0])).is_file():
+                        _hdr_img_p = str(pkt["p2_paths"][0])
                     try:
                         self._run_text_or_remote(
                             eff_text_model or self.lighton_model,
@@ -2990,6 +3062,7 @@ class ManagerAgent:
                                 threads=self.threads,
                                 server_session=srv_txt,
                                 mmproj_path=eff_qwen_mmproj,
+                                header_image_path=_hdr_img_p,
                             ),
                             mmproj_path=eff_qwen_mmproj,
                         )

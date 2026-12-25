@@ -671,6 +671,7 @@ def save_confirmed_field_and_table_memory(
     supplier_gstin: str,
     canon: Dict[str, Any],
     raw_text: str = "",
+    source_image_path: str = "",
 ) -> Dict[str, int]:
     """Automatically analyze and save every confirmed field's format + every table's blueprint."""
     g = re.sub(r"[^A-Za-z0-9]", "", supplier_gstin or "").upper()
@@ -764,7 +765,17 @@ def save_confirmed_field_and_table_memory(
                     ),
                 )
                 tables_saved += 1
-    return {"fieldsSaved": fields_saved, "tablesSaved": tables_saved}
+    logo_saved = 0
+    if source_image_path and Path(source_image_path).is_file():
+        try:
+            from logo_matcher import save_supplier_logo_memory
+
+            sel_n = str((canon.get("seller") or {}).get("name") or "")
+            if save_supplier_logo_memory(db_path, source_image_path, g, sel_n).get("saved"):
+                logo_saved = 1
+        except Exception:
+            pass
+    return {"fieldsSaved": fields_saved, "tablesSaved": tables_saved, "logoSaved": logo_saved}
 
 
 def cross_check_tables_against_memory(

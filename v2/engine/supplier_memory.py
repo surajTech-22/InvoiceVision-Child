@@ -168,6 +168,12 @@ def ensure_memory_db(db_path: str) -> None:
                 ensure_field_table_schema(conn)
             except Exception:
                 pass
+            try:
+                from logo_matcher import ensure_logo_schema
+
+                ensure_logo_schema(conn)
+            except Exception:
+                pass
         _MEMORY_SCHEMA_READY.add(key)
 
 
@@ -1206,8 +1212,27 @@ def repair_invoice_number_from_memory(
                     repaired_prefix[i] = f_ch
                 elif f_ch.isalpha():
                     # Letter position in fixed prefix (e.g. 'I' in ABTMK-26-I or 'J' in JJGST)
-                    # Allow OCR misread digit/letter/slash (1/4/K/L/I/J) when rest of prefix matches
-                    if c_ch.isalnum() or c_ch in "/|":
+                    # Only repair genuine visual OCR homoglyphs (NEVER turn '0' into 'I' on digit-shifted typos like 0191506!)
+                    _letter_homoglyphs = {
+                        "I": {"1", "4", "L", "J", "T", "|", "/", "!"},
+                        "L": {"1", "I", "|", "/"},
+                        "O": {"0", "D", "Q"},
+                        "S": {"5", "$"},
+                        "B": {"8", "3"},
+                        "G": {"6", "0", "C"},
+                        "Z": {"2"},
+                        "A": {"4"},
+                        "T": {"7", "I", "1"},
+                        "J": {"1", "I", "7"},
+                    }
+                    allowed_homos = _letter_homoglyphs.get(f_ch)
+                    if allowed_homos is not None:
+                        if c_ch in allowed_homos or (c_ch.isalpha() and c_ch != f_ch and len(fp) >= 5):
+                            repaired_prefix[i] = f_ch
+                        else:
+                            ok = False
+                            break
+                    elif c_ch.isalpha() or c_ch in "/|":
                         repaired_prefix[i] = f_ch
                     else:
                         ok = False

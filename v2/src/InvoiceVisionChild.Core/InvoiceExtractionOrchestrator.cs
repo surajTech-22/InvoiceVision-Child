@@ -313,7 +313,8 @@ public static class InvoiceExtractionOrchestrator
             RenderedPageImages = ReadStrArray(root, "renderedPageImages"),
             PreprocessedPageImages = ReadStrArray(root, "preprocessedImages"),
             SourceFiles = sourceDigests.ToList(),
-            VerificationRoute = root.TryGetProperty("verificationRoute", out var vrEl) && vrEl.ValueKind == JsonValueKind.Object ? vrEl.Clone() : null
+            VerificationRoute = root.TryGetProperty("verificationRoute", out var vrEl) && vrEl.ValueKind == JsonValueKind.Object ? vrEl.Clone() : null,
+            LogoMatch = root.TryGetProperty("logoMatch", out var lmEl) && lmEl.ValueKind == JsonValueKind.Object ? lmEl.Clone() : null
         };
 
         if ((result.CgstTotal + result.SgstTotal + result.IgstTotal) > 0m &&

@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.46")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.47")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4369,6 +4369,7 @@ Net Amount Payable 7515.00"""
         import tempfile
         from unittest import mock
         import cv2
+        import json
         import numpy as np
         import ai_self_learning
         import qr_decode
@@ -4665,6 +4666,7 @@ Net Amount Payable 7515.00"""
         import time
         from unittest import mock
         import cv2
+        import json
         import numpy as np
         from PIL import Image
         import extract_worker
@@ -4673,7 +4675,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.46")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.47")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4830,7 +4832,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.46")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.47")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5290,7 +5292,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.46")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.47")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5413,7 +5415,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.46")
+                self.assertEqual(health["workerVersion"], "2.10.47")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5614,7 +5616,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.46")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.47")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -8334,6 +8336,129 @@ Invoice NO: E87029
             "rows": [{"taxable": 20183.22, "gstRate": 5.0, "cgst": 838.39, "sgst": 838.39}],
         })
         self.assertEqual(det["verdict"], "Verified")
+
+    def test_v21047_logo_matcher_deoverprint_metro_tax_summary_and_visual_header_verify(self):
+        """v2.10.47: Logo Matcher save/match + lazy blob upgrade, colored letterhead de-overprint,
+        Metro Page-2 logo-covered Tax Summary table guard (no fake Cash & Carry item row),
+        strict homoglyph-only prefix repair (never 0->I on 0191506), and Round-3 visual header verification."""
+        import cv2
+        import json
+        import numpy as np
+        import sqlite3
+        import logo_matcher
+        import gst_parser
+        import supplier_memory
+        import hybrid_merger
+
+        # 1. Metro Page-2 Tax Summary covered by METRO logo must NOT parse as line items
+        metro_p2_html = """
+        <table>
+          <thead>
+            <tr><th>METRO</th><th>Total Value</th><th colspan="2">CGST</th><th colspan="2">SGST / UTGST</th><th colspan="2">IGST</th><th colspan="2">Cess</th><th>Total Tax Value (Rs.)</th></tr>
+            <tr><th></th><th></th><th>Rate (%)</th><th>Amt (Rs.)</th><th>Rate (%)</th><th>Amt (Rs.)</th><th>Rate (%)</th><th>Amt (Rs.)</th><th>Rate (%)</th><th>Amt (Rs.)</th><th></th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Cash and Carry India Ltd.</td><td>725.00</td><td>9.00</td><td>65.25</td><td>9.00</td><td>65.25</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td><td>130.50</td></tr>
+            <tr><td>34025000</td><td>4638.86</td><td>9.00</td><td>417.52</td><td>9.00</td><td>417.52</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td><td>835.04</td></tr>
+            <tr><td>Total</td><td>24649.23</td><td></td><td>1069.65</td><td></td><td>1069.65</td><td></td><td>0.00</td><td></td><td>0.00</td><td>2139.30</td></tr>
+          </tbody>
+        </table>
+        """
+        c_m2 = gst_parser.parse_document_text_to_canonical(metro_p2_html)
+        self.assertEqual(len(c_m2["rows"]), 0, "Logo-obscured Page-2 Tax Summary must NEVER emit Cash and Carry India Ltd. as an item row")
+
+        # 2. Strict homoglyph-only prefix repair: '0' must NEVER be blindly converted to 'I'
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "mem.db")
+            supplier_memory.ensure_memory_db(db)
+            conn = sqlite3.connect(db)
+            try:
+                for inv in ("ABTMK-26-I020521", "ABTMK-26-I022847", "ABTMK-26-I029055"):
+                    conn.execute(
+                        "INSERT INTO supplier_corrections(gstin, invoice_number, field_diffs_json, learned_utc) VALUES (?, ?, '{}', '2026-12-01')",
+                        ("29AAFCA9197E1Z9", inv),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+            # Genuine homoglyph '1' -> 'I' MUST still repair
+            rep_ok, _ = supplier_memory.repair_invoice_number_from_memory(db, "29AAFCA9197E1Z9", "ABTMK-26-1019506")
+            self.assertEqual(rep_ok, "ABTMK-26-I019506")
+            # Non-homoglyph '0' in shifted typo 'ABTMK-26-0191506' MUST NOT become 'ABTMK-26-I191506'
+            rep_bad, _ = supplier_memory.repair_invoice_number_from_memory(db, "29AAFCA9197E1Z9", "ABTMK-26-0191506")
+            self.assertEqual(rep_bad, "ABTMK-26-0191506")
+
+            # 3. Logo Matcher save + match + colored letterhead overprint suppression
+            img = np.full((1200, 900, 3), 245, dtype=np.uint8)
+            # Draw distinct yellow+navy letterhead logo block + crisp geometric graphic
+            cv2.rectangle(img, (20, 20), (320, 120), (0, 220, 255), -1)
+            cv2.rectangle(img, (35, 35), (260, 105), (140, 45, 20), -1)
+            cv2.putText(img, "METRO", (50, 90), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (0, 230, 255), 4)
+            # Draw black horizontal table gridlines overlapping the top band
+            for y_ln in (95, 130, 180, 230):
+                cv2.line(img, (25, y_ln), (870, y_ln), (20, 20, 20), 2)
+            cv2.putText(img, "725.00   9.00   65.25", (340, 165), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (15, 15, 15), 2)
+            p_src = Path(td) / "metro_sample.png"
+            cv2.imwrite(str(p_src), img)
+
+            sv = logo_matcher.save_supplier_logo_memory(db, p_src, "29AACCM4684P1ZN", "Metro")
+            self.assertTrue(sv["saved"])
+            mt = logo_matcher.match_supplier_logo(db, p_src)
+            self.assertTrue(mt["matched"])
+            self.assertEqual(mt["supplierGstin"], "29AACCM4684P1ZN")
+
+            p_clean = Path(td) / "metro_clean.png"
+            deov = logo_matcher.suppress_colored_letterhead_overprint(p_src, p_clean, is_continuation_page=True)
+            self.assertTrue(deov["applied"])
+            self.assertTrue(p_clean.is_file())
+
+            # 4. Round-3 visual header crop verification corrects OCR typo & recovers 64-char IRN
+            class _FakeVisionSrv:
+                _remote_gpu_url = "http://fake-gpu:8081"
+                def is_alive(self):
+                    return True
+                def chat_image(self, data_url, prompt, **kw):
+                    return json.dumps({
+                        "sellerName": "Amazon Distributors Pvt.Ltd.",
+                        "sellerGstin": "29AAFCA9197E1Z9",
+                        "buyerName": "Balaji Trading Co",
+                        "buyerGstin": "29ABZPB5530G1ZE",
+                        "invoiceNumber": "ABTMK-26-I019506",
+                        "invoiceDate": "2026-07-31",
+                        "invoiceTotal": 21679.0,
+                        "irn": "ea4e77bac28f9bc03b0c1b569bce9abd42abd3ed3b31148b7c091eefe1a54feb",
+                        "ackNo": "",
+                        "ackDate": "",
+                        "stage3Accurate": False,
+                        "issueNotes": "Visual header crop corrected invoiceNumber typo and recovered 64-char IRN.",
+                    })
+
+            xv = hybrid_merger.cross_verify_with_text_ai(
+                llama_server=Path("llama-server"),
+                text_model=Path("Qwen3VL-4B-Instruct-Q4_K_M.gguf"),
+                raw_html="INVOICE NO: ABTMK-26-0191506\nAmazon Distributors Pvt.Ltd. GSTIN 29AAFCA9197E1Z9\nTotal 21679.00",
+                canonical={
+                    "seller": {"name": "Amazon Distributors Pvt.Ltd.", "gstin": "29AAFCA9197E1Z9"},
+                    "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+                    "invoiceNumber": "ABTMK-26-0191506",
+                    "invoiceDate": "2026-07-31",
+                    "invoiceTotal": 21679.0,
+                    "taxableTotal": 20183.22,
+                    "cgstTotal": 838.40,
+                    "sgstTotal": 838.40,
+                    "creditNoteTotal": 181.0,
+                    "roundOff": -0.02,
+                    "rows": [{"taxable": 20183.22, "gstRate": 5.0, "cgst": 838.40, "sgst": 838.40, "lineTotal": 21860.02}],
+                },
+                audit={"fully_balanced": True},
+                work_dir=Path(td),
+                client_gstin="29ABZPB5530G1ZE",
+                server_session=_FakeVisionSrv(),
+                header_image_path=str(p_src),
+            )
+            self.assertEqual(xv["canonical"]["invoiceNumber"], "ABTMK-26-I019506")
+            self.assertEqual(xv["canonical"]["irn"], "ea4e77bac28f9bc03b0c1b569bce9abd42abd3ed3b31148b7c091eefe1a54feb")
+            self.assertEqual(xv["twoStageVerification"]["stage2Method"], "visual_header_crop_crosscheck")
 
 
 if __name__ == "__main__":

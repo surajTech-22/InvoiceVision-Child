@@ -647,6 +647,11 @@ def _is_item_table_header(header_row: List[str]) -> bool:
         )
         or ("cgst %" in joined and "cgst amount" in joined and not has_real_item_cols)
         or ("class" in joined and "total gst" in joined)
+        or (
+            sum(1 for k in ("cgst", "sgst", "utgst", "igst", "cess", "total tax") if k in joined) >= 3
+            and not has_desc
+            and not any(k in joined for k in ("qty", "quantity", "mrp", "pcs", "sku", "pack", "unit", "goods", "item name", "particulars"))
+        )
     )
     is_scheme_table = (
         "initiative name" in joined
@@ -703,6 +708,13 @@ def _is_tax_summary_table(rows_mat: List[List[str]]) -> bool:
     if (
         ("taxable" in joined_hdr or "taxa." in joined_hdr or "cable value" in joined_hdr or "axable value" in joined_hdr or "taxble value" in joined_hdr)
         and any(k in joined_hdr for k in ("cgst", "sgst", "utgst", "igst", "total tax"))
+        and not any(re.search(rf"\b{k}\b", joined_hdr) for k in ("product", "item", "description", "particulars", "goods", "service", "qty", "quantity", "pcs", "units", "mrp", "sku", "pack"))
+    ):
+        return True
+    # Pre-printed letterhead logo (e.g. METRO) may cover 'HSN Code/SAC' & 'Taxable Value' on Page 2,
+    # leaving 'CGST | SGST / UTGST | IGST | Cess | Total Tax Value' without item columns.
+    if (
+        sum(1 for k in ("cgst", "sgst", "utgst", "igst", "cess", "total tax") if k in joined_hdr) >= 3
         and not any(re.search(rf"\b{k}\b", joined_hdr) for k in ("product", "item", "description", "particulars", "goods", "service", "qty", "quantity", "pcs", "units", "mrp", "sku", "pack"))
     ):
         return True
@@ -1781,7 +1793,17 @@ def _parse_item_rows_from_matrix(
             not has_hsn_col_val
             and bool(re.match(r"^(?:c[\s\-]?gst|cost|s[\s\-]?gst|scst|i[\s\-]?gst|utgst)\s*\d", label_joined))
         )
-        if is_tax_slab_summary_row:
+        is_letterhead_noise_row = (
+            not has_hsn_col_val
+            and bool(
+                re.search(
+                    r"\b(?:cash\s+and\s+carry\s+india|principal\s+place\s+of\s+business|registered\s+office|regd\.?\s*office|formerly\s+known\s+as|customer\s+support|electronic\s+document\s+issued)\b",
+                    low_clean,
+                    re.IGNORECASE,
+                )
+            )
+        )
+        if is_tax_slab_summary_row or is_letterhead_noise_row:
             continue
         is_summary_label_row = bool(
             is_words_footer_row
@@ -2482,6 +2504,15 @@ def _parse_item_rows_from_matrix(
                 "_explicit_zero_rate": explicit_zero_rate,
             })
             continue
+
+        # Recover pen-obscured / blank Total cell on priced HSN rows (e.g. Metro handwritten 'No Stock not Exit' over 280.80)
+        # ONLY when the raw total cell contains ZERO digits (never alters explicit '0.00' free/promo rows!).
+        if line_total == 0.0 and taxable == 0.0 and qty > 0 and hsn and len(hsn) >= 4:
+            _raw_tot_s = " ".join(str(r[_row_idx(ci)] or "") for ci in col_map.get("total", []) if _row_idx(ci) < len(r)).strip()
+            if not re.search(r"\d", _raw_tot_s):
+                _u_p = net_unit_price if net_unit_price > 0 else (round2(rate_price - disc) if rate_price > disc > 0 else rate_price)
+                if _u_p > 0:
+                    line_total = round2(qty * _u_p)
 
         if taxable == 0.0 and line_total == 0.0 and (cgst + sgst + igst) == 0.0:
             continue

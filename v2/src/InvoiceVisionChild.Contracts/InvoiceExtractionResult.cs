@@ -183,6 +183,9 @@ public sealed class InvoiceExtractionResult
 
     [JsonPropertyName("verificationRoute")]
     public System.Text.Json.JsonElement? VerificationRoute { get; set; }
+
+    [JsonPropertyName("logoMatch")]
+    public System.Text.Json.JsonElement? LogoMatch { get; set; }
 }
 
 public sealed class SupplierMemorySummary
