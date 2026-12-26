@@ -325,8 +325,12 @@ def match_supplier_logo(db_path: str, image_path: str | Path) -> Dict[str, Any]:
         orb_ratio = min(1.0, good_matches / max(18.0, float(len(ref_desc)) * 0.16)) if ref_desc is not None and len(ref_desc) > 0 else 0.0
         conf = round(0.60 * orb_ratio + 0.25 * dh_sim + 0.15 * hist_sim, 4)
 
+        # Require color-histogram agreement when both query & reference logos carry color saturation,
+        # so distinct-colored rectangular borders (hist_sim == 0.0) never false-match on ORB box corners!
+        both_colored = bool(ref_hist is not None and float(np.sum(q_hist)) > 0.05 and float(np.sum(ref_hist)) > 0.05)
+        color_ok = (not both_colored) or (hist_sim >= 0.22)
         is_strong = (
-            (good_matches >= 14 and conf >= 0.58)
+            (good_matches >= 14 and conf >= 0.58 and color_ok)
             or (good_matches >= 10 and dh_dist <= 12 and hist_sim >= 0.55)
             or (dh_dist <= 8 and hist_sim >= 0.72 and good_matches >= 6)
         )

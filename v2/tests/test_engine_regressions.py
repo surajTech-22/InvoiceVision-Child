@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.48")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.49")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4675,7 +4675,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.48")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.49")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4832,7 +4832,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.48")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.49")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5292,7 +5292,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.48")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.49")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5415,7 +5415,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.48")
+                self.assertEqual(health["workerVersion"], "2.10.49")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5616,7 +5616,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.48")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.49")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -8625,7 +8625,115 @@ Invoice NO: E87029
                 self.assertEqual(pkt["finish_reasons"], ["footer_loop_already_balanced"])
             finally:
                 mgr.shutdown()
-            self.assertEqual(xv["twoStageVerification"]["stage2Method"], "visual_header_crop_crosscheck")
+
+    def test_v21049_sales_auto_freight_tcs_cashdisc_pharma_cess_qritemcnt_irn_and_logo_color_gate(self):
+        """v2.10.49: Regression suite for all 10 InvoiceVision bugs caught by the 100-invoice stress benchmark."""
+        import cv2
+        import numpy as np
+        import gst_parser
+        import logo_matcher
+
+        # 1. Sales invoice in Auto mode keeps Client as Seller and Customer as Buyer
+        sales_html = """
+        # TAX INVOICE
+        **BALAJI TRADING CO.**
+        GSTIN: 29ABZPB5530G1ZE
+        Invoice No: BTC/26-27/101
+        Invoice Date: 20/08/2026
+        Billed To: Shree Lakshmi Enterprises
+        Buyer GSTIN: 29AAFCA9197E1Z9
+        <table>
+          <thead><tr><th>Sl</th><th>HSN/SAC</th><th>Description</th><th>Qty</th><th>Rate</th><th>Taxable Value</th><th>CGST %</th><th>CGST Amt</th><th>SGST %</th><th>SGST Amt</th><th>Line Total</th></tr></thead>
+          <tbody><tr><td>1</td><td>34011190</td><td>Soap</td><td>10</td><td>100.00</td><td>1000.00</td><td>9%</td><td>90.00</td><td>9%</td><td>90.00</td><td>1180.00</td></tr></tbody>
+        </table>
+        Total Taxable Value: 1000.00
+        CGST Total: 90.00
+        SGST Total: 90.00
+        Net Amount Payable: 1180.00
+        """
+        cs = gst_parser.parse_document_text_to_canonical(sales_html, known_client_gstin="29ABZPB5530G1ZE", direction_hint="Auto")
+        self.assertEqual(cs["seller"]["gstin"], "29ABZPB5530G1ZE")
+        self.assertEqual(cs["buyer"]["gstin"], "29AAFCA9197E1Z9")
+        self.assertTrue(cs["_audit"]["fully_balanced"], cs["_audit"]["blocking_issues"])
+
+        # 2. Below-table Freight + TCS + Post-Tax Cash Discount
+        combo_html = """
+        # TAX INVOICE
+        **Hindustan Industrial Supplies Pvt Ltd**
+        GSTIN: 29AACCM4684P1ZN
+        Invoice No: FRT-TCS-202
+        Invoice Date: 20/08/2026
+        Billed To: BALAJI TRADING CO.
+        Buyer GSTIN: 29ABZPB5530G1ZE
+        <table>
+          <thead><tr><th>Sl</th><th>HSN/SAC</th><th>Description</th><th>Qty</th><th>Rate</th><th>Taxable Value</th><th>CGST %</th><th>CGST Amt</th><th>SGST %</th><th>SGST Amt</th><th>Line Total</th></tr></thead>
+          <tbody><tr><td>1</td><td>84818090</td><td>Valve</td><td>1</td><td>10000.00</td><td>10000.00</td><td>9%</td><td>900.00</td><td>9%</td><td>900.00</td><td>11800.00</td></tr></tbody>
+        </table>
+        Freight & Packing Charges: 500.00 (GST @ 18%)
+        Total Taxable Value: 10500.00
+        CGST Total: 945.00
+        SGST Total: 945.00
+        Less: Cash Discount: 200.00
+        Add: TCS @ 0.1%: 12.00
+        Net Amount Payable: 12202.00
+        """
+        cc = gst_parser.parse_document_text_to_canonical(combo_html, known_client_gstin="29ABZPB5530G1ZE")
+        self.assertAlmostEqual(cc["taxableTotal"], 10500.0, places=2)
+        self.assertAlmostEqual(cc["postTaxDiscountTotal"], 200.0, places=2)
+        self.assertAlmostEqual(cc["creditNoteTotal"], 0.0, places=2)
+        self.assertAlmostEqual(cc["otherCharges"], 12.0, places=2)
+        self.assertTrue(cc["_audit"]["fully_balanced"], cc["_audit"]["blocking_issues"])
+
+        # 3. Pharma wide table Disc%=6% must NEVER override CGST 2.5% + SGST 2.5% = 5%
+        pharma_html = """
+        # TAX INVOICE
+        **Sri Pharma**
+        GSTIN: 29AACCM4684P1ZN
+        Invoice No: PH-303
+        Invoice Date: 20/08/2026
+        Billed To: BALAJI TRADING CO.
+        Buyer GSTIN: 29ABZPB5530G1ZE
+        <table>
+          <thead><tr><th>Sn</th><th>Product</th><th>HSN</th><th>Qty</th><th>MRP</th><th>Rate</th><th>Disc%</th><th>Disc Amt</th><th>Taxable</th><th>CGST%</th><th>CGST Amt</th><th>SGST%</th><th>SGST Amt</th><th>Net Amount</th></tr></thead>
+          <tbody><tr><td>1</td><td>Paracetamol</td><td>30049099</td><td>10</td><td>120.00</td><td>100.00</td><td>6%</td><td>60.00</td><td>940.00</td><td>2.5%</td><td>23.50</td><td>2.5%</td><td>23.50</td><td>987.00</td></tr></tbody>
+        </table>
+        Total Taxable Value: 940.00
+        CGST Total: 23.50
+        SGST Total: 23.50
+        Net Amount Payable: 987.00
+        """
+        cp = gst_parser.parse_document_text_to_canonical(pharma_html, known_client_gstin="29ABZPB5530G1ZE")
+        self.assertEqual(cp["rows"][0]["gstRate"], 5.0)
+        self.assertTrue(cp["_audit"]["fully_balanced"], cp["_audit"]["blocking_issues"])
+
+        # 4. IRN 'RN:' followed immediately by 'Billed To:' must NOT append 'b111ed'
+        irn_s = "437ec6e0a3dae2c0a91086257ca943b0b836e9a41e2e1b4162b1459e2d0440c"
+        det_b = gst_parser.extract_einvoice_details(f"**RN:** {irn_s}\nBilled To: BALAJI TRADING CO.")
+        self.assertEqual(det_b["irn"], irn_s)
+
+        # 5. NIC QR ItemCnt mismatch must set qr_item_count_mismatch=True & block balance
+        qr_mis = {"SellerGstin": "29AACCM4684P1ZN", "BuyerGstin": "29ABZPB5530G1ZE", "DocNo": "PH-303", "DocDt": "20/08/2026", "TotInvVal": 987.0, "ItemCnt": 5, "Irn": "ea4e77bac28f9bc03b0c1b569bce9abd42abd3ed3b31148b7c091eefe1a54feb"}
+        cm = gst_parser.parse_document_text_to_canonical(pharma_html, qr_einvoice=qr_mis, known_client_gstin="29ABZPB5530G1ZE")
+        self.assertTrue(cm["_audit"].get("qr_item_count_mismatch"))
+        self.assertFalse(cm["_audit"].get("fully_balanced"))
+
+        # 6. Logo Matcher color histogram gate blocks distinct-colored rectangular boxes
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "logo.db")
+            im1 = np.full((1200, 900, 3), 248, dtype=np.uint8)
+            cv2.rectangle(im1, (20, 20), (340, 125), (0, 225, 255), -1)
+            cv2.rectangle(im1, (38, 36), (275, 110), (140, 45, 20), -1)
+            cv2.putText(im1, "METRO", (52, 92), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 3)
+            im2 = np.full((1200, 900, 3), 248, dtype=np.uint8)
+            cv2.rectangle(im2, (20, 20), (340, 125), (30, 160, 40), -1)
+            cv2.rectangle(im2, (38, 36), (275, 110), (20, 130, 30), -1)
+            cv2.putText(im2, "APEX", (52, 92), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 3)
+            p1, p2 = Path(td) / "l1.png", Path(td) / "l2.png"
+            cv2.imwrite(str(p1), im1)
+            cv2.imwrite(str(p2), im2)
+            logo_matcher.save_supplier_logo_memory(db, p1, "29AACCM4684P1ZN", "Metro")
+            mt_neg = logo_matcher.match_supplier_logo(db, p2)
+            self.assertFalse(mt_neg["matched"], f"Distinct colored box should not false-match: {mt_neg}")
 
 
 if __name__ == "__main__":

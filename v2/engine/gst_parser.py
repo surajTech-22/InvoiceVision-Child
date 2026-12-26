@@ -1676,6 +1676,9 @@ def _parse_item_rows_from_matrix(
             idx < len(r) and bool(re.search(r"(?<!\.)\b\d{4,8}\b(?![.,]\d)", r[idx]))
             for idx in col_map.get("hsn", [])
         )
+        # Skip repeated mid-table item header rows (e.g. inline <tr><th>Sl</th><th>HSN/SAC</th>...</tr> on page splice)
+        if not has_hsn_col_val and _is_item_table_header(r):
+            continue
         if re.search(r"\b(?:c/f|b/f|carry\s*forward|carried\s*forward|brought\s*forward|continued|contd\.?|sub\s*-?\s*total|page\s*\d+\s*of\s*\d+)\b", low):
             if not has_hsn_col_val:
                 continue
@@ -2257,7 +2260,9 @@ def _parse_item_rows_from_matrix(
                 if gst_rate > 0 or "%" in gr_cell:
                     break
         # Repair 1-column right shift (e.g. Nakul BRATE '809.52' lands in GST% while '5.0%' lands in DIS%)
-        if (gst_rate == 0.0 or saw_unsupported_raw_rate) and col_map.get("disc_pct"):
+        # ONLY when the table actually has a combined GST% column (not separate CGST%/SGST% half_gstrate columns,
+        # otherwise Pharma Disc% like 6% gets falsely stolen as GST% before half_gstrate 2.5%+2.5%=5% runs!).
+        if (gst_rate == 0.0 or saw_unsupported_raw_rate) and col_map.get("gstrate") and "half_gstrate" not in col_map and col_map.get("disc_pct"):
             for raw_dp_idx in col_map.get("disc_pct", []):
                 dp_idx = _row_idx(raw_dp_idx)
                 if dp_idx < len(r):
@@ -2272,8 +2277,8 @@ def _parse_item_rows_from_matrix(
             gst_rate = 0.0
         if gst_rate == 0.0 and "half_gstrate" in col_map:
             hr, _ = pick_first_num("half_gstrate")
-            if hr in (0, 1.5, 2.5, 6, 9, 14):
-                gst_rate = hr * 2.0
+            if hr in (0, 0.125, 0.5, 0.75, 1.5, 2.5, 3, 3.75, 6, 9, 14, 20):
+                gst_rate = round2(hr * 2.0)
         def _pick_tax_amt_and_rate(key: str) -> Tuple[float, float]:
             """Extract tax amount + optional inline rate from cells like '₹ 18.10 (2.5%)' or '9.00% 24.71'."""
             for raw_idx in col_map.get(key, []):
@@ -2545,8 +2550,9 @@ def _parse_item_rows_from_matrix(
             line_total = round2(taxable + cgst + sgst + igst)
         if gst_rate == 0.0 and taxable > 0 and (cgst + sgst + igst) > 0:
             est_rate = ((cgst + sgst + igst) / taxable) * 100.0
-            for std in (0, 3, 5, 12, 18, 28):
-                if abs(est_rate - std) <= 0.6:
+            for std in (0.1, 0.25, 1.0, 1.5, 3.0, 5.0, 6.0, 7.5, 12.0, 18.0, 28.0, 40.0):
+                tol_r = 0.08 if std < 2.0 else 0.6
+                if abs(est_rate - std) <= tol_r:
                     gst_rate = float(std)
                     break
 
@@ -3081,7 +3087,16 @@ def resolve_seller_buyer(
                     if sig_toks and cg_zone_toks and (sig_toks & cg_zone_toks) and bs == 0 and ss > bs:
                         is_explicit_sales_sig = True
                 others = [x for x in gstins if x != cg]
-                if others and (bs > ss or not is_explicit_sales_sig):
+                # Genuine Sales evidence in Auto mode:
+                # 1) Client GSTIN clearly sits in Seller header (ss > bs and bs == 0) AND every other GSTIN sits in Buyer position (other_bs > other_ss), OR
+                # 2) Explicit "For <Client>" signature at bottom.
+                _clear_b2b_sales = bool(
+                    others
+                    and bs == 0
+                    and ss > bs
+                    and all(scores[o][1] > scores[o][0] for o in others)
+                )
+                if others and (bs > ss or (not is_explicit_sales_sig and not _clear_b2b_sales)):
                     seller_g = max(others, key=lambda x: scores[x][0] - scores[x][1])
                     buyer_g = cg
                 elif bs > ss:
@@ -3149,7 +3164,7 @@ def extract_einvoice_details(raw_text: str, qr_einvoice: Optional[Dict[str, Any]
             raw_tokens: List[str] = []
             for tok in tail.split():
                 tok_clean = tok.strip(".,;:|()[]")
-                if re.fullmatch(r"(?:ACK|DATE|INV|INVOICE|GSTIN|ROUTE|CHANNEL|CIN|PAN|BILL|NO|SIGNED|QR)\b", tok_clean, re.IGNORECASE):
+                if re.fullmatch(r"(?:ACK|DATE|INV|INVOICE|GSTIN|ROUTE|CHANNEL|CIN|PAN|BILL|BILLED|SHIP|SHIPPED|BUYER|SELLER|TO|FROM|STATE|PLACE|ORDER|DOCUMENT|PARTY|TAX|REVERSE|SUPPLY|NO|SIGNED|QR)\b", tok_clean, re.IGNORECASE):
                     break
                 if re.fullmatch(r"[0-9A-Za-z\-]{2,}", tok_clean):
                     tok_norm = (
@@ -3164,15 +3179,16 @@ def extract_einvoice_details(raw_text: str, qr_einvoice: Optional[Dict[str, Any]
                     hex_cnt = sum(1 for ch in alnum if ch in "0123456789abcdef")
                     if hex_cnt / max(1, len(alnum)) < 0.75:
                         break
+                    cand_joined = "".join(raw_tokens) + alnum
+                    if len(cand_joined) > 65:
+                        break
                     raw_tokens.append(alnum)
-                    joined = "".join(raw_tokens)
+                    joined = cand_joined
                     if len(joined) == 64:
                         if re.fullmatch(r"[0-9a-f]{64}", joined) and re.search(r"[0-9]", joined) and re.search(r"[a-f]", joined):
                             irn = joined
                         elif not partial_irn and 58 <= len(joined) <= 65:
                             partial_irn = joined
-                        break
-                    if len(joined) > 65:
                         break
                 else:
                     break
@@ -3992,7 +4008,7 @@ def parse_document_text_to_canonical(
             except Exception:
                 return False
 
-        dt_tok = r"([0-9]{1,2}[./-][A-Za-z0-9]{1,9}[./-][0-9]{2,4})"
+        dt_tok = r"([0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2}|[0-9]{1,2}[./-][A-Za-z0-9]{1,9}[./-][0-9]{2,4})"
         for pat, strict_g in [
             (rf"\b(?:Bill\s*Date|Invoice\s*Date|Inv\.?\s*Date|Dated)(?=$|[\s:#\-|\n])(?:\s*[:\-]+\s*|\s*\n\s*|\s+){dt_tok}", False),
             (rf"\bDate(?=$|[\s:#\-|\n])(?:\s*[:\-]+\s*|\s*\n\s*|\s+){dt_tok}", True),
@@ -4088,6 +4104,9 @@ def parse_document_text_to_canonical(
     summary_cn_candidates: List[float] = []
     dedicated_cn_total = 0.0
     summary_discount_kv = 0.0
+    summary_cash_disc_kv = 0.0
+    other_charges = 0.0
+    freight_charge_hint: Optional[Tuple[str, float, float]] = None
     summary_net_payable = 0.0
     summary_slabs: Dict[float, float] = {}
     summary_slabs_detail: List[Dict[str, Any]] = []
@@ -4124,15 +4143,63 @@ def parse_document_text_to_canonical(
     if summary_discount_kv == 0.0:
         for ln_d in reversed(plain_lines_clean[-40:]):
             m_disc_ln = re.search(
-                r"(?:^|\b)(?:less\s*[:\-]?\s*)?(?:cash\s+|trade\s+|spl\.?\s+)?discount(?:\s+allowed)?\s*[:\-]\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*\.\d{2})\b",
+                r"(?:^|\b)(?:less\s*[:\-]?\s*)?(cash\s+|trade\s+|spl\.?\s+)?discount(?:\s+allowed)?\s*[:\-]\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*\.\d{2})\b",
                 ln_d,
                 re.IGNORECASE,
             )
             if m_disc_ln:
-                dv = clean_num(m_disc_ln.group(1))
+                dv = clean_num(m_disc_ln.group(2))
                 if dv > 0:
-                    summary_discount_kv = dv
+                    if str(m_disc_ln.group(1) or "").strip().lower() == "cash":
+                        summary_cash_disc_kv = dv
+                    else:
+                        summary_discount_kv = dv
                     break
+
+    # Extract explicit TCS (post-tax addition, e.g. "Add: TCS @ 0.1%: 245.00"), below-table Freight/Packing/Courier charges,
+    # and plain-text footer Taxable/CGST/SGST/IGST totals (when no HSN tax-summary table exists).
+    plain_footer_tx = 0.0
+    plain_footer_cg = 0.0
+    plain_footer_sg = 0.0
+    plain_footer_ig = 0.0
+    for ln_c in reversed(plain_lines_clean):
+        if other_charges == 0.0:
+            m_tcs = re.search(
+                r"(?:^|\b)(?:add\s*[:\-]?\s*)?tcs(?:\s*(?:@\s*\d+(?:\.\d+)?\s*%|u/s\s*206c[^\s:]*|on\s+sale[^\s:]*))?\s*[:\-]\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*\.\d{1,2})\b",
+                ln_c,
+                re.IGNORECASE,
+            )
+            if m_tcs:
+                tv_c = clean_num(m_tcs.group(1))
+                if tv_c > 0.0:
+                    other_charges = round2(tv_c)
+        if freight_charge_hint is None:
+            m_frt = re.search(
+                r"(?:^|\b)((?:freight(?:\s*(?:&|and)\s*(?:packing|loading|handling|forwarding))?|packing(?:\s*(?:&|and)\s*forwarding)?|shipping|delivery|handling|forwarding|courier|transport)\s*(?:charges?|amt)?)\s*[:\-]\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*\.\d{1,2})(?:[^\n]{0,32}?(?:gst|igst)\s*@?\s*(\d+(?:\.\d+)?)\s*%)?",
+                ln_c,
+                re.IGNORECASE,
+            )
+            if m_frt:
+                fv_c = clean_num(m_frt.group(2))
+                fg_c = clean_num(m_frt.group(3)) if m_frt.group(3) else 0.0
+                if fv_c > 0.0:
+                    freight_charge_hint = (m_frt.group(1).strip(), round2(fv_c), round2(fg_c))
+        if plain_footer_tx == 0.0:
+            m_ptx = re.search(r"(?:^|\b)total\s+taxable\s+(?:value|amt|amount)\s*[:\-]\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*\.\d{2})\b", ln_c, re.IGNORECASE)
+            if m_ptx:
+                plain_footer_tx = round2(clean_num(m_ptx.group(1)))
+        if plain_footer_cg == 0.0:
+            m_pcg = re.search(r"(?:^|\b)c[\s\-]?gst\s+total\s*[:\-]\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*\.\d{2})\b", ln_c, re.IGNORECASE)
+            if m_pcg:
+                plain_footer_cg = round2(clean_num(m_pcg.group(1)))
+        if plain_footer_sg == 0.0:
+            m_psg = re.search(r"(?:^|\b)s[\s\-]?gst\s+total\s*[:\-]\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*\.\d{2})\b", ln_c, re.IGNORECASE)
+            if m_psg:
+                plain_footer_sg = round2(clean_num(m_psg.group(1)))
+        if plain_footer_ig == 0.0:
+            m_pig = re.search(r"(?:^|\b)i[\s\-]?gst\s+total\s*[:\-]\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*\.\d{2})\b", ln_c, re.IGNORECASE)
+            if m_pig:
+                plain_footer_ig = round2(clean_num(m_pig.group(1)))
 
     best_slab_tbl: Optional[Tuple[Tuple[int, int, float], Dict[str, Any]]] = None
     for mat in reversed(tables):
@@ -5416,11 +5483,13 @@ def parse_document_text_to_canonical(
     ):
         rate_incl_targets: Dict[float, float] = {}
         rate_tx_targets: Dict[float, float] = {}
+        rate_cess_targets: Dict[float, float] = {}
         for sd in summary_slabs_detail:
             rt = float(sd["rate"])
             incl = round2(sd["taxable"] + sd["cgst"] + sd["sgst"] + sd["igst"] + sd["cess"])
             rate_incl_targets[rt] = round2(rate_incl_targets.get(rt, 0.0) + incl)
             rate_tx_targets[rt] = round2(rate_tx_targets.get(rt, 0.0) + sd["taxable"])
+            rate_cess_targets[rt] = round2(rate_cess_targets.get(rt, 0.0) + float(sd.get("cess") or 0.0))
         part = _partition_rows_to_inclusive_slabs([float(r["lineTotal"]) for r in rows], rate_incl_targets, tol=1.00)
         if part is not None:
             inclusive_slab_partitioned = True
@@ -5432,25 +5501,33 @@ def parse_document_text_to_canonical(
                 rw["gstRate"] = round2(rrate)
                 if str(rw.get("gstRateSource") or "") in ("", "default_zero") and rrate > 0:
                     rw["gstRateSource"] = "tax_summary_slab"
-                if rrate == 0.0:
+                _slab_tx_t = rate_tx_targets.get(rrate, 0.0)
+                _slab_cs_t = rate_cess_targets.get(rrate, 0.0)
+                _slab_cs_pct = round2((_slab_cs_t / _slab_tx_t) * 100.0) if (_slab_cs_t > 0.05 and _slab_tx_t > 0.0) else 0.0
+                if rrate == 0.0 and _slab_cs_pct == 0.0:
                     rw["taxable"] = round2(lt_v)
                     rw["cgst"] = 0.0
                     rw["sgst"] = 0.0
                     rw["igst"] = 0.0
+                    rw["cess"] = 0.0
                 elif is_igst_doc:
-                    tx_v = round2(lt_v / (1.0 + rrate / 100.0))
-                    ig_v = round2(lt_v - tx_v)
+                    tx_v = round2(lt_v / (1.0 + (rrate + _slab_cs_pct) / 100.0))
+                    cs_v = round2(tx_v * _slab_cs_pct / 100.0) if _slab_cs_pct > 0.0 else 0.0
+                    ig_v = round2(lt_v - tx_v - cs_v) if rrate > 0.0 else 0.0
                     rw["taxable"] = tx_v
                     rw["igst"] = ig_v
                     rw["cgst"] = 0.0
                     rw["sgst"] = 0.0
+                    rw["cess"] = cs_v
                 else:
-                    tx_v = round2(lt_v / (1.0 + rrate / 100.0))
-                    half = _equal_local_tax_half(tx_v, rrate, round2(lt_v - tx_v))
+                    tx_v = round2(lt_v / (1.0 + (rrate + _slab_cs_pct) / 100.0))
+                    cs_v = round2(tx_v * _slab_cs_pct / 100.0) if _slab_cs_pct > 0.0 else 0.0
+                    half = _equal_local_tax_half(tx_v, rrate, round2(lt_v - tx_v - cs_v)) if rrate > 0.0 else 0.0
                     rw["taxable"] = tx_v
                     rw["cgst"] = half
                     rw["sgst"] = half
                     rw["igst"] = 0.0
+                    rw["cess"] = cs_v
                 by_rate_idx.setdefault(rrate, []).append(ridx)
             # Reconcile exact 1-2 paisa rounding against summary slab taxable target
             for rrate, idxs in by_rate_idx.items():
@@ -5758,9 +5835,9 @@ def parse_document_text_to_canonical(
                 _hi = _single_hits[0]
                 rows[_hi]["discount"] = round2(float(rows[_hi].get("discount") or 0.0) + _disc_gap)
                 discount_total = round2(sum(r.get("discount", 0.0) for r in rows))
-    cgst_total = round2(summary_cgst or footer_hints.get("cgstTotal", 0.0) or (sum(r["cgst"] for r in rows) if rows else 0.0))
-    sgst_total = round2(summary_sgst or footer_hints.get("sgstTotal", 0.0) or (sum(r["sgst"] for r in rows) if rows else 0.0))
-    igst_total = round2(summary_igst or footer_hints.get("igstTotal", 0.0) or (sum(r["igst"] for r in rows) if rows else 0.0))
+    cgst_total = round2(summary_cgst or footer_hints.get("cgstTotal", 0.0) or plain_footer_cg or (sum(r["cgst"] for r in rows) if rows else 0.0))
+    sgst_total = round2(summary_sgst or footer_hints.get("sgstTotal", 0.0) or plain_footer_sg or (sum(r["sgst"] for r in rows) if rows else 0.0))
+    igst_total = round2(summary_igst or footer_hints.get("igstTotal", 0.0) or plain_footer_ig or (sum(r["igst"] for r in rows) if rows else 0.0))
     cess_total = round2(summary_cess or (sum(r["cess"] for r in rows) if rows else 0.0))
 
     upi_cgst = round2(float((qr_upi_meta or {}).get("cgst") or 0.0))
@@ -5897,13 +5974,22 @@ def parse_document_text_to_canonical(
         if row_item["taxable"] > 0 and row_item["gstRate"] > 0 and (row_item["cgst"] + row_item["sgst"] + row_item["igst"]) == 0.0:
             if table_is_inclusive:
                 lt_v = float(row_item["lineTotal"] or row_item["taxable"])
-                tx_v = round2(lt_v / (1.0 + row_item["gstRate"] / 100.0))
+                _incl_cess_r = 0.0
+                if cess_total > 0.05 and summary_taxable > 0.0:
+                    _est_cr = (cess_total / summary_taxable) * 100.0
+                    if 0.5 <= _est_cr <= 60.0:
+                        _incl_cess_r = round2(_est_cr)
+                tx_v = round2(lt_v / (1.0 + (row_item["gstRate"] + _incl_cess_r) / 100.0))
                 row_item["taxable"] = tx_v
                 row_item["lineTotal"] = round2(lt_v)
+                _cs_v = round2(tx_v * _incl_cess_r / 100.0) if _incl_cess_r > 0.0 else 0.0
+                if _cs_v > 0.0:
+                    row_item["cess"] = _cs_v
+                _gst_rem = round2(lt_v - tx_v - _cs_v)
                 if igst_total > 0 and cgst_total == 0 and sgst_total == 0:
-                    row_item["igst"] = round2(lt_v - tx_v)
+                    row_item["igst"] = _gst_rem
                 else:
-                    half = _equal_local_tax_half(tx_v, row_item["gstRate"], round2(lt_v - tx_v))
+                    half = _equal_local_tax_half(tx_v, row_item["gstRate"], _gst_rem)
                     row_item["cgst"] = half
                     row_item["sgst"] = half
             elif igst_total > 0 and cgst_total == 0 and sgst_total == 0:
@@ -5955,6 +6041,86 @@ def parse_document_text_to_canonical(
     elif table_is_inclusive and rows:
         taxable_total = round2(sum(r["taxable"] for r in rows))
 
+    # Below-table taxed Freight / Packing / Shipping / Courier charges: if header/summary taxable exceeds item row sum
+    # by the exact printed freight amount, append a clean GST charge row so rows, taxable, tax slabs & grand total reconcile!
+    if freight_charge_hint and rows:
+        _frt_lbl, _frt_amt, _frt_rate = freight_charge_hint
+        _cur_r_tx = round2(sum(r["taxable"] for r in rows))
+        _cur_r_tax = round2(sum(r["cgst"] + r["sgst"] + r["igst"] for r in rows))
+        _hdr_tx_ref = round2(summary_taxable or footer_hints.get("taxableTotal", 0.0) or plain_footer_tx or taxable_total)
+        _hdr_tax_ref = round2(cgst_total + sgst_total + igst_total)
+        _tx_gap = round2(_hdr_tx_ref - _cur_r_tx)
+        _tax_gap = round2(_hdr_tax_ref - _cur_r_tax)
+        _eff_ptd_chk = post_tax_disc if post_tax_disc > 0.0 else summary_cash_disc_kv
+        _already_has_frt = any(
+            re.search(r"\b(?:freight|packing|shipping|delivery|handling|forwarding|courier|transport)\b", str(r.get("description") or ""), re.IGNORECASE)
+            and abs(float(r.get("taxable") or 0.0) - _frt_amt) <= 1.0
+            for r in rows
+        )
+        if not _already_has_frt and _frt_amt > 0.0 and (
+            abs(_tx_gap - _frt_amt) <= 1.0
+            or (inv_total > 0.0 and _tax_gap >= -0.10 and abs(round2(_cur_r_tx + _frt_amt + _hdr_tax_ref + cess_total + other_charges - credit_note - _eff_ptd_chk + round_off) - inv_total) <= 2.0)
+        ):
+            if _frt_rate <= 0.0 and _tax_gap > 0.05:
+                _est_fr = (_tax_gap / _frt_amt) * 100.0
+                for _sr in (0.0, 5.0, 12.0, 18.0, 28.0):
+                    if abs(_est_fr - _sr) <= 0.6:
+                        _frt_rate = _sr
+                        break
+            _is_ig_frt = bool(igst_total > 0.0 and cgst_total == 0.0 and sgst_total == 0.0) or bool(is_interstate)
+            if _is_ig_frt:
+                _fr_ig = round2(_frt_amt * _frt_rate / 100.0)
+                _fr_cg = _fr_sg = 0.0
+            else:
+                _fr_cg = round2(_frt_amt * (_frt_rate / 2.0) / 100.0)
+                _fr_sg = _fr_cg
+                _fr_ig = 0.0
+            rows.append({
+                "slNo": str(len(rows) + 1),
+                "description": _frt_lbl,
+                "hsnSac": "996511",
+                "quantity": 1.0,
+                "unit": "NOS",
+                "rate": _frt_amt,
+                "discount": 0.0,
+                "taxable": _frt_amt,
+                "gstRate": _frt_rate,
+                "cgst": _fr_cg,
+                "sgst": _fr_sg,
+                "igst": _fr_ig,
+                "cess": 0.0,
+                "lineTotal": round2(_frt_amt + _fr_cg + _fr_sg + _fr_ig),
+                "ocrBaseAmount": _frt_amt,
+                "ocrRawGstRate": _frt_rate,
+                "gstRateSource": "freight_charge_line",
+                "rowKind": "Charge",
+                "lockGstRate": True,
+                "_explicit_zero_rate": (_frt_rate == 0.0),
+            })
+            taxable_total = round2(sum(r["taxable"] for r in rows))
+            row_lt_sum = round2(sum(r["lineTotal"] for r in rows))
+
+    # Distribute Cess to rows when table has no Cess column but row lineTotal already includes Cess (e.g. 0% GST + 5% Cess)
+    if cess_total > 0.05 and rows and round2(sum(r.get("cess", 0.0) for r in rows)) <= 0.01:
+        for _ri_c, _rc in enumerate(rows):
+            _tx_c = float(_rc.get("taxable") or 0.0)
+            _lt_c = float(_rc.get("lineTotal") or 0.0)
+            _base_c = round2(_tx_c + float(_rc.get("cgst") or 0.0) + float(_rc.get("sgst") or 0.0) + float(_rc.get("igst") or 0.0))
+            _g_c = round2(_lt_c - _base_c)
+            if _tx_c > 0.0 and _lt_c > 0.0 and 0.05 < _g_c <= cess_total + 0.50 and (_g_c / _tx_c) <= 0.65:
+                rows[_ri_c]["cess"] = _g_c
+
+    if post_tax_disc == 0.0 and summary_cash_disc_kv > 0.0 and taxable_total > 0.0:
+        _tgt_cd = inv_total if inv_total > 0 else summary_net_payable
+        if _tgt_cd > 0.0:
+            _row_cg_cd = round2(sum(r["cgst"] for r in rows)) or cgst_total
+            _row_sg_cd = round2(sum(r["sgst"] for r in rows)) or sgst_total
+            _row_ig_cd = round2(sum(r["igst"] for r in rows)) or igst_total
+            _row_cs_cd = round2(sum(r["cess"] for r in rows)) or cess_total
+            _base_cd = round2(taxable_total + _row_cg_cd + _row_sg_cd + _row_ig_cd + _row_cs_cd + other_charges - credit_note + round_off)
+            if abs((_base_cd - summary_cash_disc_kv) - _tgt_cd) <= 1.50 and abs((_base_cd - summary_cash_disc_kv) - _tgt_cd) + 1.0 < abs(_base_cd - _tgt_cd):
+                post_tax_disc = round2(summary_cash_disc_kv)
+
     if credit_note == 0.0 and summary_discount_kv > 0 and taxable_total > 0:
         _tgt_tot = inv_total if inv_total > 0 else summary_net_payable
         if _tgt_tot > 0:
@@ -5962,12 +6128,19 @@ def parse_document_text_to_canonical(
             _row_sg_f = round2(sum(r["sgst"] for r in rows)) or sgst_total
             _row_ig_f = round2(sum(r["igst"] for r in rows)) or igst_total
             _row_cs_f = round2(sum(r["cess"] for r in rows)) or cess_total
-            _base_sum = round2(taxable_total + _row_cg_f + _row_sg_f + _row_ig_f + _row_cs_f + round_off)
+            _base_sum = round2(taxable_total + _row_cg_f + _row_sg_f + _row_ig_f + _row_cs_f + other_charges + round_off)
             if abs((_base_sum - summary_discount_kv) - _tgt_tot) <= 1.50 and abs((_base_sum - summary_discount_kv) - _tgt_tot) + 1.0 < abs(_base_sum - _tgt_tot):
                 credit_note = round2(summary_discount_kv)
 
+    # Guard against double-counting other_charges (TCS) if grand total already balances without it
+    if other_charges > 0.0 and inv_total > 0.0 and taxable_total > 0.0:
+        _g_no_oc = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total - credit_note - post_tax_disc + round_off)
+        _g_with_oc = round2(_g_no_oc + other_charges)
+        if abs(_g_no_oc - inv_total) <= 1.0 and abs(_g_with_oc - inv_total) > abs(_g_no_oc - inv_total) + 0.50:
+            other_charges = 0.0
+
     printed_total_found = inv_total > 0.0 or summary_net_payable > 0.0 or (qr_einvoice is not None and clean_num((qr_einvoice or {}).get("TotInvVal")) > 0.0)
-    expected_grand = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total - credit_note - post_tax_disc) if taxable_total > 0 else 0.0
+    expected_grand = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total + other_charges - credit_note - post_tax_disc) if taxable_total > 0 else 0.0
     if expected_grand > 10.0 and (inv_total == 0.0 or inv_total < expected_grand * 0.25):
         if summary_net_payable > 0 and abs(summary_net_payable - expected_grand) <= 2.0:
             inv_total = round2(summary_net_payable)
@@ -5979,9 +6152,9 @@ def parse_document_text_to_canonical(
                 round_off = round2(inv_total - expected_grand)
 
     if inv_total == 0.0 and taxable_total > 0:
-        inv_total = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total - credit_note - post_tax_disc + round_off)
+        inv_total = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total + other_charges - credit_note - post_tax_disc + round_off)
     elif inv_total > 0 and taxable_total > 0:
-        computed_no_ro = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total - credit_note - post_tax_disc)
+        computed_no_ro = round2(taxable_total + cgst_total + sgst_total + igst_total + cess_total + other_charges - credit_note - post_tax_disc)
         if (
             amount_in_words
             and amount_in_words > 0.0
@@ -6066,6 +6239,7 @@ def parse_document_text_to_canonical(
         "igstTotal": igst_total,
         "cessTotal": cess_total,
         "creditNoteTotal": credit_note,
+        "otherCharges": round2(other_charges),
         "roundOff": round_off,
         "invoiceTotal": inv_total,
         "rows": rows,
@@ -6217,16 +6391,18 @@ def normalize_canonical_dict(
         if taxable > 0 and (cgst + sgst + igst) > 0:
             row_tax_v = round2(cgst + sgst + igst)
             est = (row_tax_v / taxable) * 100.0
-            if gst_rate == 0.0 or abs(est - gst_rate * 2.0) <= 0.6:
-                for std in (0, 3, 5, 12, 18, 28):
-                    if abs(est - std) <= 0.6:
+            _cur_rate_matches = gst_rate > 0.0 and abs(est - gst_rate) <= (0.08 if gst_rate < 2.0 else 0.45)
+            if not _cur_rate_matches and (gst_rate == 0.0 or abs(est - gst_rate * 2.0) <= (0.08 if gst_rate < 1.0 else 0.6)):
+                for std in (0.1, 0.25, 1.0, 1.5, 3.0, 5.0, 6.0, 7.5, 12.0, 18.0, 28.0, 40.0):
+                    tol_s = 0.08 if std < 2.0 else 0.6
+                    if abs(est - std) <= tol_s:
                         gst_rate = float(std)
                         break
-            elif gst_rate > 0 and (lt <= 0.0 or abs((taxable + row_tax_v + cess) - lt) <= 0.25):
+            elif gst_rate > 0 and not _cur_rate_matches and (lt <= 0.0 or abs((taxable + row_tax_v + cess) - lt) <= 0.25):
                 # Recover single-cell GST% OCR typos (e.g. '9%' misread as '0.5%'/'2.5%') when tax & lineTotal agree on an exact standard slab
                 exp_cur_tax = round2(taxable * gst_rate / 100.0)
                 if abs(exp_cur_tax - row_tax_v) > max(1.0, taxable * 0.01):
-                    for std in (0, 3, 5, 12, 18, 28):
+                    for std in (0.1, 0.25, 1.0, 1.5, 3.0, 5.0, 6.0, 7.5, 12.0, 18.0, 28.0, 40.0):
                         if abs(round2(taxable * std / 100.0) - row_tax_v) <= 0.15:
                             gst_rate = float(std)
                             break
@@ -6267,6 +6443,7 @@ def normalize_canonical_dict(
     igst_total = round2(clean_num(obj.get("igstTotal")))
     cess_total = round2(clean_num(obj.get("cessTotal")))
     credit_note = round2(abs(clean_num(obj.get("creditNoteTotal"))))
+    other_charges_hdr = round2(clean_num(obj.get("otherCharges")))
     round_off = round2(clean_num(obj.get("roundOff")))
     inv_total = round2(clean_num(obj.get("invoiceTotal")))
 
@@ -6946,6 +7123,7 @@ def normalize_canonical_dict(
         "igstTotal": igst_total,
         "cessTotal": cess_total,
         "creditNoteTotal": credit_note,
+        "otherCharges": other_charges_hdr,
         "roundOff": round_off,
         "invoiceTotal": inv_total,
         "rows": norm_rows,

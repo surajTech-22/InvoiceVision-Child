@@ -523,13 +523,36 @@ def enforce_post_extraction_ground_rules(
         if h == "purchase":
             return False
         if cg_ok and s_g == cg:
-            # Explicit Sales evidence only if "For <ClientName>" signature exists and no other supplier firm holds another GSTIN
             other_raw = [g for g in raw_valid_gstins if g != cg]
-            if not other_raw:
-                sig_lines = _html_to_logical_lines(raw)[-20:] if raw else []
-                for ln in reversed(sig_lines):
-                    m_f = re.search(r"\bfor\s+(.+)$", ln, re.IGNORECASE)
-                    if m_f and names_match_client(m_f.group(1), client_names):
+            # 1. Explicit "For <ClientName>" signature at bottom
+            sig_lines = _html_to_logical_lines(raw)[-20:] if raw else []
+            for ln in reversed(sig_lines):
+                m_f = re.search(r"\bfor\s+(.+)$", ln, re.IGNORECASE)
+                if m_f and names_match_client(m_f.group(1), client_names):
+                    return True
+            # 2. Check raw header context: if client GSTIN is in top Seller position (NOT under Buyer/Billed To)
+            # and either (a) the other GSTIN is explicitly under Buyer/Billed To, OR (b) B2C/URP with a distinct
+            # non-client Buyer name printed under Billed To / Buyer / Customer!
+            if raw:
+                hdr_lns = _html_to_logical_lines(raw)[:50]
+                _buyer_m = ("buyer", "bill to", "billed to", "ship to", "shipped to", "recipient", "consignee", "customer", "sold to")
+                _cg_in_buyer = False
+                _cg_idx = -1
+                _other_in_buyer = False
+                for _i_h, _hl in enumerate(hdr_lns):
+                    _hl_n = re.sub(r"[^A-Za-z0-9]", "", _hl).upper()
+                    _ctx_h = " | ".join(hdr_lns[max(0, _i_h - 3):_i_h + 1]).lower()
+                    if _cg_idx < 0 and (cg in _hl_n or cg[2:12] in _hl_n):
+                        _cg_idx = _i_h
+                        if any(m in _ctx_h for m in _buyer_m):
+                            _cg_in_buyer = True
+                    if other_raw and any(og in _hl_n for og in other_raw):
+                        if any(m in _ctx_h for m in _buyer_m):
+                            _other_in_buyer = True
+                if _cg_idx >= 0 and _cg_idx <= 12 and not _cg_in_buyer:
+                    if other_raw and _other_in_buyer and b_g in other_raw:
+                        return True
+                    if not other_raw and b_name and not names_match_client(b_name, client_names):
                         return True
         return False
 
@@ -1292,8 +1315,9 @@ def audit_invoice_math(
     header_tax_cap_ok = eff_tx <= 0 or eff_tax <= eff_tx * 0.42
 
     post_tax_disc = _get_post_tax_discount(inv)
+    other_charges = float(inv.get("otherCharges") or 0.0)
     round_off_valid = abs(round_off) <= 10.0
-    expected_grand_no_ro = eff_tx + eff_tax + eff_cess - credit_note - post_tax_disc
+    expected_grand_no_ro = eff_tx + eff_tax + eff_cess + other_charges - credit_note - post_tax_disc
     expected_grand = expected_grand_no_ro + round_off
     grand_diff = abs(expected_grand - invoice_total) if invoice_total > 0 else 9999.0
     grand_balanced = invoice_total > 0 and (
@@ -1335,10 +1359,18 @@ def audit_invoice_math(
         blocking_issues.append(f"Printed Amount-in-Words ({amount_in_words:.2f}) mismatches extracted Invoice Total ({invoice_total:.2f}).")
     if printed_total_found is False and invoice_total > 0 and not amount_in_words and not (qr_einvoice and qr_einvoice.get("TotInvVal")):
         blocking_issues.append("Printed grand total was not found directly; total was inferred only.")
+    qr_item_count_mismatch = False
     if qr_einvoice:
         qtot = float(qr_einvoice.get("TotInvVal") or 0.0)
         if qtot > 0 and invoice_total > 0 and abs(qtot - invoice_total) > 1.05:
             blocking_issues.append(f"e-Invoice QR total ({qtot:.2f}) mismatches Invoice Total ({invoice_total:.2f}).")
+        try:
+            qcnt = int(float(qr_einvoice.get("ItemCnt") or 0))
+            if qcnt > 0 and len(rows) < qcnt:
+                qr_item_count_mismatch = True
+                blocking_issues.append(f"e-Invoice QR reports {qcnt} item(s), but only {len(rows)} row(s) were extracted.")
+        except Exception:
+            pass
     eff_upi_meta = qr_upi_meta if isinstance(qr_upi_meta, dict) else (meta.get("qr_upi_meta") if isinstance(meta.get("qr_upi_meta"), dict) else None)
     if eff_upi_meta:
         upi_tax = round2(
@@ -1374,17 +1406,26 @@ def audit_invoice_math(
         )
 
     cg_norm = re.sub(r"[^A-Z0-9]", "", (known_client_gstin or "").upper())
-    is_sales_dir = (direction_hint or "Auto").strip().lower() == "sales"
+    _dir_h_low = (direction_hint or "Auto").strip().lower()
+    is_sales_dir = (_dir_h_low == "sales") or (
+        _dir_h_low == "auto" and bool(cg_norm) and sg_norm == cg_norm and bg_norm != cg_norm
+    )
     if cg_norm and is_valid_gstin(cg_norm):
-        if not is_sales_dir and sg_norm == cg_norm:
+        if _dir_h_low == "purchase" and sg_norm == cg_norm:
             blocking_issues.append("Client GSTIN cannot be assigned to Seller on a Purchase invoice.")
-        elif is_sales_dir and bg_norm == cg_norm:
+        elif _dir_h_low == "sales" and bg_norm == cg_norm:
             blocking_issues.append("Client GSTIN cannot be assigned to Buyer on a Sales invoice.")
 
-    client_names_chk = _infer_client_names_from_raw(raw_text, cg_norm, known_client_name, str(buyer_obj.get("name") or ""))
+    client_names_chk = _infer_client_names_from_raw(raw_text, cg_norm, known_client_name, str((seller_obj if is_sales_dir else buyer_obj).get("name") or ""))
     cp_name_chk = str((buyer_obj if is_sales_dir else seller_obj).get("name") or "").strip()
     if cp_name_chk and client_names_chk and names_match_client(cp_name_chk, client_names_chk):
         blocking_issues.append(f"Counterparty name '{cp_name_chk}' cannot match Client name.")
+
+    if bad_rows and not blocking_issues:
+        first_br = bad_rows[0]
+        blocking_issues.append(
+            f"{len(bad_rows)} row(s) failed line-level arithmetic (e.g. Row {first_br['row']}: {', '.join(first_br['issues'][:2])})."
+        )
 
     cross_verification = independent_cross_verify_invoice(inv, raw_text=raw_text, qr_einvoice=qr_einvoice)
     for c_msg in cross_verification.get("crossBlocking") or []:
@@ -1425,6 +1466,7 @@ def audit_invoice_math(
         "row_count": len(rows),
         "bad_rows": bad_rows,
         "row_warnings": row_warnings,
+        "qr_item_count_mismatch": qr_item_count_mismatch,
         "row_taxable_sum": round2(row_taxable_sum),
         "row_cgst_sum": round2(row_cgst_sum),
         "row_sgst_sum": round2(row_sgst_sum),
