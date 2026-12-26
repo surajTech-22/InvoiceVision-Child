@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.50"
+WORKER_VERSION = "2.10.51"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()
@@ -910,7 +910,7 @@ class SingleSlotGpuSupervisor:
             mmproj = fp["lighton_mmproj_fast"]
             slots = max(1, int(self.ocr_parallel_slots))
             vram = float(self.machine_specs.get("vramGb") or 0.0)
-            per_slot = 5120 if (0.0 < vram <= 6.5) else 8192
+            per_slot = 7168 if (0.0 < vram <= 6.5) else 8192
             ctx_val = slots * per_slot
             rp = "1.0"
             ngl = str(self.args.ocr_ngl)
@@ -919,8 +919,7 @@ class SingleSlotGpuSupervisor:
             model = fp["table_helper_fast_model"]
             mmproj = fp["table_helper_mmproj"]
             slots = 1
-            vram = float(self.machine_specs.get("vramGb") or 0.0)
-            ctx_val = 6144 if (0.0 < vram <= 6.5) else 8192
+            ctx_val = 8192
             rp = "1.05"
             ngl = str(self.args.table_helper_ngl)
         elif role == "qwen_fast":
@@ -929,7 +928,7 @@ class SingleSlotGpuSupervisor:
             mmproj = fp["qwen_fast_mmproj"]
             slots = 1
             vram = float(self.machine_specs.get("vramGb") or 0.0)
-            ctx_val = 4096 if (0.0 < vram <= 6.5) else 8192
+            ctx_val = 5120 if (0.0 < vram <= 6.5) else 8192
             rp = "1.05"
             ngl = str(self.args.qwen_ngl)
         elif role == "qwen":

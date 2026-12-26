@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.50")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.51")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -3643,7 +3643,11 @@ Net Amount Payable 7515.00"""
                 }
                 while not mgr._q_dispatch.empty():
                     mgr._q_dispatch.get_nowait()
-                with mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages") as mock_glm:
+                with mock.patch.object(
+                    batch_manager,
+                    "get_remote_gpu_config",
+                    return_value={"url": "http://127.0.0.1:8081", "apiKey": "", "health": {"tableHelperReady": True, "fastTierReady": False}},
+                ), mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages") as mock_glm:
                     mgr._table_one_job(pkt)
                 self.assertFalse(mock_glm.called)
                 out_pkt = mgr._q_dispatch.get(timeout=1.0)
@@ -4675,7 +4679,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.50")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.51")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4832,7 +4836,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.50")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.51")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5292,7 +5296,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.50")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.51")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5415,7 +5419,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.50")
+                self.assertEqual(health["workerVersion"], "2.10.51")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5616,7 +5620,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.50")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.51")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -8618,9 +8622,13 @@ Invoice NO: E87029
                 }
                 while not mgr._q_dispatch.empty():
                     mgr._q_dispatch.get_nowait()
-                with mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages") as mock_glm:
+                with mock.patch.object(
+                    batch_manager,
+                    "get_remote_gpu_config",
+                    return_value={"url": "http://127.0.0.1:8081", "apiKey": "", "health": {"tableHelperReady": True, "fastTierReady": False}},
+                ), mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages") as mock_glm:
                     mgr._table_one_job(pkt)
-                self.assertFalse(mock_glm.called, "GLM-OCR must be skipped when LightOnOCR already balanced 100% despite footer repetition_loop")
+                self.assertFalse(mock_glm.called, "GLM-OCR must be skipped on legacy single-slot when LightOnOCR already balanced 100% despite footer repetition_loop")
                 self.assertFalse(pkt["ocr_truncated"], "Benign footer repetition_loop truncation flag must be cleared once balanced")
                 self.assertEqual(pkt["finish_reasons"], ["footer_loop_already_balanced"])
             finally:
@@ -8803,15 +8811,15 @@ Invoice NO: E87029
                 self.assertTrue(sup.fast_co_residency_enabled)
                 self.assertEqual(sup.fast_max_resident_slots, 2)
 
-                # Verify compact command lines & context caps on 6 GB VRAM
+                # Verify compact command lines & full-context caps on 6 GB VRAM
                 cmd_lo, _ = sup._role_cmd("ocr_fast", 18101, coresident=True)
-                self.assertEqual(int(cmd_lo[cmd_lo.index("-c") + 1]), 10240)
+                self.assertEqual(int(cmd_lo[cmd_lo.index("-c") + 1]), 14336)
                 self.assertIn("mmproj-LightOnOCR-2-1B-Q8_0.gguf", " ".join(cmd_lo))
                 cmd_glm, _ = sup._role_cmd("table_helper_fast", 18102, coresident=True)
-                self.assertEqual(int(cmd_glm[cmd_glm.index("-c") + 1]), 6144)
+                self.assertEqual(int(cmd_glm[cmd_glm.index("-c") + 1]), 8192)
                 self.assertIn("GLM-OCR-Q4_K_M.gguf", " ".join(cmd_glm))
                 cmd_qw, _ = sup._role_cmd("qwen_fast", 18103, coresident=True)
-                self.assertEqual(int(cmd_qw[cmd_qw.index("-c") + 1]), 4096)
+                self.assertEqual(int(cmd_qw[cmd_qw.index("-c") + 1]), 5120)
                 self.assertIn("Qwen3VL-2B-Instruct-Q4_K_M.gguf", " ".join(cmd_qw))
 
                 # Simulate loading ocr_fast -> table_helper_fast -> qwen_fast on 6 GB GPU:
@@ -8875,6 +8883,111 @@ Invoice NO: E87029
                 t1.start(); t2.start()
                 t1.join(timeout=4.0); t2.join(timeout=4.0)
                 self.assertTrue(both_active.is_set(), "ocr_fast and table_helper_fast must run concurrently in 'fast' group!")
+
+    def test_v21051_priority1_fast_coresident_and_priority2_full_weight_fallback(self) -> None:
+        """v2.10.51: Verify BatchManager selects Priority-1 fast co-resident roles (ocr_fast, table_helper_fast, qwen_fast)
+        when fastTierReady=True, AND switches to Priority-2 existing full-weight roles (ocr, table_helper, qwen)
+        whenever force_full_weight=True or fastTierReady=False."""
+        from unittest import mock
+        import batch_manager as bm
+
+        fast_rcfg = {
+            "url": "http://192.168.1.11:8081",
+            "apiKey": "",
+            "health": {
+                "ok": True,
+                "fastTierReady": True,
+                "ocrFastReady": True,
+                "tableHelperFastReady": True,
+                "qwenFastReady": True,
+                "tableHelperReady": True,
+                "qwenModelReady": True,
+                "ocrParallelSlots": 2,
+            },
+        }
+        legacy_rcfg = {
+            "url": "http://192.168.1.11:8081",
+            "apiKey": "",
+            "health": {
+                "ok": True,
+                "fastTierReady": False,
+                "tableHelperReady": True,
+                "qwenModelReady": True,
+                "ocrParallelSlots": 2,
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = bm.ManagerAgent(
+                llama_server=Path(td) / "llama-server.exe",
+                lighton_model=Path(td) / "lo.gguf",
+                lighton_mmproj=Path(td) / "lo_mm.gguf",
+                paddlex_cache=Path(td) / "px",
+                cache_dir=Path(td) / "cache",
+            )
+            try:
+                self.assertTrue(mgr._fast_tier_available(fast_rcfg, role="ocr"))
+                self.assertTrue(mgr._fast_tier_available(fast_rcfg, role="table_helper"))
+                self.assertTrue(mgr._fast_tier_available(fast_rcfg, role="qwen"))
+                self.assertFalse(mgr._fast_tier_available(legacy_rcfg, role="ocr"))
+
+                with mock.patch.object(mgr, "_pick_gpu_for_role", return_value=fast_rcfg):
+                    # Priority 1 -> fast co-resident roles
+                    s_ocr_p1 = mgr._ensure_ocr_session(Path(td))
+                    self.assertEqual(s_ocr_p1.role, "ocr_fast")
+                    s_qw_p1 = mgr._ensure_text_session(Path(td) / "q.gguf", Path(td))
+                    self.assertEqual(s_qw_p1.role, "qwen_fast")
+                    captured_th_roles = []
+                    mgr._run_table_helper_or_remote(Path(td), lambda s: captured_th_roles.append(s.role))
+                    self.assertEqual(captured_th_roles, ["table_helper_fast"])
+
+                    # Priority 2 (force_full_weight=True) -> existing full-weight roles preserved!
+                    s_ocr_p2 = mgr._ensure_ocr_session(Path(td), force_full_weight=True)
+                    self.assertEqual(s_ocr_p2.role, "ocr")
+                    s_qw_p2 = mgr._ensure_text_session(Path(td) / "q.gguf", Path(td), force_full_weight=True)
+                    self.assertEqual(s_qw_p2.role, "qwen")
+                    captured_th_p2 = []
+                    mgr._run_table_helper_or_remote(Path(td), lambda s: captured_th_p2.append(s.role), force_full_weight=True)
+                    self.assertEqual(captured_th_p2, ["table_helper"])
+
+                    # Priority 1 with fast co-resident GLM-OCR MUST NOT skip GLM-OCR even when LightOnOCR balanced!
+                    img_p = Path(td) / "p1.png"
+                    img_p.write_bytes(b"\x89PNG\r\n\x1a\n")
+                    bal_html = (
+                        "TAX INVOICE\nMETRO\nGSTIN: 29AACCM4684P1ZN\n"
+                        "Invoice No: M-100\nInvoice Date: 10/08/2026\nBuyer GSTIN: 29ABZPB5530G1ZE\n"
+                        "<table><thead><tr><th>Sr</th><th>HSN</th><th>Item</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST%</th><th>Total</th></tr></thead>"
+                        "<tbody><tr><td>1</td><td>34011190</td><td>Soap</td><td>1</td><td>100.00</td><td>100.00</td><td>5</td><td>105.00</td></tr></tbody></table>"
+                        "CGST: 2.50\nSGST: 2.50\nGrand Total: 105.00"
+                    )
+                    job = bm.BatchJob(
+                        invoice_id="FAST-GLM-ALWAYS-1",
+                        input_paths=[img_p],
+                        output_path=Path(td) / "out.json",
+                        work_dir=Path(td) / "work",
+                        mode="hybrid",
+                        client_gstin="29ABZPB5530G1ZE",
+                    )
+                    pkt = {
+                        "job": job,
+                        "p2_paths": [img_p],
+                        "page_shas": ["fastglm1"],
+                        "page_texts": [bal_html],
+                        "combined_ocr": bal_html,
+                        "ocr_truncated": False,
+                        "finish_reasons": ["stop"],
+                        "has_cached_override": False,
+                        "qr_info": {},
+                        "document_index": {},
+                    }
+                    while not mgr._q_dispatch.empty():
+                        mgr._q_dispatch.get_nowait()
+                    with mock.patch.object(bm, "run_primary_table_analyzer_on_pages", return_value={"ran": True, "adopted": False}) as mock_glm_fast:
+                        mgr._table_one_job(pkt)
+                    self.assertTrue(mock_glm_fast.called, "Fast co-resident GLM-OCR must NEVER be skipped on table bills!")
+                    self.assertTrue(pkt.get("fast_tier_used"))
+            finally:
+                mgr.shutdown()
 
 
 if __name__ == "__main__":
