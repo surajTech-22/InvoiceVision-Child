@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.54"
+WORKER_VERSION = "2.10.55"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()
@@ -625,21 +625,10 @@ class SingleSlotGpuSupervisor:
             parts = [x.strip() for x in first.split(",")]
             if len(parts) == 3:
                 used_mb, free_mb, tot_mb = int(float(parts[0])), int(float(parts[1])), int(float(parts[2]))
-                vram_gb = float(self.machine_specs.get("vramGb") or 0.0)
                 with self.state_lock:
                     self._live_vram_used_mb = used_mb
                     self._live_vram_free_mb = free_mb
                     self._live_vram_total_mb = tot_mb
-                    # v2.10.53: On Optimus 6 GB laptops (e.g. Suraj RTX 3050 where display runs on AMD iGPU
-                    # leaving >=5400 MB free VRAM at idle), LightOnOCR (-np 2, ctx=10240) + GLM-OCR (-np 1, ctx=6144)
-                    # fit together cleanly inside dedicated VRAM (~4.1 GB), eliminating LightOn <-> GLM swaps!
-                    if (
-                        not self.co_residency_enabled
-                        and not self.loaded_slots
-                        and 0.0 < vram_gb <= 6.5
-                        and free_mb >= 5400
-                    ):
-                        self.co_residency_enabled = True
         except Exception:
             pass
 
@@ -859,10 +848,9 @@ class SingleSlotGpuSupervisor:
             mmproj = Path(self.args.lighton_mmproj)
             slots = max(1, int(self.ocr_parallel_slots))
             ctx_val = self._resolve_ocr_ctx(slots, coresident=coresident)
-            # v2.10.54: Mild repeat-penalty (1.03 over last 128 tokens) stops LightOnOCR-2-1B from
-            # spinning into 5,200-token length loops (cutting 48s->28s/page) without harming repeated
-            # HTML cells, 0.00/9.00% values, or HSN codes (verified on Amazon 10/10 & Siddaganga EOS).
-            rp = "1.03"
+            # v2.10.55: Keep repeat-penalty at 1.0 for LightOnOCR so repeated GST/rate digits
+            # (e.g. Metro-2p) are never perturbed; runaway loops are caught by the O(N) stream guard.
+            rp = "1.0"
             ngl = str(self.args.ocr_ngl)
         ctx = str(ctx_val)
         if not model.is_file():
@@ -885,8 +873,6 @@ class SingleSlotGpuSupervisor:
         ]
         if role == "qwen":
             cmd.extend(self._resolve_no_mmap_args())
-        if role == "ocr":
-            cmd.extend(["--repeat-last-n", "128"])
         if role in ("ocr", "qwen", "table_helper"):
             cmd.extend(["--cache-reuse", "256"])
         if mmproj.is_file():

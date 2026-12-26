@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.54")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.55")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4679,7 +4679,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.54")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.55")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4836,7 +4836,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.54")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.55")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5296,7 +5296,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.54")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.55")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5419,7 +5419,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.54")
+                self.assertEqual(health["workerVersion"], "2.10.55")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5620,7 +5620,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.54")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.55")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -5670,9 +5670,7 @@ Net Amount Payable 7515.00"""
             ocr_cmd, _ = sup._role_cmd("ocr", 55601)
             self.assertEqual(ocr_cmd[ocr_cmd.index("-np") + 1], "2")
             self.assertEqual(ocr_cmd[ocr_cmd.index("-c") + 1], "14336")
-            self.assertEqual(ocr_cmd[ocr_cmd.index("--repeat-penalty") + 1], "1.03")
-            self.assertIn("--repeat-last-n", ocr_cmd)
-            self.assertEqual(ocr_cmd[ocr_cmd.index("--repeat-last-n") + 1], "128")
+            self.assertEqual(ocr_cmd[ocr_cmd.index("--repeat-penalty") + 1], "1.0")
             self.assertIn("-fa", ocr_cmd)
             self.assertIn("q8_0", ocr_cmd)
 
@@ -8951,7 +8949,8 @@ Invoice NO: E87029
             self.assertFalse(sup_opt.co_residency_enabled)
             with mock.patch.object(gws.subprocess, "check_output", return_value=b"143, 6001, 6144\n"):
                 sup_opt.refresh_live_vram()
-            self.assertTrue(sup_opt.co_residency_enabled, "Optimus 6GB laptop with 6001 MB free VRAM must enable Dual-Small co-residency")
+            self.assertEqual(sup_opt._live_vram_free_mb, 6001)
+            self.assertFalse(sup_opt.co_residency_enabled, "6 GB GPUs stay single-slot to prevent WDDM shared-RAM spill during simultaneous LightOn+GLM compute")
 
             sched_q = gws._GpuRoleScheduler(initial_group="qwen", max_group_streak=6, ocr_parallel=2, co_resident_small=True, max_qwen_streak=4)
             order_q = []
