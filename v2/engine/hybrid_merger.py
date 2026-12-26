@@ -3498,7 +3498,14 @@ def run_primary_table_analyzer_on_pages(
         direction_hint=direction,
         qr_upi_meta=qr_upi_meta,
     )
-    base_audit = audit_invoice_math(base_canon)
+    base_audit = audit_invoice_math(
+        base_canon,
+        raw_text=raw_orig,
+        qr_einvoice=qr_einvoice,
+        known_client_gstin=client_gstin,
+        direction_hint=direction,
+        qr_upi_meta=qr_upi_meta,
+    )
     base_fit = math_fitness(base_canon)
     base_rows = len(base_canon.get("rows") or [])
     summary_taxable = float(base_canon.get("taxableTotal") or 0.0)
@@ -3563,7 +3570,14 @@ def run_primary_table_analyzer_on_pages(
         direction_hint=direction,
         qr_upi_meta=qr_upi_meta,
     )
-    cand_audit = audit_invoice_math(cand_canon)
+    cand_audit = audit_invoice_math(
+        cand_canon,
+        raw_text=cand_raw,
+        qr_einvoice=qr_einvoice,
+        known_client_gstin=client_gstin,
+        direction_hint=direction,
+        qr_upi_meta=qr_upi_meta,
+    )
     cand_fit = math_fitness(cand_canon)
     cand_rows = len(cand_canon.get("rows") or [])
 
@@ -3579,14 +3593,18 @@ def run_primary_table_analyzer_on_pages(
     base_inv = str(base_canon.get("invoiceNumber") or "").strip()
     cand_inv = str(cand_canon.get("invoiceNumber") or "").strip()
     lost_header_identity = (is_valid_gstin(base_sg) and not is_valid_gstin(cand_sg)) or (len(base_inv) >= 4 and not cand_inv)
+    # v2.10.52: NEVER regress a 100%-balanced LightOnOCR bill into an unbalanced or row-dropping GLM table!
+    lost_balance_or_rows = (base_bal and not cand_bal) or (base_bal and cand_rows < base_rows)
     adopt = bool(
         cand_rows > 0
         and not lost_roundoff_or_total
         and not lost_header_identity
+        and not lost_balance_or_rows
         and (
-            cand_fit >= base_fit
-            or (cand_bal and not base_bal)
+            (cand_bal and not base_bal)
             or (base_rows == 0 and cand_rows > 0)
+            or (cand_fit > base_fit)
+            or (cand_bal and base_bal and cand_rows > base_rows)
         )
     )
     return {

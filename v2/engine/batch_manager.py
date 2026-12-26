@@ -419,29 +419,7 @@ class ManagerAgent:
                     self._text_session = None
                     self._text_session_model = None
 
-    @staticmethod
-    def _fast_tier_available(rcfg: Optional[Dict[str, Any]], *, role: str = "ocr") -> bool:
-        """v2.10.51: Priority-1 Quantized 2-Slot Co-Resident Fast Tier on remote GPU
-        (LightOnOCR Q8+Q8mmproj pinned Slot 1 + GLM-OCR Q4 / Qwen3-VL-2B Q4 in Slot 2).
-        Disabled automatically if worker lacks fastTierReady or IV_FORCE_FULL_WEIGHT=1."""
-        if not rcfg or os.environ.get("IV_FORCE_FULL_WEIGHT", "") == "1":
-            return False
-        h = rcfg.get("health") or {}
-        if not bool(h.get("fastTierReady")):
-            return False
-        if role == "table_helper":
-            return bool(h.get("tableHelperFastReady", True))
-        if role == "qwen":
-            return bool(h.get("qwenFastReady", True))
-        return bool(h.get("ocrFastReady", True))
-
-    def _ensure_ocr_session(
-        self,
-        log_dir: Path,
-        *,
-        exclude_urls: Optional[set[str]] = None,
-        force_full_weight: bool = False,
-    ) -> Any:
+    def _ensure_ocr_session(self, log_dir: Path, *, exclude_urls: Optional[set[str]] = None) -> Any:
         rcfg = self._pick_gpu_for_role("ocr", exclude_urls=exclude_urls)
         if rcfg:
             # v2.10.40: Always reclaim any local CPU Qwen or LightOnOCR session immediately when Remote GPU is healthy.
@@ -455,15 +433,12 @@ class ManagerAgent:
                     self._close_ocr_session()
                 except Exception:
                     pass
-            use_fast = (not force_full_weight) and self._fast_tier_available(rcfg, role="ocr")
-            eff_role = "ocr_fast" if use_fast else "ocr"
-            sess = RemoteLlamaSession(str(rcfg["url"]), role=eff_role, api_key=str(rcfg.get("apiKey") or ""))
+            sess = RemoteLlamaSession(str(rcfg["url"]), role="ocr", api_key=str(rcfg.get("apiKey") or ""))
             try:
                 sess._is_remote_gpu_session = True  # type: ignore[attr-defined]
                 sess._remote_ocr_slots = self._resolve_remote_ocr_slots(rcfg)  # type: ignore[attr-defined]
                 sess._remote_gpu_cfg = rcfg  # type: ignore[attr-defined]
                 sess._remote_gpu_url = str(rcfg["url"]).strip().rstrip("/")  # type: ignore[attr-defined]
-                sess._remote_gpu_fast_tier = bool(use_fast)  # type: ignore[attr-defined]
             except Exception:
                 pass
             return sess
@@ -537,17 +512,13 @@ class ManagerAgent:
         log_dir: Path,
         mmproj_path: Optional[Path] = None,
         exclude_urls: Optional[set[str]] = None,
-        force_full_weight: bool = False,
     ) -> Any:
         rcfg = self._pick_gpu_for_role("qwen", exclude_urls=exclude_urls)
         if rcfg:
-            use_fast = (not force_full_weight) and self._fast_tier_available(rcfg, role="qwen")
-            eff_role = "qwen_fast" if use_fast else "qwen"
-            sess = RemoteLlamaSession(str(rcfg["url"]), role=eff_role, api_key=str(rcfg.get("apiKey") or ""))
+            sess = RemoteLlamaSession(str(rcfg["url"]), role="qwen", api_key=str(rcfg.get("apiKey") or ""))
             try:
                 sess._is_remote_gpu_session = True  # type: ignore[attr-defined]
                 sess._remote_gpu_url = str(rcfg["url"]).strip().rstrip("/")  # type: ignore[attr-defined]
-                sess._remote_gpu_fast_tier = bool(use_fast)  # type: ignore[attr-defined]
             except Exception:
                 pass
             return sess
@@ -560,7 +531,6 @@ class ManagerAgent:
         fn: Callable[[Any], Any],
         *,
         mmproj_path: Optional[Path] = None,
-        force_full_weight: bool = False,
     ) -> Any:
         """Execute fn on highest-ranked GPU in pool (with multi-GPU failover) or under exclusive local CPU Qwen gate."""
         tried_urls: set[str] = set()
@@ -570,7 +540,6 @@ class ManagerAgent:
                 log_dir,
                 mmproj_path=mmproj_path,
                 exclude_urls=tried_urls if tried_urls else None,
-                force_full_weight=force_full_weight,
             )
             if not self._is_remote_session(srv):
                 handoff_remote = False
@@ -618,21 +587,11 @@ class ManagerAgent:
         self,
         log_dir: Path,
         fn: Callable[[Any], Any],
-        *,
-        force_full_weight: bool = False,
     ) -> Any:
         """Execute GLM-OCR table analyzer via best co-resident GPU in pool or local exclusive gate."""
         rcfg = self._pick_gpu_for_role("table_helper")
         if rcfg:
             health = rcfg.get("health") or {}
-            use_fast = (not force_full_weight) and self._fast_tier_available(rcfg, role="table_helper")
-            if use_fast:
-                srv = RemoteLlamaSession(str(rcfg["url"]), role="table_helper_fast", api_key=str(rcfg.get("apiKey") or ""))
-                try:
-                    srv._remote_gpu_fast_tier = True  # type: ignore[attr-defined]
-                except Exception:
-                    pass
-                return fn(srv)
             if not bool(health.get("tableHelperReady")):
                 return {"improved": False, "skipped": True, "reason": "remote_table_helper_not_ready"}
             srv = RemoteLlamaSession(str(rcfg["url"]), role="table_helper", api_key=str(rcfg.get("apiKey") or ""))
@@ -1243,8 +1202,7 @@ class ManagerAgent:
                 if not all_cached_ready:
                     rcfg_prep_pre = self._pick_gpu_for_role("ocr")
                     if rcfg_prep_pre is not None:
-                        _w_role = "ocr_fast" if self._fast_tier_available(rcfg_prep_pre, role="ocr") else "ocr"
-                        _trigger_remote_gpu_warmup(rcfg_prep_pre, role=_w_role)
+                        _trigger_remote_gpu_warmup(rcfg_prep_pre, role="ocr")
                 pkt.update(
                     {
                         "raw_pages": prestaged["raw_pages"],
@@ -1307,8 +1265,7 @@ class ManagerAgent:
             all_cached_ready = bool(all_cached or has_cached_override)
             rcfg_prep = None if all_cached_ready else self._pick_gpu_for_role("ocr")
             if rcfg_prep is not None:
-                _w_role2 = "ocr_fast" if self._fast_tier_available(rcfg_prep, role="ocr") else "ocr"
-                _trigger_remote_gpu_warmup(rcfg_prep, role=_w_role2)
+                _trigger_remote_gpu_warmup(rcfg_prep, role="ocr")
             rot_map_fast = {
                 "90": cv2.ROTATE_90_COUNTERCLOCKWISE,
                 "180": cv2.ROTATE_180,
@@ -1578,7 +1535,7 @@ class ManagerAgent:
                 if update_parallel_slots:
                     pool_sum = (rcfg_cur or {}).get("poolSummary") if isinstance(rcfg_cur, dict) else None
                     self._last_ocr_parallel_slots = int((pool_sum or {}).get("totalOcrSlots") or remote_slots)
-                ocr_route = route_override or ("remote_gpu_fast" if getattr(srv, "_remote_gpu_fast_tier", False) else "remote_gpu")
+                ocr_route = route_override or "remote_gpu"
                 tried_urls: set[str] = set()
                 cur_srv = srv
                 cur_slots = remote_slots
@@ -1871,6 +1828,105 @@ class ManagerAgent:
             cache_hits = sum(1 for r in page_results if r["cached"])
             combined_ocr = "\n\n<!-- PAGE BREAK -->\n\n".join(page_texts)
             all_cached = cache_hits == len(p2_paths)
+
+            # v2.10.52 (1-Way Zero-Zigzag Pipeline): Heal any truncated / repetition-looped pages
+            # RIGHT HERE IN STAGE 2 while LightOnOCR-2-1B is STILL LOADED in VRAM (before Stage 3
+            # swaps VRAM to GLM-OCR Q8_0!), eliminating backward GLM-OCR -> LightOnOCR swaps!
+            if (
+                job.mode in ("auto", "hybrid")
+                and not all_cached
+                and cached_override is None
+                and p2_paths
+                and (
+                    ocr_truncated
+                    or any(
+                        str(fr or "").lower() in ("length", "repetition_loop", "wall_timeout")
+                        or "repetition_loop" in str(fr or "").lower()
+                        for fr in finish_reasons
+                    )
+                    or any(self._has_unclosed_html_table(pt or "") for pt in page_texts)
+                )
+            ):
+                try:
+                    self._resolve_prep_futures(pkt)
+                    _qr_s2 = pkt.get("qr_info") or {}
+                    _pre_s2 = parse_document_text_to_canonical(
+                        combined_ocr,
+                        qr_einvoice=_qr_s2.get("einvoice"),
+                        known_client_gstin=job.client_gstin,
+                        direction_hint=job.direction,
+                        qr_upi_meta=_qr_s2.get("upi_meta"),
+                        known_client_name=job.client_name,
+                        memory_db=str(job.memory_db or ""),
+                    )
+                    _aud_s2 = (_pre_s2 or {}).get("_audit") or audit_invoice_math(
+                        _pre_s2 or {},
+                        raw_text=combined_ocr,
+                        qr_einvoice=_qr_s2.get("einvoice"),
+                        known_client_gstin=job.client_gstin,
+                        direction_hint=job.direction,
+                        known_client_name=job.client_name,
+                        qr_upi_meta=_qr_s2.get("upi_meta"),
+                    )
+                    if not _aud_s2.get("fully_balanced") and isinstance(_pre_s2, dict):
+                        _m_chg = False
+                        if job.memory_db and Path(str(job.memory_db)).is_file():
+                            try:
+                                if apply_supplier_memory(_pre_s2, str(job.memory_db), client_gstin=job.client_gstin).get("appliedRules"):
+                                    _m_chg = True
+                            except Exception:
+                                pass
+                        if _qr_s2.get("upi_meta"):
+                            try:
+                                if resolve_upi_remaining_tax_gap(_pre_s2, qr_upi_meta=_qr_s2.get("upi_meta")):
+                                    _m_chg = True
+                            except Exception:
+                                pass
+                        if _m_chg:
+                            _aud_s2 = audit_invoice_math(
+                                _pre_s2,
+                                raw_text=combined_ocr,
+                                qr_einvoice=_qr_s2.get("einvoice"),
+                                known_client_gstin=job.client_gstin,
+                                direction_hint=job.direction,
+                                known_client_name=job.client_name,
+                                qr_upi_meta=_qr_s2.get("upi_meta"),
+                            )
+                    if not _aud_s2.get("fully_balanced"):
+                        _trunc_idxs = [
+                            pi for pi, pt in enumerate(page_texts)
+                            if (
+                                str(finish_reasons[pi] if pi < len(finish_reasons) else "").lower() in ("length", "repetition_loop", "wall_timeout")
+                                or "repetition_loop" in str(finish_reasons[pi] if pi < len(finish_reasons) else "").lower()
+                                or self._has_unclosed_html_table(pt or "")
+                            )
+                        ]
+                        for pi in _trunc_idxs:
+                            if pi >= len(p2_paths):
+                                continue
+                            cont_txt, cont_fr = self.repair_vertical_band_with_meta(
+                                job.invoice_id,
+                                p2_paths[pi],
+                                Path(job.work_dir),
+                                top_ratio=0.45,
+                                bottom_ratio=1.00,
+                                max_tokens=None,
+                                prompt="Extract ALL remaining item rows, adjustments, subtotal/total rows, tax summary, and grand total from this lower half of the invoice accurately in HTML.",
+                                child_name=f"visual_ocr_stage2_continuation_p{pi + 1}",
+                            )
+                            if cont_txt.strip() and not self._is_hallucinated_band_output(cont_txt):
+                                page_texts[pi] = self._splice_truncated_page_band(page_texts[pi], cont_txt)
+                                if not self._has_unclosed_html_table(page_texts[pi]) and "repetition_loop" not in str(cont_fr or "").lower():
+                                    finish_reasons[pi] = "stage2_continuation_healed"
+                        combined_ocr = "\n\n<!-- PAGE BREAK -->\n\n".join(page_texts)
+                        ocr_truncated = any(
+                            str(fr or "").lower() in ("length", "repetition_loop", "wall_timeout")
+                            or "repetition_loop" in str(fr or "").lower()
+                            for fr in finish_reasons
+                        ) or any(self._has_unclosed_html_table(pt or "") for pt in page_texts)
+                except Exception:
+                    pass
+
             pkt.update(
                 {
                     "page_texts": page_texts,
@@ -1960,7 +2016,6 @@ class ManagerAgent:
                 _has_unclosed_tbl = any(self._has_unclosed_html_table(pt or "") for pt in page_texts)
                 rcfg = self._pick_gpu_for_role("table_helper")
                 _gpu_health = (rcfg.get("health") or {}) if rcfg else {}
-                _fast_glm_ready = bool(self._fast_tier_available(rcfg, role="table_helper"))
                 if os.environ.get("IV_FORCE_PRIMARY_TABLE", "") != "1":
                     if not _had_trunc_or_loop and not has_table_cue:
                         self.tracker.record_child_agent(
@@ -1974,7 +2029,7 @@ class ManagerAgent:
                         return
                     try:
                         qr_info_pre = pkt.get("qr_info") or {}
-                        # v2.10.51: Keep supplier memory active during Stage-3 pre-check even on deep reruns
+                        # v2.10.51/52: Keep supplier memory active during Stage-3 pre-check even on deep reruns
                         # (deep rerun should refresh OCR pixels, not discard learned supplier rules).
                         pre_canon = parse_document_text_to_canonical(
                             combined_str,
@@ -2044,15 +2099,10 @@ class ManagerAgent:
                                 for fr in (pkt.get("finish_reasons") or [])
                             ]
                         _pre_needs_tbl = should_attempt_table_helper(pre_audit, combined_str, pre_canon)
-                        # v2.10.51: When Fast Co-Resident GLM-OCR (table_helper_fast) is ready, NEVER skip GLM-OCR
-                        # on table bills (runs co-resident alongside ocr_fast in ~10-14s for maximum accuracy!).
-                        # Only skip partial continuation pages or when legacy single-slot GPU is clean-balanced.
-                        if _pre_partial or (
-                            not _fast_glm_ready
-                            and (
-                                _pre_clean_balanced
-                                or (not _had_trunc_or_loop and not _pre_needs_tbl and int(pre_audit.get("row_count") or 0) > 0)
-                            )
+                        if (
+                            _pre_clean_balanced
+                            or _pre_partial
+                            or (not _had_trunc_or_loop and not _pre_needs_tbl and int(pre_audit.get("row_count") or 0) > 0)
                         ):
                             _skip_reason = (
                                 "partial_continuation_page"
@@ -2071,10 +2121,8 @@ class ManagerAgent:
                     except Exception:
                         pass
 
-                # v2.10.46/51: Allow GLM-OCR (table_helper_fast co-resident or legacy table_helper) whenever ready on GPU!
-                gpu_th_ready = bool(rcfg and (_fast_glm_ready or _gpu_health.get("tableHelperReady")))
-                if _fast_glm_ready:
-                    pkt["fast_tier_used"] = True
+                # v2.10.46/52: Full-weight GLM-OCR Q8_0 (table_helper) whenever ready on GPU!
+                gpu_th_ready = bool(rcfg and _gpu_health.get("tableHelperReady"))
                 cpu_primary = os.environ.get("IV_CPU_PRIMARY_TABLE", "") == "1"
                 if gpu_th_ready or cpu_primary:
                     t0 = time.perf_counter()
@@ -2933,9 +2981,45 @@ class ManagerAgent:
                 except Exception:
                     pass
 
-            # v2.10.46: Memory-First Table Cross-Check + Multi-Model Cross-Correction Cascade:
-            # Model #2 = PaddleOCR-VL-1.6-GGUF (bank_ocr role, OTSL->HTML, 3 slots, 8192 ctx/slot)
-            # Fires automatically when LightOnOCR truncated, failed math, missed QR ItemCnt, or missed a learned sub-table!
+            # v2.10.52 (1-Way Full-Weight Order): Run GLM-OCR Q8_0 (table_helper) FIRST before
+            # ever falling back to Bank-OCR PaddleOCR-VL-1.6 (prevents 108s Bank-OCR swaps when GLM fixes it!).
+            _rcfg_ho = self._pick_gpu_for_role("table_helper")
+            _ho_th_allowed = (not _rcfg_ho) or bool((_rcfg_ho.get("health") or {}).get("tableHelperReady", False))
+            if (
+                not separate_detected
+                and job.mode in ("auto", "hybrid")
+                and not pkt.get("table_analyzer_ran")
+                and _ho_th_allowed
+                and str(ctx.raw_ocr_text or "").strip()
+                and not is_partial_continuation_payload(payload)
+                and should_attempt_table_helper(cur_audit, str(ctx.raw_ocr_text or ""), payload.get("canonical"))
+            ):
+                try:
+                    th_res = self._run_table_helper_or_remote(
+                        log_dir,
+                        lambda srv_th: apply_table_helper_to_worker_payload(
+                            payload,
+                            llama_server=self.llama_server,
+                            work_dir=work_dir,
+                            client_gstin=job.client_gstin,
+                            direction=job.direction,
+                            memory_db=str(job.memory_db or ""),
+                            threads=self.threads,
+                            cache_dir=self.cache_dir,
+                            server_session=srv_th,
+                            table_crop_boxes=doc_idx.get("tableCropBoxes"),
+                            word_boxes_by_page=doc_idx.get("wordBoxesByPage"),
+                            orientation_by_page=doc_idx.get("orientationByPage"),
+                        ),
+                    )
+                    if isinstance(th_res, dict) and th_res.get("improved"):
+                        ctx.raw_ocr_text = str(payload.get("rawOcrText") or ctx.raw_ocr_text)
+                        cur_audit = payload.get("audit") or cur_audit
+                except Exception as th_ex:
+                    trace["agentWarnings"].append(f"TableHelper skipped: {type(th_ex).__name__}: {th_ex}")
+
+            # Last-resort table cross-check: PaddleOCR-VL-1.6-GGUF (bank_ocr role) fires ONLY if BOTH
+            # LightOnOCR-2-1B AND GLM-OCR-Q8_0 still left the bill unbalanced or missing required subtables!
             tbl_mem_chk = cross_check_tables_against_memory(
                 str(ctx.raw_ocr_text or ""),
                 payload.get("canonical") or {},
@@ -2945,7 +3029,6 @@ class ManagerAgent:
             )
             _need_paddle_vl = (
                 not separate_detected
-                and not pkt.get("fast_tier_used")
                 and job.mode in ("auto", "hybrid")
                 and not is_partial_continuation_payload(payload)
                 and (
@@ -2972,7 +3055,6 @@ class ManagerAgent:
                                     if conv_html.strip():
                                         pvl_pages_html.append(conv_html)
                             if pvl_pages_html:
-                                # Preserve LightOnOCR header text + PaddleOCR-VL complete tables so headers & all rows combine cleanly
                                 pvl_combined = "\n\n".join(pvl_pages_html)
                                 hdr_prefix = str(ctx.raw_ocr_text or "").split("<table", 1)[0][:2000]
                                 merged_pvl_text = (hdr_prefix + "\n\n" + pvl_combined).strip() if hdr_prefix.strip() else pvl_combined
@@ -3010,42 +3092,6 @@ class ManagerAgent:
                                     trace["paddleVlAttempted"] = True
                     except Exception as pvl_ex:
                         trace["agentWarnings"].append(f"PaddleOCR-VL-1.6 cross-correction note: {type(pvl_ex).__name__}: {pvl_ex}")
-
-            # Model #3 = GLM-OCR-Q8_0 (table_helper — unlocked on 6GB GPUs via clean role swap!)
-            _rcfg_ho = self._pick_gpu_for_role("table_helper")
-            _ho_th_allowed = (not _rcfg_ho) or bool((_rcfg_ho.get("health") or {}).get("tableHelperReady", False))
-            if (
-                not separate_detected
-                and job.mode in ("auto", "hybrid")
-                and not pkt.get("table_analyzer_ran")
-                and _ho_th_allowed
-                and str(ctx.raw_ocr_text or "").strip()
-                and not is_partial_continuation_payload(payload)
-                and should_attempt_table_helper(cur_audit, str(ctx.raw_ocr_text or ""), payload.get("canonical"))
-            ):
-                try:
-                    th_res = self._run_table_helper_or_remote(
-                        log_dir,
-                        lambda srv_th: apply_table_helper_to_worker_payload(
-                            payload,
-                            llama_server=self.llama_server,
-                            work_dir=work_dir,
-                            client_gstin=job.client_gstin,
-                            direction=job.direction,
-                            memory_db=str(job.memory_db or ""),
-                            threads=self.threads,
-                            cache_dir=self.cache_dir,
-                            server_session=srv_th,
-                            table_crop_boxes=doc_idx.get("tableCropBoxes"),
-                            word_boxes_by_page=doc_idx.get("wordBoxesByPage"),
-                            orientation_by_page=doc_idx.get("orientationByPage"),
-                        ),
-                    )
-                    if isinstance(th_res, dict) and th_res.get("improved"):
-                        ctx.raw_ocr_text = str(payload.get("rawOcrText") or ctx.raw_ocr_text)
-                        cur_audit = payload.get("audit") or cur_audit
-                except Exception as th_ex:
-                    trace["agentWarnings"].append(f"TableHelper skipped: {type(th_ex).__name__}: {th_ex}")
 
             eff_text_model = job.text_model or self.default_text_model
             eff_qwen_mmproj = job.qwen_mmproj or self.qwen_mmproj
@@ -3175,113 +3221,6 @@ class ManagerAgent:
                         cur_audit = payload.get("audit") or cur_audit
                     except Exception as s2_ex:
                         trace["agentWarnings"].append(f"Round3 AI CrossCheck note: {type(s2_ex).__name__}: {s2_ex}")
-
-                # v2.10.51: PRIORITY-2 AUTOMATIC FULL-WEIGHT FALLBACK (Existing Full-Weight Process Preserved!)
-                # When Priority-1 Fast Co-Resident Tier ran (ocr_fast + GLM-OCR Q4 + Qwen3-VL-2B) and ANY
-                # math/row/GSTIN/date/QR/Round-3 issue remains, automatically escalate to Priority-2 existing
-                # full-weight models (GLM-OCR Q8_0 + Qwen3-VL-4B) to guarantee maximum accuracy!
-                _used_fast_tier = bool(
-                    pkt.get("fast_tier_used")
-                    or self._fast_tier_available(_remote_qwen_cfg, role="qwen")
-                )
-                cur_audit = payload.get("audit") or cur_audit
-                _two_p1 = cur_audit.get("two_stage_verification") or {}
-                _p1_needs_full_fallback = bool(
-                    _used_fast_tier
-                    and job.mode in ("auto", "hybrid")
-                    and (
-                        not cur_audit.get("fully_balanced")
-                        or bool(cur_audit.get("blocking_issues"))
-                        or int(cur_audit.get("row_count") or 0) == 0
-                        or bool(cur_audit.get("bad_rows"))
-                        or not cur_audit.get("seller_gstin_valid")
-                        or bool(cur_audit.get("missing_invoice_date"))
-                        or bool(cur_audit.get("qr_item_count_mismatch"))
-                        or (_two_p1.get("stage2AiCrossChecked") and _two_p1.get("agreed") is False)
-                        or bool(_two_p1.get("suspectFieldsRemaining"))
-                    )
-                )
-                if _p1_needs_full_fallback:
-                    if isinstance(trace, dict):
-                        trace["fullWeightFallbackTriggered"] = True
-                    # Priority-2A: Full-weight GLM-OCR Q8_0 table recovery if table/math/rows still imperfect
-                    _p2_table_bad = bool(
-                        not cur_audit.get("fully_balanced")
-                        or int(cur_audit.get("row_count") or 0) == 0
-                        or bool(cur_audit.get("bad_rows"))
-                        or not cur_audit.get("taxable_match")
-                        or not cur_audit.get("tax_match")
-                        or bool(cur_audit.get("qr_item_count_mismatch"))
-                    )
-                    if _p2_table_bad and _ho_th_allowed:
-                        try:
-                            p2_th = self._run_table_helper_or_remote(
-                                log_dir,
-                                lambda srv_th: apply_table_helper_to_worker_payload(
-                                    payload,
-                                    llama_server=self.llama_server,
-                                    work_dir=work_dir,
-                                    client_gstin=job.client_gstin,
-                                    direction=job.direction,
-                                    memory_db=str(job.memory_db or ""),
-                                    threads=self.threads,
-                                    cache_dir=self.cache_dir,
-                                    server_session=srv_th,
-                                    table_crop_boxes=doc_idx.get("tableCropBoxes"),
-                                    word_boxes_by_page=doc_idx.get("wordBoxesByPage"),
-                                    orientation_by_page=doc_idx.get("orientationByPage"),
-                                ),
-                                force_full_weight=True,
-                            )
-                            if isinstance(p2_th, dict) and p2_th.get("improved"):
-                                ctx.raw_ocr_text = str(payload.get("rawOcrText") or ctx.raw_ocr_text)
-                                cur_audit = payload.get("audit") or cur_audit
-                                if isinstance(trace, dict):
-                                    trace["fullWeightGlmImproved"] = True
-                        except Exception as p2_th_ex:
-                            trace["agentWarnings"].append(f"Priority-2 Full-Weight GLM note: {type(p2_th_ex).__name__}: {p2_th_ex}")
-
-                    # Priority-2B: Full-weight Qwen3-VL-4B targeted region repair + cross-verification
-                    cur_audit = payload.get("audit") or cur_audit
-                    _p2_hdr_img = ""
-                    _ori0_p2 = _page_prep_orients[0] if _page_prep_orients else 0
-                    if _ori0_p2 == 0 and pkt.get("raw_pages") and Path(str(pkt["raw_pages"][0])).is_file():
-                        _p2_hdr_img = str(pkt["raw_pages"][0])
-                    elif pkt.get("p2_paths") and Path(str(pkt["p2_paths"][0])).is_file():
-                        _p2_hdr_img = str(pkt["p2_paths"][0])
-                    try:
-                        # Clear P1 cross-check flag so full-weight Qwen3-VL-4B performs a fresh authoritative pass
-                        if isinstance(cur_audit.get("two_stage_verification"), dict):
-                            cur_audit["two_stage_verification"]["stage2AiCrossChecked"] = False
-                        self._run_text_or_remote(
-                            eff_text_model or self.lighton_model,
-                            log_dir,
-                            lambda srv_p2: apply_two_stage_cross_verify_to_worker_payload(
-                                payload,
-                                llama_server=self.llama_server,
-                                text_model=eff_text_model or self.lighton_model,
-                                work_dir=work_dir,
-                                client_gstin=job.client_gstin,
-                                direction=job.direction,
-                                memory_db=str(job.memory_db or ""),
-                                threads=self.threads,
-                                server_session=srv_p2,
-                                mmproj_path=eff_qwen_mmproj,
-                                header_image_path=_p2_hdr_img,
-                            ),
-                            mmproj_path=eff_qwen_mmproj,
-                            force_full_weight=True,
-                        )
-                        cur_audit = payload.get("audit") or cur_audit
-                        if isinstance(trace, dict):
-                            trace["fullWeightQwenRan"] = True
-                    except Exception as p2_q_ex:
-                        trace["agentWarnings"].append(f"Priority-2 Full-Weight Qwen note: {type(p2_q_ex).__name__}: {p2_q_ex}")
-                    payload["gpuTierUsed"] = "fast_coresident+full_weight_fallback"
-                elif _used_fast_tier:
-                    payload["gpuTierUsed"] = "fast_coresident"
-                else:
-                    payload["gpuTierUsed"] = "full_weight"
 
             # v2.10.46: Execute unified 3-Round Verification Route (R1 Output/Format/Table -> R2 Auditor -> R3 AI Cross-Check)
             try:
