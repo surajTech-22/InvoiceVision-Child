@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.53")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.54")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4679,7 +4679,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.53")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.54")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4836,7 +4836,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.53")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.54")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5296,7 +5296,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.53")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.54")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5419,7 +5419,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.53")
+                self.assertEqual(health["workerVersion"], "2.10.54")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5620,7 +5620,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.53")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.54")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -5670,7 +5670,9 @@ Net Amount Payable 7515.00"""
             ocr_cmd, _ = sup._role_cmd("ocr", 55601)
             self.assertEqual(ocr_cmd[ocr_cmd.index("-np") + 1], "2")
             self.assertEqual(ocr_cmd[ocr_cmd.index("-c") + 1], "14336")
-            self.assertEqual(ocr_cmd[ocr_cmd.index("--repeat-penalty") + 1], "1.0")
+            self.assertEqual(ocr_cmd[ocr_cmd.index("--repeat-penalty") + 1], "1.03")
+            self.assertIn("--repeat-last-n", ocr_cmd)
+            self.assertEqual(ocr_cmd[ocr_cmd.index("--repeat-last-n") + 1], "128")
             self.assertIn("-fa", ocr_cmd)
             self.assertIn("q8_0", ocr_cmd)
 
@@ -8978,6 +8980,83 @@ Invoice NO: E87029
             for t in (t1, t2, t3):
                 t.join(timeout=3.0)
             self.assertEqual(order_q, ["q1", "q2", "o1"], f"max_qwen_streak=4 must batch queued Qwen calls before swapping: {order_q}")
+
+    def test_v21054_table_only_pvl_gate_and_clean_footer_loop_glm_skip(self) -> None:
+        """v2.10.54: Header-only missing invoiceNumber must NOT classify as table disagreement for PaddleOCR-VL,
+        and benign dangling footer <table> on an already-balanced bill skips GLM-OCR cleanly."""
+        # 1. Header-only missing invoiceNumber -> table=False (blocks unnecessary PaddleOCR-VL swap)
+        hdr_only_aud = {
+            "fully_balanced": False,
+            "row_count": 2,
+            "bad_rows": [],
+            "taxable_match": True,
+            "tax_match": True,
+            "grand_balanced": True,
+            "slab_match": True,
+            "words_match": True,
+            "seller_gstin_valid": True,
+            "buyer_gstin_valid": True,
+            "blocking_issues": ["Invoice number is missing."],
+        }
+        reg = hybrid_merger.classify_disagreement_regions(hdr_only_aud, {"invoiceNumber": "", "invoiceTotal": 1105.0}, "<table><tr><td>1</td></tr></table>")
+        self.assertTrue(reg["header"])
+        self.assertFalse(reg["table"])
+
+        # 2. Dangling trailing footer <table> on an already-balanced bill closes cleanly & skips GLM-OCR
+        from unittest import mock
+        from PIL import Image
+        dangling_footer_html = (
+            "TAX INVOICE\nMETRO\nGSTIN: 29AACCM4684P1ZN\n"
+            "Document Number: 29M3100002640701\nDate: 13/08/2026\nBuyer GSTIN: 29ABZPB5530G1ZE\n"
+            "<table><thead><tr><th>Sr</th><th>HSN</th><th>Item</th><th>Qty</th><th>Rate</th><th>Taxable</th><th>GST%</th><th>Total</th></tr></thead>"
+            "<tbody><tr><td>1</td><td>34011190</td><td>Soap</td><td>1</td><td>100.00</td><td>100.00</td><td>5</td><td>105.00</td></tr></tbody></table>\n"
+            "CGST: 2.50\nSGST: 2.50\nGrand Total: 105.00\n<table><tr><td>Terms"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            img_p = Path(td) / "p1.png"
+            Image.new("RGB", (400, 500), (255, 255, 255)).save(img_p)
+            mgr = batch_manager.ManagerAgent(
+                llama_server=Path(td) / "llama-server.exe",
+                lighton_model=Path(td) / "lighton.gguf",
+                lighton_mmproj=Path(td) / "mmproj.gguf",
+                paddlex_cache=Path(td) / "pdx",
+                cache_dir=Path(td) / "cache",
+            )
+            try:
+                job = batch_manager.BatchJob(
+                    invoice_id="metro_dangling_footer",
+                    input_paths=[img_p],
+                    output_path=Path(td) / "out.json",
+                    work_dir=Path(td) / "work",
+                    client_gstin="29ABZPB5530G1ZE",
+                    direction="Purchase",
+                    mode="auto",
+                )
+                pkt = {
+                    "job": job,
+                    "p2_paths": [img_p],
+                    "page_shas": ["msha1"],
+                    "page_texts": [dangling_footer_html],
+                    "combined_ocr": dangling_footer_html,
+                    "ocr_truncated": True,
+                    "finish_reasons": ["repetition_loop"],
+                    "has_cached_override": False,
+                    "qr_info": {},
+                    "document_index": {},
+                }
+                while not mgr._q_dispatch.empty():
+                    mgr._q_dispatch.get_nowait()
+                with mock.patch.object(
+                    batch_manager,
+                    "get_remote_gpu_config",
+                    return_value={"url": "http://127.0.0.1:8081", "apiKey": "", "health": {"tableHelperReady": True}},
+                ), mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages") as mock_glm:
+                    mgr._table_one_job(pkt)
+                self.assertFalse(mock_glm.called, "GLM-OCR must skip when dangling footer tag closes cleanly onto a 100%-balanced bill")
+                self.assertFalse(pkt["ocr_truncated"])
+                self.assertEqual(pkt["finish_reasons"], ["footer_loop_already_balanced"])
+            finally:
+                mgr.shutdown()
 
 
 if __name__ == "__main__":

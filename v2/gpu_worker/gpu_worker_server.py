@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.53"
+WORKER_VERSION = "2.10.54"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()
@@ -859,9 +859,10 @@ class SingleSlotGpuSupervisor:
             mmproj = Path(self.args.lighton_mmproj)
             slots = max(1, int(self.ocr_parallel_slots))
             ctx_val = self._resolve_ocr_ctx(slots, coresident=coresident)
-            # v2.10.46: Never penalize repeated HTML table tokens (<td>, 0.00, 9.00, HSNs);
-            # runaway loops are caught safely by the linear O(N) stream repetition detector.
-            rp = "1.0"
+            # v2.10.54: Mild repeat-penalty (1.03 over last 128 tokens) stops LightOnOCR-2-1B from
+            # spinning into 5,200-token length loops (cutting 48s->28s/page) without harming repeated
+            # HTML cells, 0.00/9.00% values, or HSN codes (verified on Amazon 10/10 & Siddaganga EOS).
+            rp = "1.03"
             ngl = str(self.args.ocr_ngl)
         ctx = str(ctx_val)
         if not model.is_file():
@@ -884,6 +885,8 @@ class SingleSlotGpuSupervisor:
         ]
         if role == "qwen":
             cmd.extend(self._resolve_no_mmap_args())
+        if role == "ocr":
+            cmd.extend(["--repeat-last-n", "128"])
         if role in ("ocr", "qwen", "table_helper"):
             cmd.extend(["--cache-reuse", "256"])
         if mmproj.is_file():

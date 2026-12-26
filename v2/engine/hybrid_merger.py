@@ -3544,6 +3544,14 @@ def run_primary_table_analyzer_on_pages(
         crop_dst = prep_dir / f"{Path(p_path).stem}_table_primary.png"
         orient_deg = int((orientation_by_page or {}).get(idx, 0) or 0)
         exact_box = (table_crop_boxes or {}).get(idx)
+        orig_pg = orig_pages[idx]
+        # v2.10.54: On multi-page bills, skip GLM-OCR on pure non-item tail/summary pages that have
+        # no RapidOCR item table box and only footer/tax-summary HTML tables (saves 30-40s/page!).
+        if len(p2_paths) > 1 and exact_box is None and base_rows > 0:
+            pg_tbls = re.findall(r"<table\b[^>]*>.*?</table>", orig_pg, flags=re.IGNORECASE | re.DOTALL)
+            if pg_tbls and all(_is_footer_or_summary_table(t) for t in pg_tbls) and orig_pg.lower().count("<table") == orig_pg.lower().count("</table>"):
+                reports.append({"pageIndex": idx, "status": "skipped_summary_only_page"})
+                continue
         if exact_box is not None:
             tbl_img = _crop_exact_table_box(Path(p_path), crop_dst, exact_box, orientation_deg=orient_deg)
         else:
@@ -3560,7 +3568,6 @@ def run_primary_table_analyzer_on_pages(
             reports.append({"pageIndex": idx, "status": "empty_glm"})
             continue
 
-        orig_pg = orig_pages[idx]
         repaired_txt, rep_meta = verify_and_repair_table_html(
             helper_txt,
             full_page_ocr_text=orig_pg,

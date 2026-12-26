@@ -2065,10 +2065,15 @@ class ManagerAgent:
                         return
                     try:
                         qr_info_pre = pkt.get("qr_info") or {}
+                        # v2.10.54: Evaluate balanced check with any dangling trailing footer table tag
+                        # closed so a benign footer repetition_loop (e.g. Metro-2p) after all item rows
+                        # extracted cleanly doesn't force a wasted 42s GLM-OCR re-scan!
+                        closed_pages_pre = [self._close_dangling_html_tables(pt or "") for pt in page_texts]
+                        eval_str_pre = "\n\n<!-- PAGE BREAK -->\n\n".join(closed_pages_pre) if _has_unclosed_tbl else combined_str
                         # v2.10.51/52: Keep supplier memory active during Stage-3 pre-check even on deep reruns
                         # (deep rerun should refresh OCR pixels, not discard learned supplier rules).
                         pre_canon = parse_document_text_to_canonical(
-                            combined_str,
+                            eval_str_pre,
                             qr_einvoice=qr_info_pre.get("einvoice"),
                             known_client_gstin=job.client_gstin,
                             direction_hint=job.direction,
@@ -2078,26 +2083,26 @@ class ManagerAgent:
                         )
                         pre_audit = (pre_canon or {}).get("_audit") or audit_invoice_math(
                             pre_canon or {},
-                            raw_text=combined_str,
+                            raw_text=eval_str_pre,
                             qr_einvoice=qr_info_pre.get("einvoice"),
                             known_client_gstin=job.client_gstin,
                             direction_hint=job.direction,
                             known_client_name=job.client_name,
                             qr_upi_meta=qr_info_pre.get("upi_meta"),
                         )
-                        if (
-                            isinstance(pre_canon, dict)
-                            and (not pre_audit.get("fully_balanced") or pre_audit.get("missing_invoice_date"))
-                            and job.memory_db
-                            and Path(str(job.memory_db)).is_file()
-                        ):
+                        if isinstance(pre_canon, dict) and (not pre_audit.get("fully_balanced") or pre_audit.get("missing_invoice_date")):
                             try:
-                                mem_meta_pre = apply_supplier_memory(pre_canon, str(job.memory_db), client_gstin=job.client_gstin)
-                                solved_upi = resolve_upi_remaining_tax_gap(pre_canon, qr_upi_meta=qr_info_pre.get("upi_meta"))
-                                if mem_meta_pre.get("appliedRules") or solved_upi:
+                                _m_chg_pre = False
+                                if job.memory_db and Path(str(job.memory_db)).is_file():
+                                    if apply_supplier_memory(pre_canon, str(job.memory_db), client_gstin=job.client_gstin).get("appliedRules"):
+                                        _m_chg_pre = True
+                                if qr_info_pre.get("upi_meta"):
+                                    if resolve_upi_remaining_tax_gap(pre_canon, qr_upi_meta=qr_info_pre.get("upi_meta")):
+                                        _m_chg_pre = True
+                                if _m_chg_pre:
                                     pre_audit = audit_invoice_math(
                                         pre_canon,
-                                        raw_text=combined_str,
+                                        raw_text=eval_str_pre,
                                         qr_einvoice=qr_info_pre.get("einvoice"),
                                         known_client_gstin=job.client_gstin,
                                         direction_hint=job.direction,
@@ -2107,8 +2112,7 @@ class ManagerAgent:
                             except Exception:
                                 pass
                         _pre_clean_balanced = bool(
-                            not _has_unclosed_tbl
-                            and pre_audit.get("fully_balanced")
+                            pre_audit.get("fully_balanced")
                             and int(pre_audit.get("row_count") or 0) > 0
                             and pre_audit.get("taxable_match")
                             and pre_audit.get("tax_match")
@@ -2124,9 +2128,12 @@ class ManagerAgent:
                             "audit": pre_audit or {},
                             "renderedPageImages": [str(p) for p in p2_paths],
                         })
-                        if _pre_clean_balanced and _had_trunc_or_loop:
-                            # Footer-only repetition loop after all item tables closed & math balanced 100%:
-                            # clear benign truncation flags so Stage 4 skips redundant 30s bottom-band re-OCR too!
+                        if _pre_clean_balanced and (_had_trunc_or_loop or _has_unclosed_tbl):
+                            # Footer-only repetition loop after all item tables & totals balanced 100%:
+                            # close any dangling footer tag and clear truncation flags so GLM & Stage-4 skip cleanly!
+                            if _has_unclosed_tbl:
+                                pkt["page_texts"] = closed_pages_pre
+                                pkt["combined_ocr"] = eval_str_pre
                             pkt["ocr_truncated"] = False
                             pkt["finish_reasons"] = [
                                 "footer_loop_already_balanced"
@@ -3061,16 +3068,18 @@ class ManagerAgent:
                     trace["agentWarnings"].append(f"TableHelper skipped: {type(th_ex).__name__}: {th_ex}")
 
             # Last-resort table cross-check: PaddleOCR-VL-1.6-GGUF (bank_ocr role) fires ONLY if BOTH
-            # LightOnOCR-2-1B AND GLM-OCR-Q8_0 STILL left the bill unbalanced (or QR ItemCnt proved rows missing)!
-            # v2.10.53: NEVER trigger a slow Bank-OCR VRAM swap on an ALREADY 100%-balanced invoice!
+            # LightOnOCR-2-1B AND GLM-OCR-Q8_0 STILL left an actual TABLE discrepancy (or 0 rows / QR ItemCnt mismatch)!
+            # v2.10.54: Strictly gated on table disagreement so header-only issues (e.g. missing invoiceNumber
+            # or footer round-off) NEVER trigger a 25-75s Bank-OCR VRAM swap before Qwen heals them in 3s!
+            _pvl_reg = classify_disagreement_regions(cur_audit, payload.get("canonical"), str(ctx.raw_ocr_text or ""))
             _need_paddle_vl = (
                 not separate_detected
                 and job.mode in ("auto", "hybrid")
                 and not is_partial_continuation_payload(payload)
                 and (
-                    not cur_audit.get("fully_balanced")
-                    or int(cur_audit.get("row_count") or 0) == 0
+                    int(cur_audit.get("row_count") or 0) == 0
                     or bool(cur_audit.get("qr_item_count_mismatch"))
+                    or (not cur_audit.get("fully_balanced") and bool(_pvl_reg.get("table")))
                 )
             )
             if _need_paddle_vl:
