@@ -546,22 +546,68 @@ def classify_and_extract_tables(raw_text: str) -> List[Dict[str, Any]]:
         if not tr_list:
             continue
         parsed_rows: List[List[str]] = []
+        parsed_spans: List[int] = []
+        parsed_is_th: List[bool] = []
+        parsed_has_span_hdr: List[bool] = []
         for tr in tr_list:
-            cells = [_strip_html(c) for _, c in re.findall(r"<(t[hd])\b[^>]*>(.*?)</\1>", tr, flags=re.IGNORECASE | re.DOTALL)]
-            if any(cells):
-                parsed_rows.append(cells)
+            row_cells: List[str] = []
+            row_span_sum = 0
+            th_cnt = 0
+            tot_cnt = 0
+            has_multi_span = False
+            for tag_n, attrs, c_inner in re.findall(r"<(t[hd])\b([^>]*)>(.*?)</\1>", tr, flags=re.IGNORECASE | re.DOTALL):
+                tot_cnt += 1
+                if tag_n.lower() == "th":
+                    th_cnt += 1
+                m_cs = re.search(r'\bcolspan\s*=\s*["\']?(\d+)', attrs or "", re.IGNORECASE)
+                m_rs = re.search(r'\browspan\s*=\s*["\']?(\d+)', attrs or "", re.IGNORECASE)
+                cs_val = max(1, min(20, int(m_cs.group(1)))) if m_cs else 1
+                rs_val = max(1, min(10, int(m_rs.group(1)))) if m_rs else 1
+                if cs_val > 1 or rs_val > 1:
+                    has_multi_span = True
+                row_span_sum += cs_val
+                row_cells.append(_strip_html(c_inner))
+            if any(row_cells):
+                parsed_rows.append(row_cells)
+                parsed_spans.append(row_span_sum)
+                parsed_is_th.append(tot_cnt > 0 and th_cnt == tot_cnt)
+                parsed_has_span_hdr.append(has_multi_span)
         if len(parsed_rows) < 2:
             continue
 
-        hdr_cells = parsed_rows[0]
+        hdr_idx = 0
         # Skip single-column wrapper header if row 1 is the actual column header
-        if len(hdr_cells) <= 2 and len(parsed_rows) >= 3 and len(parsed_rows[1]) >= 4:
-            hdr_cells = parsed_rows[1]
-            body_rows = parsed_rows[2:]
-        else:
-            body_rows = parsed_rows[1:]
+        if len(parsed_rows[0]) <= 2 and parsed_spans[0] <= 2 and len(parsed_rows) >= 3 and parsed_spans[1] >= 4:
+            hdr_idx = 1
 
-        col_count = len(hdr_cells)
+        hdr_cells = parsed_rows[hdr_idx]
+        col_count = parsed_spans[hdr_idx]
+        body_start = hdr_idx + 1
+        # Skip secondary sub-header row(s) belonging to a colspan/rowspan multi-row header
+        # (e.g. GST tax summary row 2: "Rate (%) | Amt (Rs.) | Rate (%) | Amt (Rs.) ...")
+        while body_start < len(parsed_rows):
+            sub_r = parsed_rows[body_start]
+            sub_low = " ".join(c.lower() for c in sub_r)
+            is_sub_hdr = bool(
+                parsed_is_th[body_start]
+                or (
+                    parsed_has_span_hdr[hdr_idx]
+                    and body_start == hdr_idx + 1
+                    and any(k in sub_low for k in ("rate (%)", "rate(%)", "amt (rs", "amount", "cgst", "sgst", "igst"))
+                    and not any(re.search(r"\d+\.\d{2}", c) for c in sub_r)
+                )
+            )
+            if is_sub_hdr:
+                col_count = max(col_count, parsed_spans[body_start])
+                body_start += 1
+            else:
+                break
+
+        body_rows = parsed_rows[body_start:]
+        body_spans = parsed_spans[body_start:]
+        if not body_rows:
+            continue
+
         hdr_blob = " ".join(h.lower() for h in hdr_cells)
         body_blob = " ".join(" ".join(r).lower() for r in body_rows[:6])
         col_map = {str(i): _semantic_col_role(h) for i, h in enumerate(hdr_cells)}
@@ -606,8 +652,17 @@ def classify_and_extract_tables(raw_text: str) -> List[Dict[str, Any]]:
             or (len(r) > 1 and re.match(r"^\s*(?:sub\s*)?total\b", r[1], re.IGNORECASE))
             for r in body_rows[-3:]
         )
-        # Count shifted rows (rows whose cell count differs from header count)
-        shifted_rows = sum(1 for r in body_rows if len(r) != col_count and not any(re.match(r"^\s*total\b", c, re.I) for c in r[:2]))
+        # Count shifted rows (rows whose logical cell span differs from header logical column count),
+        # ignoring Total/Summary footer rows and non-numeric letterhead/contact notice rows.
+        shifted_rows = 0
+        for r_cells, r_span in zip(body_rows, body_spans):
+            if r_span == col_count:
+                continue
+            if any(re.match(r"^\s*(?:sub\s*|grand\s*)?total\b|net\s*payable|round\s*off", c, re.I) for c in r_cells[:2]):
+                continue
+            if not any(re.search(r"\d", c) for c in r_cells[1:]):
+                continue
+            shifted_rows += 1
         sig_raw = "|".join(re.sub(r"[^a-z0-9%]+", "", h.lower()) for h in hdr_cells)
         sig_hash = hashlib.sha1(sig_raw.encode("utf-8")).hexdigest()[:12]
 
@@ -962,7 +1017,7 @@ def _check_field_against_format(
         irn_s = str(val or "").strip()
         if irn_s and not re.fullmatch(r"[0-9a-fA-F]{64}", irn_s):
             status = "SUSPECT"
-            note = "IRN is not 64 hex characters"
+            note = f"IRN has {len(irn_s)}/64 hex characters (check folded/missing character)"
 
     if rule and status == "PASS" and rule.get("hit_count", 0) >= 2:
         source = "OCR+MEMORY"

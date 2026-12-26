@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.47")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.48")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4675,7 +4675,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.47")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.48")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4832,7 +4832,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.47")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.48")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5292,7 +5292,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.47")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.48")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5415,7 +5415,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.47")
+                self.assertEqual(health["workerVersion"], "2.10.48")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5616,7 +5616,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.47")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.48")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -8458,6 +8458,173 @@ Invoice NO: E87029
             )
             self.assertEqual(xv["canonical"]["invoiceNumber"], "ABTMK-26-I019506")
             self.assertEqual(xv["canonical"]["irn"], "ea4e77bac28f9bc03b0c1b569bce9abd42abd3ed3b31148b7c091eefe1a54feb")
+
+    def test_v21048_colspan_table_check_balanced_footer_loop_skip_and_creased_irn(self):
+        """v2.10.48: Multi-row colspan GST tax summary must NOT falsely flag shiftedRows/Attention Needed;
+        OCR-dropped 'RN:' prefix & bare 64-char IRN & 63-char creased Visual Header IRN must be captured;
+        benign footer repetition_loop on a 100% math-balanced bill must clear truncation & skip redundant GLM-OCR."""
+        import json
+        import gst_parser
+        import field_table_memory
+        import hybrid_merger
+        import batch_manager
+        from unittest import mock
+
+        # 1. Multi-row colspan="2" / rowspan="2" Metro tax-summary table must report colCount=11, shiftedRowCount=0
+        metro_tax_tbl = """
+        <table border="1" class="dataframe">
+          <thead>
+            <tr>
+              <th rowspan="2">HSN Code/SAC</th>
+              <th rowspan="2">Taxable Value</th>
+              <th colspan="2">CGST</th>
+              <th colspan="2">SGST /UTGST</th>
+              <th colspan="2">IGST</th>
+              <th colspan="2">Cess</th>
+              <th rowspan="2">Total Tax Value (Rs.)</th>
+            </tr>
+            <tr>
+              <th>Rate (%)</th><th>Amt (Rs.)</th>
+              <th>Rate (%)</th><th>Amt (Rs.)</th>
+              <th>Rate (%)</th><th>Amt (Rs.)</th>
+              <th>Rate (%)</th><th>Amt (Rs.)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>34011190</td><td>4638.86</td><td>9.00</td><td>417.52</td><td>9.00</td><td>417.52</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td><td>835.04</td></tr>
+            <tr><td>19053100</td><td>1611.98</td><td>9.00</td><td>145.08</td><td>9.00</td><td>145.08</td><td>0.00</td><td>0.00</td><td>0.00</td><td>0.00</td><td>290.16</td></tr>
+            <tr><td>Total</td><td>6250.84</td><td></td><td>562.60</td><td></td><td>562.60</td><td></td><td>0.00</td><td></td><td>0.00</td><td>1125.20</td></tr>
+          </tbody>
+        </table>
+        """
+        tbls = field_table_memory.classify_and_extract_tables(metro_tax_tbl)
+        self.assertEqual(len(tbls), 1)
+        self.assertEqual(tbls[0]["tableRole"], "tax_slab_summary")
+        self.assertEqual(tbls[0]["colCount"], 11)
+        self.assertEqual(tbls[0]["shiftedRowCount"], 0)
+        chk = field_table_memory.cross_check_tables_against_memory(
+            metro_tax_tbl, {"seller": {"gstin": "29AACCM4684P1ZN"}, "rows": [{"hsn": "34011190"}]}, ""
+        )
+        self.assertEqual(chk["shiftedTables"], [])
+        self.assertFalse(chk["needsMultiModelRecovery"])
+
+        # 2. OCR-dropped leading 'I' ("RN:") and bare 64-char hex IRN extraction
+        rn_txt = "**Document Number:** 29M3100002640701\n**Date:** 13/08/2026\n**RN:** 437ec6e0a3dae2c0a91086257ca943b0b836e9a41e2e1b4162b1459e2d0440c\n"
+        det_rn = gst_parser.extract_einvoice_details(rn_txt)
+        self.assertEqual(det_rn["irn"], "437ec6e0a3dae2c0a91086257ca943b0b836e9a41e2e1b4162b1459e2d0440c")
+
+        bare_irn = "ea4e77bac28f9bc03b0c1b569bce9abd42abd3ed3b31148b7c091eefe1a54feb"
+        det_bare = gst_parser.extract_einvoice_details(f"TAX INVOICE\nGSTIN: 29AAFCA9197E1Z9\n{bare_irn}\nTotal: 100.00")
+        self.assertEqual(det_bare["irn"], bare_irn)
+
+        # Ordinary 'RN' without colon or hex must NOT false-match
+        det_no = gst_parser.extract_einvoice_details("Address: RN Road, Tumkur 572101")
+        self.assertEqual(det_no["irn"], "")
+
+        # 3. Round-3 Visual Header retains 63-char creased IRN when OCR missed it completely
+        with tempfile.TemporaryDirectory() as td:
+            img_p = Path(td) / "hdr.png"
+            from PIL import Image
+            Image.new("RGB", (400, 400), (245, 245, 245)).save(img_p)
+
+            class _FakeCreaseSrv:
+                base_url = "http://fake:8081"
+                def is_alive(self):
+                    return True
+                def chat_image(self, data_url, prompt, **kw):
+                    return json.dumps({
+                        "sellerName": "Metro",
+                        "sellerGstin": "29AACCM4684P1ZN",
+                        "buyerName": "Balaji Trading Co",
+                        "buyerGstin": "29ABZPB5530G1ZE",
+                        "invoiceNumber": "29M3100002640701",
+                        "invoiceDate": "2026-08-13",
+                        "invoiceTotal": 105.0,
+                        "irn": "437ec6e0a3dae2c0a91086257ca943b0b836e9a41e2e1b4162b1459e2d0440c",
+                        "ackNo": "",
+                        "ackDate": "",
+                        "stage3Accurate": True,
+                        "issueNotes": "",
+                    })
+
+            xv = hybrid_merger.cross_verify_with_text_ai(
+                llama_server=Path("llama-server"),
+                text_model=Path("Qwen3VL-4B-Instruct-Q4_K_M.gguf"),
+                raw_html="Metro GSTIN 29AACCM4684P1ZN\nDoc No 29M3100002640701\nDate 13/08/2026\nTotal 105.00",
+                canonical={
+                    "seller": {"name": "Metro", "gstin": "29AACCM4684P1ZN"},
+                    "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+                    "invoiceNumber": "29M3100002640701",
+                    "invoiceDate": "2026-08-13",
+                    "invoiceTotal": 105.0,
+                    "taxableTotal": 100.0,
+                    "cgstTotal": 2.5,
+                    "sgstTotal": 2.5,
+                    "rows": [{"taxable": 100.0, "gstRate": 5.0, "cgst": 2.5, "sgst": 2.5, "lineTotal": 105.0}],
+                },
+                audit={"fully_balanced": True},
+                work_dir=Path(td),
+                client_gstin="29ABZPB5530G1ZE",
+                server_session=_FakeCreaseSrv(),
+                header_image_path=str(img_p),
+            )
+            self.assertEqual(xv["canonical"]["irn"], "437ec6e0a3dae2c0a91086257ca943b0b836e9a41e2e1b4162b1459e2d0440c")
+
+            # 4. Stage 2.5 skips GLM-OCR AND clears benign footer repetition_loop when LightOnOCR already balances 100%
+            balanced_html = """
+            # METRO
+            GSTIN: 29AACCM4684P1ZN
+            Document Number: 29M3100002640701
+            Date: 13/08/2026
+            Billed To: BALAJI TRADING CO.
+            Buyer GSTIN: 29ABZPB5530G1ZE
+            <table>
+              <thead><tr><th>Sr.No.</th><th>HSN/SAC</th><th>Item Name</th><th>Qty</th><th>Rate</th><th>Taxable Value</th><th>GST %</th><th>Total</th></tr></thead>
+              <tbody><tr><td>1</td><td>34011190</td><td>Soap</td><td>1</td><td>100.00</td><td>100.00</td><td>5</td><td>105.00</td></tr></tbody>
+            </table>
+            CGST: 2.50
+            SGST: 2.50
+            Grand Total: 105.00
+            """
+            mgr = batch_manager.ManagerAgent(
+                llama_server=Path(td) / "llama-server.exe",
+                lighton_model=Path(td) / "lighton.gguf",
+                lighton_mmproj=Path(td) / "lighton_mmproj.gguf",
+                paddlex_cache=Path(td) / "pdx",
+                text_model=Path(td) / "qwen.gguf",
+                cache_dir=Path(td) / "cache",
+            )
+            try:
+                job = batch_manager.BatchJob(
+                    invoice_id="bal_footer_loop",
+                    input_paths=[img_p],
+                    output_path=Path(td) / "out.json",
+                    work_dir=Path(td) / "work",
+                    client_gstin="29ABZPB5530G1ZE",
+                    direction="Purchase",
+                    mode="auto",
+                )
+                pkt = {
+                    "job": job,
+                    "p2_paths": [img_p],
+                    "page_shas": ["balsha1"],
+                    "page_texts": [balanced_html],
+                    "combined_ocr": balanced_html,
+                    "ocr_truncated": True,
+                    "finish_reasons": ["repetition_loop"],
+                    "has_cached_override": False,
+                    "qr_info": {},
+                    "document_index": {},
+                }
+                while not mgr._q_dispatch.empty():
+                    mgr._q_dispatch.get_nowait()
+                with mock.patch.object(batch_manager, "run_primary_table_analyzer_on_pages") as mock_glm:
+                    mgr._table_one_job(pkt)
+                self.assertFalse(mock_glm.called, "GLM-OCR must be skipped when LightOnOCR already balanced 100% despite footer repetition_loop")
+                self.assertFalse(pkt["ocr_truncated"], "Benign footer repetition_loop truncation flag must be cleared once balanced")
+                self.assertEqual(pkt["finish_reasons"], ["footer_loop_already_balanced"])
+            finally:
+                mgr.shutdown()
             self.assertEqual(xv["twoStageVerification"]["stage2Method"], "visual_header_crop_crosscheck")
 
 

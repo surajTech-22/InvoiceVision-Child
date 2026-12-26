@@ -3135,8 +3135,10 @@ def extract_einvoice_details(raw_text: str, qr_einvoice: Optional[Dict[str, Any]
     clean_txt = re.sub(r"\s+", " ", clean_txt)
 
     if not irn and clean_txt:
+        # Match standard "IRN:", "Invoice Ref No:" as well as OCR-dropped leading "I" ("RN:", "1RN:", "|RN:")
+        # (requiring explicit colon/dash when the leading I was dropped so ordinary words never false-match).
         irn_prefix_re = re.compile(
-            r"\b(?:IRN(?:\s*No\.?)?|Invoice\s*Ref(?:erence)?\s*No\.?)\s*[:\-]?\s*",
+            r"\b(?:IRN(?:\s*No\.?)?|Invoice\s*Ref(?:erence)?\s*No\.?)\s*[:\-]?\s*|\b[1l|]?RN(?:\s*No\.?)?\s*[:\-]\s*",
             re.IGNORECASE,
         )
         partial_irn = ""
@@ -3179,8 +3181,15 @@ def extract_einvoice_details(raw_text: str, qr_einvoice: Optional[Dict[str, Any]
             joined_all = "".join(raw_tokens)
             if not partial_irn and 58 <= len(joined_all) <= 65:
                 hex_cnt = sum(1 for ch in joined_all if ch in "0123456789abcdef")
-                if re.search(r"[0-9]", joined_all) and hex_cnt / max(1, len(joined_all)) >= 0.90:
+                if re.search(r"[0-9]", joined_all) and re.search(r"[a-f]", joined_all) and hex_cnt / max(1, len(joined_all)) >= 0.90:
                     partial_irn = joined_all
+        # Safe fallback: standalone 64-char mixed hex SHA-256 IRN in header zone even if OCR dropped the label completely
+        if not irn:
+            for m_bare in re.finditer(r"\b([0-9a-fA-F]{64})\b", clean_txt[:2500]):
+                cand_bare = m_bare.group(1).lower()
+                if re.search(r"[0-9]", cand_bare) and re.search(r"[a-f]", cand_bare):
+                    irn = cand_bare
+                    break
         if not irn and partial_irn:
             irn = partial_irn
 
@@ -6672,7 +6681,17 @@ def normalize_canonical_dict(
 
     einv_norm = extract_einvoice_details(eff_raw_text, qr_einvoice)
     obj_irn = re.sub(r"[^0-9a-fA-F]", "", str(obj.get("irn") or "")).lower()
-    irn_val = obj_irn if re.fullmatch(r"[0-9a-f]{64}", obj_irn) else einv_norm["irn"]
+    norm_irn = str(einv_norm.get("irn") or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{64}", obj_irn):
+        irn_val = obj_irn
+    elif re.fullmatch(r"[0-9a-f]{64}", norm_irn):
+        irn_val = norm_irn
+    elif norm_irn:
+        irn_val = norm_irn
+    elif 58 <= len(obj_irn) <= 65 and re.search(r"[0-9]", obj_irn) and re.search(r"[a-f]", obj_irn):
+        irn_val = obj_irn
+    else:
+        irn_val = ""
     ack_no_val = str(obj.get("ackNo") or "").strip() or einv_norm["ackNo"]
     ack_dt_raw = str(obj.get("ackDate") or "").strip()
     ack_dt_val = normalize_date(ack_dt_raw) if ack_dt_raw else einv_norm["ackDate"]

@@ -1909,12 +1909,13 @@ class ManagerAgent:
                 doc_idx_check = pkt.get("document_index") or {}
                 combined_str = str(pkt.get("combined_ocr") or "\n\n<!-- PAGE BREAK -->\n\n".join(page_texts))
                 has_table_cue = bool(doc_idx_check.get("tableCropBoxes")) or bool(re.search(r"<table\b", combined_str, re.IGNORECASE))
-                if (
-                    os.environ.get("IV_FORCE_PRIMARY_TABLE", "") != "1"
-                    and not pkt.get("ocr_truncated")
-                    and not any("repetition_loop" in str(fr).lower() for fr in (pkt.get("finish_reasons") or []))
-                ):
-                    if not has_table_cue:
+                _had_trunc_or_loop = bool(
+                    pkt.get("ocr_truncated")
+                    or any("repetition_loop" in str(fr).lower() for fr in (pkt.get("finish_reasons") or []))
+                )
+                _has_unclosed_tbl = any(self._has_unclosed_html_table(pt or "") for pt in page_texts)
+                if os.environ.get("IV_FORCE_PRIMARY_TABLE", "") != "1":
+                    if not _had_trunc_or_loop and not has_table_cue:
                         self.tracker.record_child_agent(
                             job.invoice_id,
                             "TABLE_ANALYZER",
@@ -1965,7 +1966,19 @@ class ManagerAgent:
                                     )
                             except Exception:
                                 pass
-                        _pre_partial = is_partial_continuation_payload({
+                        _pre_clean_balanced = bool(
+                            not _has_unclosed_tbl
+                            and pre_audit.get("fully_balanced")
+                            and int(pre_audit.get("row_count") or 0) > 0
+                            and pre_audit.get("taxable_match")
+                            and pre_audit.get("tax_match")
+                            and pre_audit.get("grand_balanced")
+                            and not pre_audit.get("bad_rows")
+                            and pre_audit.get("seller_gstin_valid")
+                            and not pre_audit.get("missing_invoice_date")
+                            and not pre_audit.get("qr_item_count_mismatch")
+                        )
+                        _pre_partial = (not _had_trunc_or_loop) and is_partial_continuation_payload({
                             "rawOcrText": combined_str,
                             "canonical": pre_canon or {},
                             "audit": pre_audit or {},
@@ -1973,23 +1986,24 @@ class ManagerAgent:
                         })
                         _pre_needs_tbl = should_attempt_table_helper(pre_audit, combined_str, pre_canon)
                         if (
-                            (
-                                pre_audit.get("fully_balanced")
-                                and int(pre_audit.get("row_count") or 0) > 0
-                                and pre_audit.get("taxable_match")
-                                and pre_audit.get("tax_match")
-                                and pre_audit.get("grand_balanced")
-                                and not pre_audit.get("bad_rows")
-                                and pre_audit.get("seller_gstin_valid")
-                                and not pre_audit.get("missing_invoice_date")
-                            )
+                            _pre_clean_balanced
                             or _pre_partial
-                            or (not _pre_needs_tbl and int(pre_audit.get("row_count") or 0) > 0)
+                            or (not _had_trunc_or_loop and not _pre_needs_tbl and int(pre_audit.get("row_count") or 0) > 0)
                         ):
+                            if _pre_clean_balanced and _had_trunc_or_loop:
+                                # Footer-only repetition loop after all item tables closed & math balanced 100%:
+                                # clear benign truncation flags so Stage 4 skips redundant 30s bottom-band re-OCR too!
+                                pkt["ocr_truncated"] = False
+                                pkt["finish_reasons"] = [
+                                    "footer_loop_already_balanced"
+                                    if "repetition_loop" in str(fr or "").lower()
+                                    else fr
+                                    for fr in (pkt.get("finish_reasons") or [])
+                                ]
                             _skip_reason = (
                                 "partial_continuation_page"
                                 if _pre_partial
-                                else ("lighton_already_balanced" if pre_audit.get("fully_balanced") else "table_not_disagreeing")
+                                else ("lighton_already_balanced" if _pre_clean_balanced else "table_not_disagreeing")
                             )
                             self.tracker.record_child_agent(
                                 job.invoice_id,
@@ -2843,10 +2857,10 @@ class ManagerAgent:
                 and job.mode in ("auto", "hybrid")
                 and not is_partial_continuation_payload(payload)
                 and (
-                    bool(tbl_mem_chk.get("needsMultiModelRecovery"))
-                    or bool(cur_audit.get("qr_item_count_mismatch"))
-                    or not cur_audit.get("fully_balanced")
+                    not cur_audit.get("fully_balanced")
                     or int(cur_audit.get("row_count") or 0) == 0
+                    or bool(cur_audit.get("qr_item_count_mismatch"))
+                    or bool(tbl_mem_chk.get("missingRequiredSubtables"))
                 )
             )
             if _need_paddle_vl:

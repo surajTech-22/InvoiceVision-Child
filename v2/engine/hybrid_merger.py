@@ -2841,13 +2841,21 @@ def cross_verify_with_text_ai(
             corrections.append(f"invoiceNumber: '{cur_inv_no or '<empty>'}' -> '{ai_inv_no}' (AI cross-check)")
             canon["invoiceNumber"] = ai_inv_no
 
-    # Recover 64-char hex IRN, Ack No, and Ack Date from crisp native header photograph when OCR missed them
+    # Recover 64-char hex IRN (or 58-65 char creased/partial IRN when OCR missed it completely), Ack No, and Ack Date
     if used_visual_header:
         ai_irn_clean = re.sub(r"[^0-9a-fA-F]", "", str(ai_obj.get("irn") or "")).lower()
         cur_irn_clean = re.sub(r"[^0-9a-fA-F]", "", str(canon.get("irn") or "")).lower()
-        if len(ai_irn_clean) == 64 and len(cur_irn_clean) != 64:
+        if len(ai_irn_clean) == 64 and len(cur_irn_clean) != 64 and re.search(r"[0-9]", ai_irn_clean) and re.search(r"[a-f]", ai_irn_clean):
             canon["irn"] = ai_irn_clean
             corrections.append(f"irn: recovered 64-char IRN from Visual Header AI")
+        elif (
+            58 <= len(ai_irn_clean) <= 65
+            and not cur_irn_clean
+            and re.search(r"[0-9]", ai_irn_clean)
+            and re.search(r"[a-f]", ai_irn_clean)
+        ):
+            canon["irn"] = ai_irn_clean
+            corrections.append(f"irn: recovered {len(ai_irn_clean)}/64-char IRN from Visual Header AI (check creased/missing char)")
         ai_ack_clean = re.sub(r"[^0-9]", "", str(ai_obj.get("ackNo") or ""))
         if 10 <= len(ai_ack_clean) <= 20 and not str(canon.get("ackNo") or "").strip():
             canon["ackNo"] = ai_ack_clean
