@@ -1355,7 +1355,43 @@ def audit_invoice_math(
             blocking_issues.append(f"Taxable + Tax - CreditNote - PostTaxDiscount ({post_tax_disc:.2f}) + RoundOff ({expected_grand:.2f}) != Invoice Total ({invoice_total:.2f}).")
         else:
             blocking_issues.append(f"Taxable + Tax - CreditNote + RoundOff ({expected_grand:.2f}) != Invoice Total ({invoice_total:.2f}).")
-    if amount_in_words and amount_in_words > 0 and invoice_total > 0 and abs(amount_in_words - invoice_total) > 1.05:
+    eff_upi_meta = qr_upi_meta if isinstance(qr_upi_meta, dict) else (meta.get("qr_upi_meta") if isinstance(meta.get("qr_upi_meta"), dict) else None)
+    # v2.10.53: When UPI QR or NIC e-Invoice QR explicitly verifies invoiceTotal AND Amount-in-Words
+    # is an exact trailing-digit suffix (e.g. "4167.97" ends "34167.97" because line-wrap dropped "Thirty"),
+    # downgrade to a non-blocking warning instead of blocking a verified invoice!
+    _qr_confirms_total = False
+    if invoice_total > 0:
+        if isinstance(qr_einvoice, dict):
+            try:
+                _qt_v = float(qr_einvoice.get("TotInvVal") or 0.0)
+                if _qt_v > 0 and abs(_qt_v - invoice_total) <= 1.05:
+                    _qr_confirms_total = True
+            except Exception:
+                pass
+        if not _qr_confirms_total and isinstance(eff_upi_meta, dict):
+            try:
+                _ut_v = float(str(eff_upi_meta.get("amount") or "0").replace(",", "") or 0.0)
+                if _ut_v > 0 and abs(_ut_v - invoice_total) <= 1.05:
+                    _qr_confirms_total = True
+            except Exception:
+                pass
+    _words_prefix_truncated = False
+    if (
+        _qr_confirms_total
+        and amount_in_words
+        and 0 < amount_in_words < invoice_total
+        and abs(amount_in_words - invoice_total) > 1.05
+    ):
+        _w_s = f"{amount_in_words:.2f}"
+        _t_s = f"{invoice_total:.2f}"
+        _w_i = str(int(round(amount_in_words)))
+        _t_i = str(int(round(invoice_total)))
+        if (len(_w_i) >= 3 and _t_s.endswith(_w_s)) or (len(_w_i) >= 3 and _t_i.endswith(_w_i) and abs((amount_in_words % 1.0) - (invoice_total % 1.0)) <= 0.02):
+            _words_prefix_truncated = True
+            row_warnings.append(
+                f"Amount-in-Words ({amount_in_words:.2f}) appears prefix-truncated across line-wrap; QR confirms Invoice Total ({invoice_total:.2f})."
+            )
+    if amount_in_words and amount_in_words > 0 and invoice_total > 0 and abs(amount_in_words - invoice_total) > 1.05 and not _words_prefix_truncated:
         blocking_issues.append(f"Printed Amount-in-Words ({amount_in_words:.2f}) mismatches extracted Invoice Total ({invoice_total:.2f}).")
     if printed_total_found is False and invoice_total > 0 and not amount_in_words and not (qr_einvoice and qr_einvoice.get("TotInvVal")):
         blocking_issues.append("Printed grand total was not found directly; total was inferred only.")
@@ -1371,7 +1407,6 @@ def audit_invoice_math(
                 blocking_issues.append(f"e-Invoice QR reports {qcnt} item(s), but only {len(rows)} row(s) were extracted.")
         except Exception:
             pass
-    eff_upi_meta = qr_upi_meta if isinstance(qr_upi_meta, dict) else (meta.get("qr_upi_meta") if isinstance(meta.get("qr_upi_meta"), dict) else None)
     if eff_upi_meta:
         upi_tax = round2(
             float(eff_upi_meta.get("cgst") or 0.0)
@@ -1434,7 +1469,7 @@ def audit_invoice_math(
 
     missing_invoice_date = not bool(str(inv.get("invoiceDate") or "").strip())
     html_complete = not (truncated or (raw_text and (raw_text.lower().count("<table") > raw_text.lower().count("</table>") or raw_text.rstrip().endswith("<"))))
-    words_match = True if not (amount_in_words and amount_in_words > 0 and invoice_total > 0) else abs(amount_in_words - invoice_total) <= 1.05
+    words_match = True if (not (amount_in_words and amount_in_words > 0 and invoice_total > 0) or _words_prefix_truncated) else abs(amount_in_words - invoice_total) <= 1.05
     summary_only_balanced = (
         len(rows) == 0
         and len(slabs) > 0
@@ -1712,7 +1747,7 @@ def _audit_child_totals_words(inv: Dict[str, Any], meta_ctx: Dict[str, Any]) -> 
         else:
             blocking.append(f"Taxable + Tax - CreditNote + RoundOff ({expected_grand:.2f}) != Invoice Total ({inv_tot:.2f}).")
     words_val = float(base.get("amount_in_words") or 0.0)
-    if words_val > 0 and inv_tot > 0 and abs(words_val - inv_tot) > 1.05:
+    if words_val > 0 and inv_tot > 0 and abs(words_val - inv_tot) > 1.05 and not bool(base.get("words_match")):
         blocking.append(f"Printed Amount-in-Words ({words_val:.2f}) mismatches extracted Invoice Total ({inv_tot:.2f}).")
     printed_found = meta_ctx.get("printed_total_found")
     qr_e = meta_ctx.get("qr_einvoice") or {}

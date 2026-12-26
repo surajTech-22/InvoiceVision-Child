@@ -300,9 +300,27 @@ def _guard_indian_ddmm_date(cand_date: str, raw_text: str) -> str:
 
 
 def img_to_data_url(image_path: str) -> str:
-    ext = Path(image_path).suffix.lower().lstrip(".")
+    p = Path(image_path)
+    ext = p.suffix.lower().lstrip(".")
+    raw_bytes = p.read_bytes()
+    # v2.10.53: Convert large lossless PNG payloads (>500 KB, typically 3.5-4.4 MB for 1800px P2 scans)
+    # in-memory to crisp 4:4:4 JPEG (quality=92, ~450-550 KB) -> 7x smaller LAN transfer & faster
+    # stb_image decode in llama-server with zero chroma blur on fine digits/stamps.
+    if ext == "png" and len(raw_bytes) > 512_000:
+        try:
+            import io
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                buf = io.BytesIO()
+                im.convert("RGB").save(buf, format="JPEG", quality=92, subsampling=0)
+                jpg_bytes = buf.getvalue()
+                if 0 < len(jpg_bytes) < len(raw_bytes):
+                    return f"data:image/jpeg;base64,{base64.b64encode(jpg_bytes).decode('ascii')}"
+        except Exception:
+            pass
     mime = "image/png" if ext == "png" else "image/jpeg"
-    b64 = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
     return f"data:{mime};base64,{b64}"
 
 
@@ -1331,6 +1349,11 @@ class LlamaServerSession:
                 continue
             unit = text[n - win:]
             if not unit.strip():
+                continue
+            # v2.10.53: Never false-positive on legitimate empty HTML table cells (e.g. "      <td></td>\n"
+            # is exactly 16 chars and legitimately repeats 10-16x in wide 18-column Amazon/Nandi/Anvi tables;
+            # Rule #2 above already guards runaway empty-cell loops cleanly at 30+ consecutive empty cells).
+            if not re.sub(r"</?(?:t[dh]|tr)\b[^>]*>", "", unit, flags=re.IGNORECASE).strip():
                 continue
             matched = True
             for k in range(2, reps + 1):
@@ -2597,13 +2620,13 @@ def _crop_native_header_data_url(image_path: Optional[str], work_dir: Path) -> s
                 return ""
             crop_h = max(120, int(h * 0.32))
             crop = im_up.crop((0, 0, w, crop_h))
-            if crop.width > 1500:
-                sc = 1500.0 / float(crop.width)
-                crop = crop.resize((1500, max(80, int(crop.height * sc))), Image.Resampling.LANCZOS)
+            if crop.width > 1200:
+                sc = 1200.0 / float(crop.width)
+                crop = crop.resize((1200, max(80, int(crop.height * sc))), Image.Resampling.LANCZOS)
             hdr_dir = work_dir / "header_verify"
             hdr_dir.mkdir(parents=True, exist_ok=True)
             out_p = hdr_dir / f"{p.stem}_hdr32.jpg"
-            crop.save(out_p, format="JPEG", quality=92)
+            crop.save(out_p, format="JPEG", quality=90, subsampling=0)
             return img_to_data_url(str(out_p))
     except Exception:
         return ""
@@ -3204,7 +3227,7 @@ def classify_disagreement_regions(
         or bad_rows
         or not tx_ok
         or not tax_ok
-        or (not grand_ok and not grand_missing_only and words_ok)
+        or (not grand_ok and not grand_missing_only)
     )
 
     footer_needed = bool(
@@ -3312,11 +3335,11 @@ def _preserve_leading_header_rows(target_tbl_html: str, replacement_html: str) -
         item_hits = sum(
             1
             for pat in (
-                r"\b(?:item\s*(?:desc|description|name)|description\s+of\s+goods|product\s+name)\b",
-                r"\b(?:hsn|sac|pcode)\b",
-                r"\b(?:mrp|rate|price)\b",
-                r"\b(?:qty|quantity|pcs|cs)\b",
-                r"\b(?:gross|taxable|net\s*amt)\b",
+                r"\b(?:item\s*(?:desc|description|name)|description\s+of\s+goods|product\s+name|particulars)\b",
+                r"\b(?:hsn|sac|p\s*code|pcode)\b",
+                r"\b(?:mrp|rate|price|upc)\b",
+                r"\b(?:qty|quantity|pcs|c\.?\s*pcs|cs)\b",
+                r"\b(?:gross|taxable|net\s*amt|cgst|sgst|cst|scst)\b",
             )
             if re.search(pat, row_txt)
         )
@@ -3581,6 +3604,44 @@ def run_primary_table_analyzer_on_pages(
     cand_fit = math_fitness(cand_canon)
     cand_rows = len(cand_canon.get("rows") or [])
 
+    # v2.10.53: If LightOnOCR merged the invoice header (GSTIN/Invoice No/Top Tax Summary) into the
+    # same <table> and splicing lost Seller GSTIN or Invoice No, prepend a minimal non-item header
+    # preservation block from orig_pages[0] so GLM-OCR's clean item table never loses header identity!
+    base_sg = str((base_canon.get("seller") or {}).get("gstin") or "").strip()
+    cand_sg = str((cand_canon.get("seller") or {}).get("gstin") or "").strip()
+    base_inv = str(base_canon.get("invoiceNumber") or "").strip()
+    cand_inv = str(cand_canon.get("invoiceNumber") or "").strip()
+    if (is_valid_gstin(base_sg) and not is_valid_gstin(cand_sg)) or (len(base_inv) >= 4 and not cand_inv):
+        orig_trs = list(re.finditer(r"<tr\b[^>]*>.*?</tr>", orig_pages[0], flags=re.IGNORECASE | re.DOTALL))
+        hdr_keep: List[str] = []
+        for m_tr in orig_trs[:14]:
+            tr_txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m_tr.group(0))).strip()
+            if re.search(r"\b(?:hsn|item\s*desc|description\s*of\s*goods|particulars)\b", tr_txt, re.IGNORECASE) and re.search(r"\b(?:taxable|gross|mrp|qty)\b", tr_txt, re.IGNORECASE):
+                break
+            hdr_keep.append(m_tr.group(0).strip())
+        if hdr_keep:
+            cand_pages[0] = "<table><tbody>\n" + "\n".join(hdr_keep) + "\n</tbody></table>\n\n" + cand_pages[0]
+            cand_raw = "\n\n<!-- PAGE BREAK -->\n\n".join(cand_pages)
+            cand_canon = parse_document_text_to_canonical(
+                cand_raw,
+                qr_einvoice=qr_einvoice,
+                known_client_gstin=client_gstin,
+                direction_hint=direction,
+                qr_upi_meta=qr_upi_meta,
+            )
+            cand_audit = audit_invoice_math(
+                cand_canon,
+                raw_text=cand_raw,
+                qr_einvoice=qr_einvoice,
+                known_client_gstin=client_gstin,
+                direction_hint=direction,
+                qr_upi_meta=qr_upi_meta,
+            )
+            cand_fit = math_fitness(cand_canon)
+            cand_rows = len(cand_canon.get("rows") or [])
+            cand_sg = str((cand_canon.get("seller") or {}).get("gstin") or "").strip()
+            cand_inv = str(cand_canon.get("invoiceNumber") or "").strip()
+
     base_bal = bool(base_audit.get("fully_balanced"))
     cand_bal = bool(cand_audit.get("fully_balanced"))
     base_tot = float(base_canon.get("invoiceTotal") or 0.0)
@@ -3588,12 +3649,9 @@ def run_primary_table_analyzer_on_pages(
     base_ro = abs(float(base_canon.get("roundOff") or 0.0))
     cand_ro = abs(float(cand_canon.get("roundOff") or 0.0))
     lost_roundoff_or_total = (base_ro > 0.001 and cand_ro <= 0.001 and cand_tot < base_tot - 0.01) or (base_tot > 0.0 and cand_tot <= 0.0)
-    base_sg = str((base_canon.get("seller") or {}).get("gstin") or "").strip()
-    cand_sg = str((cand_canon.get("seller") or {}).get("gstin") or "").strip()
-    base_inv = str(base_canon.get("invoiceNumber") or "").strip()
-    cand_inv = str(cand_canon.get("invoiceNumber") or "").strip()
     lost_header_identity = (is_valid_gstin(base_sg) and not is_valid_gstin(cand_sg)) or (len(base_inv) >= 4 and not cand_inv)
-    # v2.10.52: NEVER regress a 100%-balanced LightOnOCR bill into an unbalanced or row-dropping GLM table!
+    # v2.10.52/53: NEVER regress a 100%-balanced LightOnOCR bill into an unbalanced or row-dropping GLM table,
+    # while adopting GLM whenever it balances an unbalanced bill, improves fitness, or recovers more rows!
     lost_balance_or_rows = (base_bal and not cand_bal) or (base_bal and cand_rows < base_rows)
     adopt = bool(
         cand_rows > 0
@@ -3604,6 +3662,7 @@ def run_primary_table_analyzer_on_pages(
             (cand_bal and not base_bal)
             or (base_rows == 0 and cand_rows > 0)
             or (cand_fit > base_fit)
+            or (not base_bal and cand_rows > base_rows and cand_fit >= base_fit)
             or (cand_bal and base_bal and cand_rows > base_rows)
         )
     )

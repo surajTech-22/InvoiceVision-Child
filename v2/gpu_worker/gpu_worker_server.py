@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.52"
+WORKER_VERSION = "2.10.53"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()
@@ -625,10 +625,21 @@ class SingleSlotGpuSupervisor:
             parts = [x.strip() for x in first.split(",")]
             if len(parts) == 3:
                 used_mb, free_mb, tot_mb = int(float(parts[0])), int(float(parts[1])), int(float(parts[2]))
+                vram_gb = float(self.machine_specs.get("vramGb") or 0.0)
                 with self.state_lock:
                     self._live_vram_used_mb = used_mb
                     self._live_vram_free_mb = free_mb
                     self._live_vram_total_mb = tot_mb
+                    # v2.10.53: On Optimus 6 GB laptops (e.g. Suraj RTX 3050 where display runs on AMD iGPU
+                    # leaving >=5400 MB free VRAM at idle), LightOnOCR (-np 2, ctx=10240) + GLM-OCR (-np 1, ctx=6144)
+                    # fit together cleanly inside dedicated VRAM (~4.1 GB), eliminating LightOn <-> GLM swaps!
+                    if (
+                        not self.co_residency_enabled
+                        and not self.loaded_slots
+                        and 0.0 < vram_gb <= 6.5
+                        and free_mb >= 5400
+                    ):
+                        self.co_residency_enabled = True
         except Exception:
             pass
 
@@ -837,7 +848,9 @@ class SingleSlotGpuSupervisor:
             slots = 1
             ctx_val = int(self.args.table_helper_ctx)
             vram = float(self.machine_specs.get("vramGb") or 0.0)
-            if coresident or (0.0 < vram <= 6.5):
+            if coresident and (0.0 < vram <= 6.5):
+                ctx_val = min(ctx_val, 6144)
+            elif coresident or (0.0 < vram <= 6.5):
                 ctx_val = min(ctx_val, 8192)
             rp = "1.05"
             ngl = str(self.args.table_helper_ngl)
@@ -871,7 +884,7 @@ class SingleSlotGpuSupervisor:
         ]
         if role == "qwen":
             cmd.extend(self._resolve_no_mmap_args())
-        if role in ("qwen", "table_helper"):
+        if role in ("ocr", "qwen", "table_helper"):
             cmd.extend(["--cache-reuse", "256"])
         if mmproj.is_file():
             cmd.extend(["--mmproj", str(mmproj)])
@@ -1223,6 +1236,7 @@ class _GpuRoleScheduler:
         bank_ocr_parallel: int = 1,
         ocr_parallel: int = 1,
         co_resident_small: bool = True,
+        max_qwen_streak: int = 1,
     ) -> None:
         self._cond = threading.Condition()
         self._active_count = 0
@@ -1240,6 +1254,7 @@ class _GpuRoleScheduler:
         }
         self._group_streak = 0
         self._max_group_streak = max(1, int(max_group_streak))
+        self._max_qwen_streak = max(1, int(max_qwen_streak))
 
     def set_group_concurrency(self, group: str, limit: int) -> None:
         if group not in self._group_concurrency:
@@ -1275,7 +1290,7 @@ class _GpuRoleScheduler:
             # v2.10.33/38: Cap exclusive 'qwen' streak to 1 when faster OCR/table work is waiting so
             # back-to-back Qwen escalations never starve fast LightOnOCR bills.
             if cur == "qwen":
-                streak_cap = 1
+                streak_cap = self._max_qwen_streak
             elif cur in ("bank_ocr", "small") and cur_conc > 1:
                 streak_cap = max(self._max_group_streak, cur_conc * 4)
             else:
@@ -1300,7 +1315,7 @@ class _GpuRoleScheduler:
         max_conc = self._group_concurrency.get(grp, 1)
         other = self._next_other_with_waiters(grp)
         if grp == "qwen":
-            streak_cap = 1
+            streak_cap = self._max_qwen_streak
         elif grp in ("bank_ocr", "small") and max_conc > 1:
             streak_cap = max(self._max_group_streak, max_conc * 4)
         else:
@@ -1610,16 +1625,17 @@ def main() -> int:
     sup = SingleSlotGpuSupervisor(args)
     api_key = str(args.api_key or "").strip()
     stop_ev = threading.Event()
+    sup.cleanup_retired_fast_tier_files()
+    sup.refresh_live_vram()
     scheduler = _GpuRoleScheduler(
         initial_group="small",
         max_group_streak=6,
         bank_ocr_parallel=sup.bank_ocr_parallel_slots,
         ocr_parallel=sup.ocr_parallel_slots,
         co_resident_small=sup.co_residency_enabled,
+        max_qwen_streak=4,
     )
     sup.scheduler = scheduler
-    sup.cleanup_retired_fast_tier_files()
-    sup.refresh_live_vram()
 
     def _idle_reaper() -> None:
         while not stop_ev.wait(5.0):

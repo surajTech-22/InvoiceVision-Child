@@ -1893,6 +1893,9 @@ class ManagerAgent:
                                 qr_upi_meta=_qr_s2.get("upi_meta"),
                             )
                     if not _aud_s2.get("fully_balanced"):
+                        _rcfg_th_s2 = self._pick_gpu_for_role("table_helper")
+                        _th_ready_s2 = bool(_rcfg_th_s2 and (_rcfg_th_s2.get("health") or {}).get("tableHelperReady"))
+                        _inv_tot_s2 = float((_pre_s2 or {}).get("invoiceTotal") or 0.0)
                         _trunc_idxs = [
                             pi for pi, pt in enumerate(page_texts)
                             if (
@@ -1901,29 +1904,62 @@ class ManagerAgent:
                                 or self._has_unclosed_html_table(pt or "")
                             )
                         ]
+                        # v2.10.53: Eliminate LightOn continuation + GLM-OCR double-work!
+                        # When GLM-OCR is ready on GPU, a mid-table LightOn truncation will be replaced cleanly
+                        # by GLM-OCR in Stage 2B (~20s) — only run a fast bottom footer crop on the LAST page
+                        # if printed grand total is missing, and parallelize multi-page continuations on _ocr_pool!
+                        _cont_plan: List[Tuple[int, float, str]] = []
                         for pi in _trunc_idxs:
                             if pi >= len(p2_paths):
                                 continue
-                            cont_txt, cont_fr = self.repair_vertical_band_with_meta(
+                            if _th_ready_s2:
+                                if pi == (len(p2_paths) - 1) and _inv_tot_s2 <= 0.0:
+                                    _cont_plan.append((
+                                        pi,
+                                        0.68,
+                                        "Extract ONLY the tax summary, Round Off, Credit Note, Grand Total / Net Payable, and Amount in Words from this invoice footer.",
+                                    ))
+                            else:
+                                _cont_plan.append((
+                                    pi,
+                                    0.45,
+                                    "Extract ALL remaining item rows, adjustments, subtotal/total rows, tax summary, and grand total from this lower half of the invoice accurately in HTML.",
+                                ))
+
+                        def _run_s2_cont(item_plan: Tuple[int, float, str]) -> Tuple[int, str, str]:
+                            pi_c, top_r, prm_c = item_plan
+                            ct, cfr = self.repair_vertical_band_with_meta(
                                 job.invoice_id,
-                                p2_paths[pi],
+                                p2_paths[pi_c],
                                 Path(job.work_dir),
-                                top_ratio=0.45,
+                                top_ratio=top_r,
                                 bottom_ratio=1.00,
                                 max_tokens=None,
-                                prompt="Extract ALL remaining item rows, adjustments, subtotal/total rows, tax summary, and grand total from this lower half of the invoice accurately in HTML.",
-                                child_name=f"visual_ocr_stage2_continuation_p{pi + 1}",
+                                prompt=prm_c,
+                                child_name=f"visual_ocr_stage2_continuation_p{pi_c + 1}",
                             )
+                            return pi_c, ct, cfr
+
+                        if len(_cont_plan) == 1:
+                            _cont_results = [_run_s2_cont(_cont_plan[0])]
+                        elif len(_cont_plan) > 1:
+                            _c_futs = [self._ocr_pool.submit(_run_s2_cont, cp) for cp in _cont_plan]
+                            _cont_results = [f.result() for f in _c_futs]
+                        else:
+                            _cont_results = []
+
+                        for pi_c, cont_txt, cont_fr in _cont_results:
                             if cont_txt.strip() and not self._is_hallucinated_band_output(cont_txt):
-                                page_texts[pi] = self._splice_truncated_page_band(page_texts[pi], cont_txt)
-                                if not self._has_unclosed_html_table(page_texts[pi]) and "repetition_loop" not in str(cont_fr or "").lower():
-                                    finish_reasons[pi] = "stage2_continuation_healed"
-                        combined_ocr = "\n\n<!-- PAGE BREAK -->\n\n".join(page_texts)
-                        ocr_truncated = any(
-                            str(fr or "").lower() in ("length", "repetition_loop", "wall_timeout")
-                            or "repetition_loop" in str(fr or "").lower()
-                            for fr in finish_reasons
-                        ) or any(self._has_unclosed_html_table(pt or "") for pt in page_texts)
+                                page_texts[pi_c] = self._splice_truncated_page_band(page_texts[pi_c], cont_txt)
+                                if not self._has_unclosed_html_table(page_texts[pi_c]) and "repetition_loop" not in str(cont_fr or "").lower():
+                                    finish_reasons[pi_c] = "stage2_continuation_healed"
+                        if _cont_results:
+                            combined_ocr = "\n\n<!-- PAGE BREAK -->\n\n".join(page_texts)
+                            ocr_truncated = any(
+                                str(fr or "").lower() in ("length", "repetition_loop", "wall_timeout")
+                                or "repetition_loop" in str(fr or "").lower()
+                                for fr in finish_reasons
+                            ) or any(self._has_unclosed_html_table(pt or "") for pt in page_texts)
                 except Exception:
                     pass
 
@@ -2415,26 +2451,32 @@ class ManagerAgent:
             ):
                 p2_list = [Path(p) for p in (pkt.get("p2_paths") or [])]
                 if trunc_page_indices and len(p2_list) > 1:
-                    # Multi-page truncated recovery: recover the bottom continuation section of EACH truncated page
-                    # (e.g. Page 1 rows 16..23 of a 2-page Nandi Marketing invoice where Page 2 is only tax summary!)
-                    for pi in trunc_page_indices:
-                        if pi >= len(p2_list) or pi >= len(ctx.page_texts):
-                            continue
-                        t_img = p2_list[pi]
-                        cont_txt, _cont_fr = self.repair_vertical_band_with_meta(
+                    # Multi-page truncated recovery: recover bottom continuation in PARALLEL on _ocr_pool
+                    valid_pi = [pi for pi in trunc_page_indices if pi < len(p2_list) and pi < len(ctx.page_texts)]
+
+                    def _run_s4_cont(pi_s4: int) -> Tuple[int, str]:
+                        ct, _ = self.repair_vertical_band_with_meta(
                             job.invoice_id,
-                            t_img,
+                            p2_list[pi_s4],
                             Path(job.work_dir),
                             top_ratio=0.45,
                             bottom_ratio=1.00,
                             max_tokens=None,
                             prompt="Extract ALL remaining item rows, adjustments, subtotal/total rows, tax summary, and grand total from this lower half of the invoice accurately in HTML.",
-                            child_name=f"visual_ocr_continuation_band_p{pi + 1}",
+                            child_name=f"visual_ocr_continuation_band_p{pi_s4 + 1}",
                         )
+                        return pi_s4, ct
+
+                    if len(valid_pi) == 1:
+                        s4_conts = [_run_s4_cont(valid_pi[0])]
+                    else:
+                        s4_futs = [self._ocr_pool.submit(_run_s4_cont, pi_s4) for pi_s4 in valid_pi]
+                        s4_conts = [f.result() for f in s4_futs]
+                    for pi_s4, cont_txt in s4_conts:
                         if not self._is_hallucinated_band_output(cont_txt):
-                            ctx.page_texts[pi] = self._splice_truncated_page_band(ctx.page_texts[pi], cont_txt)
+                            ctx.page_texts[pi_s4] = self._splice_truncated_page_band(ctx.page_texts[pi_s4], cont_txt)
                         else:
-                            ctx.page_texts[pi] = self._close_dangling_html_tables(ctx.page_texts[pi] or "")
+                            ctx.page_texts[pi_s4] = self._close_dangling_html_tables(ctx.page_texts[pi_s4] or "")
                     ctx.raw_ocr_text = "\n\n<!-- PAGE BREAK -->\n\n".join(ctx.page_texts)
                 else:
                     target_img = p2_list[-1]
@@ -3019,14 +3061,8 @@ class ManagerAgent:
                     trace["agentWarnings"].append(f"TableHelper skipped: {type(th_ex).__name__}: {th_ex}")
 
             # Last-resort table cross-check: PaddleOCR-VL-1.6-GGUF (bank_ocr role) fires ONLY if BOTH
-            # LightOnOCR-2-1B AND GLM-OCR-Q8_0 still left the bill unbalanced or missing required subtables!
-            tbl_mem_chk = cross_check_tables_against_memory(
-                str(ctx.raw_ocr_text or ""),
-                payload.get("canonical") or {},
-                str(job.memory_db or ""),
-                qr_einvoice=qr_einv_ho,
-                truncated=bool(pkt.get("ocr_truncated") or cur_audit.get("truncated")),
-            )
+            # LightOnOCR-2-1B AND GLM-OCR-Q8_0 STILL left the bill unbalanced (or QR ItemCnt proved rows missing)!
+            # v2.10.53: NEVER trigger a slow Bank-OCR VRAM swap on an ALREADY 100%-balanced invoice!
             _need_paddle_vl = (
                 not separate_detected
                 and job.mode in ("auto", "hybrid")
@@ -3035,7 +3071,6 @@ class ManagerAgent:
                     not cur_audit.get("fully_balanced")
                     or int(cur_audit.get("row_count") or 0) == 0
                     or bool(cur_audit.get("qr_item_count_mismatch"))
-                    or bool(tbl_mem_chk.get("missingRequiredSubtables"))
                 )
             )
             if _need_paddle_vl:
@@ -3106,9 +3141,47 @@ class ManagerAgent:
                 and str(ctx.raw_ocr_text or "").strip()
                 and not is_partial_continuation_payload(payload)
             ):
+                # v2.10.53: Run Mandatory Round-3 Visual Header Cross-Check FIRST (1 fast ~3s Qwen call that
+                # reads Seller/Buyer/GSTIN/InvNo/Date/IRN/Ack directly from header pixels!), then ONLY run
+                # targeted footer/header region re-OCR if the bill STILL disagrees after Round-3!
+                # Eliminates duplicate back-to-back Qwen calls on the same header image!
+                cur_audit = payload.get("audit") or {}
+                two_stg = cur_audit.get("two_stage_verification") or {}
+                if not two_stg.get("stage2AiCrossChecked") and job.mode != "fast":
+                    if isinstance(trace, dict):
+                        trace["stage25Attempted"] = True
+                    _hdr_img_p = ""
+                    _ori0 = _page_prep_orients[0] if _page_prep_orients else 0
+                    if _ori0 == 0 and pkt.get("raw_pages") and Path(str(pkt["raw_pages"][0])).is_file():
+                        _hdr_img_p = str(pkt["raw_pages"][0])
+                    elif pkt.get("p2_paths") and Path(str(pkt["p2_paths"][0])).is_file():
+                        _hdr_img_p = str(pkt["p2_paths"][0])
+                    try:
+                        self._run_text_or_remote(
+                            eff_text_model or self.lighton_model,
+                            log_dir,
+                            lambda srv_txt: apply_two_stage_cross_verify_to_worker_payload(
+                                payload,
+                                llama_server=self.llama_server,
+                                text_model=eff_text_model or self.lighton_model,
+                                work_dir=work_dir,
+                                client_gstin=job.client_gstin,
+                                direction=job.direction,
+                                memory_db=str(job.memory_db or ""),
+                                threads=self.threads,
+                                server_session=srv_txt,
+                                mmproj_path=eff_qwen_mmproj,
+                                header_image_path=_hdr_img_p,
+                            ),
+                            mmproj_path=eff_qwen_mmproj,
+                        )
+                        cur_audit = payload.get("audit") or cur_audit
+                    except Exception as s2_ex:
+                        trace["agentWarnings"].append(f"Round3 AI CrossCheck note: {type(s2_ex).__name__}: {s2_ex}")
+
                 cur_audit = payload.get("audit") or {}
                 reg = classify_disagreement_regions(cur_audit, payload.get("canonical"), str(ctx.raw_ocr_text or ""))
-                if job.mode in ("auto", "hybrid") and (reg.get("header") or reg.get("footer")) and not reg.get("table"):
+                if job.mode in ("auto", "hybrid") and not cur_audit.get("fully_balanced") and (reg.get("header") or reg.get("footer")) and not reg.get("table"):
                     try:
                         reg_res = self._run_text_or_remote(
                             eff_text_model or self.lighton_model,
@@ -3186,41 +3259,6 @@ class ManagerAgent:
                     except Exception as s25_ex:
                         trace["agentWarnings"].append(f"Stage2.5 TextAI skipped: {type(s25_ex).__name__}: {s25_ex}")
                     cur_audit = payload.get("audit") or {}
-
-                # v2.10.47 MANDATORY ROUND 3 AI CROSS-CHECK (with native-res header crop vision when NIC QR is absent):
-                # Runs on EVERY SINGLE BILL (even when 100% balanced!) unless fast-only mode was explicitly requested.
-                two_stg = cur_audit.get("two_stage_verification") or {}
-                if not two_stg.get("stage2AiCrossChecked") and job.mode != "fast":
-                    if isinstance(trace, dict):
-                        trace["stage25Attempted"] = True
-                    _hdr_img_p = ""
-                    _ori0 = _page_prep_orients[0] if _page_prep_orients else 0
-                    if _ori0 == 0 and pkt.get("raw_pages") and Path(str(pkt["raw_pages"][0])).is_file():
-                        _hdr_img_p = str(pkt["raw_pages"][0])
-                    elif pkt.get("p2_paths") and Path(str(pkt["p2_paths"][0])).is_file():
-                        _hdr_img_p = str(pkt["p2_paths"][0])
-                    try:
-                        self._run_text_or_remote(
-                            eff_text_model or self.lighton_model,
-                            log_dir,
-                            lambda srv_txt: apply_two_stage_cross_verify_to_worker_payload(
-                                payload,
-                                llama_server=self.llama_server,
-                                text_model=eff_text_model or self.lighton_model,
-                                work_dir=work_dir,
-                                client_gstin=job.client_gstin,
-                                direction=job.direction,
-                                memory_db=str(job.memory_db or ""),
-                                threads=self.threads,
-                                server_session=srv_txt,
-                                mmproj_path=eff_qwen_mmproj,
-                                header_image_path=_hdr_img_p,
-                            ),
-                            mmproj_path=eff_qwen_mmproj,
-                        )
-                        cur_audit = payload.get("audit") or cur_audit
-                    except Exception as s2_ex:
-                        trace["agentWarnings"].append(f"Round3 AI CrossCheck note: {type(s2_ex).__name__}: {s2_ex}")
 
             # v2.10.46: Execute unified 3-Round Verification Route (R1 Output/Format/Table -> R2 Auditor -> R3 AI Cross-Check)
             try:

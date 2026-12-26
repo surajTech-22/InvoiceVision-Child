@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.52")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.53")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4679,7 +4679,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.52")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.53")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4836,7 +4836,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.52")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.53")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5296,7 +5296,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.52")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.53")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5419,7 +5419,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.52")
+                self.assertEqual(health["workerVersion"], "2.10.53")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5620,7 +5620,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.52")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.53")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -8835,6 +8835,149 @@ Invoice NO: E87029
             )
             self.assertTrue(res["ran"])
             self.assertFalse(res["adopted"], f"GLM-OCR must NOT overwrite balanced 2-row bill with broken 1-row table: {res}")
+
+    def test_v21053_speed_and_accuracy_fixes(self) -> None:
+        """v2.10.53: Verify JPEG LAN compression, empty-td loop guard, Metro grand-diff table_helper trigger,
+        QR-verified prefix-truncated amount-in-words downgrade, Amazon header preservation on GLM splice,
+        Optimus 6GB live-VRAM co-residency upgrade, and batched Qwen scheduler streak."""
+        gpu_dir = Path(__file__).resolve().parents[1] / "gpu_worker"
+        if str(gpu_dir) not in sys.path:
+            sys.path.insert(0, str(gpu_dir))
+        import argparse
+        import threading
+        import time
+        from unittest import mock
+        import numpy as np
+        from PIL import Image
+        import gpu_worker_server as gws
+
+        # 1. img_to_data_url compresses >512KB PNGs to crisp JPEG (~7x smaller over LAN) while leaving small PNGs lossless
+        with tempfile.TemporaryDirectory() as td:
+            big_png = Path(td) / "big.png"
+            rng = np.random.default_rng(42)
+            arr = rng.integers(0, 255, size=(900, 900, 3), dtype=np.uint8)
+            Image.fromarray(arr).save(big_png, format="PNG")
+            self.assertGreater(big_png.stat().st_size, 512_000)
+            url_big = hybrid_merger.img_to_data_url(str(big_png))
+            self.assertTrue(url_big.startswith("data:image/jpeg;base64,"))
+            small_png = Path(td) / "small.png"
+            Image.new("RGB", (64, 64), (255, 255, 255)).save(small_png, format="PNG")
+            url_small = hybrid_merger.img_to_data_url(str(small_png))
+            self.assertTrue(url_small.startswith("data:image/png;base64,"))
+
+        # 2. _detect_repetition_loop must NOT false-positive on 14 consecutive "      <td></td>\n" (16 chars each)
+        wide_row = "<table><tbody><tr><td>1</td><td>Item</td>" + ("      <td></td>\n" * 14) + "</tr></tbody></table>"
+        pad_txt = "Invoice header text " * 60 + wide_row
+        self.assertIsNone(hybrid_merger.LlamaServerSession._detect_repetition_loop(pad_txt))
+        # Still catches 32+ runaway empty cells cleanly via Rule #2
+        runaway_empty = "x" * 900 + ("      <td></td>\n" * 34)
+        self.assertIsNotNone(hybrid_merger.LlamaServerSession._detect_repetition_loop(runaway_empty))
+
+        # 3. classify_disagreement_regions & should_attempt_table_helper MUST trigger table_helper on grand mismatch even when words_match=False
+        metro_bad_aud = {
+            "fully_balanced": False,
+            "row_count": 8,
+            "bad_rows": [],
+            "taxable_match": True,
+            "tax_match": True,
+            "grand_balanced": False,
+            "slab_match": True,
+            "words_match": False,
+            "seller_gstin_valid": True,
+            "buyer_gstin_valid": True,
+            "blocking_issues": [
+                "Taxable + Tax - CreditNote + RoundOff (35165.76) != Invoice Total (34167.97).",
+                "Printed Amount-in-Words (4167.97) mismatches extracted Invoice Total (34167.97).",
+            ],
+        }
+        self.assertTrue(hybrid_merger.should_attempt_table_helper(metro_bad_aud, "<table><tr><td>1</td></tr></table>", {"invoiceTotal": 34167.97}))
+
+        # 4. QR-verified Amount-in-Words prefix truncation (4167.97 vs UPI QR 34167.97) downgrades to warning
+        metro_canon = {
+            "seller": {"name": "Metro", "gstin": "29AACCM4684P1ZN"},
+            "buyer": {"name": "Balaji Trading Co", "gstin": "29ABZPB5530G1ZE"},
+            "invoiceNumber": "29M3100003276847",
+            "invoiceDate": "2026-11-21",
+            "taxableTotal": 32216.49,
+            "cgstTotal": 975.74,
+            "sgstTotal": 975.74,
+            "igstTotal": 0.0,
+            "roundOff": 0.0,
+            "invoiceTotal": 34167.97,
+            "rows": [{"description": "Item", "taxable": 32216.49, "gstRate": 6.0, "cgst": 975.74, "sgst": 975.74, "lineTotal": 34167.97}],
+            "_meta": {"amount_in_words": 4167.97, "printed_total_found": True},
+        }
+        aud_m = gst_math.audit_invoice_math(
+            metro_canon,
+            raw_text="Amount in Words: Four Thousand One Hundred Sixty Seven Rupees Ninety Seven Paise Only",
+            known_client_gstin="29ABZPB5530G1ZE",
+            qr_upi_meta={"amount": "34167.97", "invoiceNo": "29M3100003276847"},
+        )
+        self.assertTrue(aud_m["words_match"])
+        self.assertTrue(aud_m["fully_balanced"], aud_m["blocking_issues"])
+
+        # 5. _preserve_leading_header_rows preserves Amazon merged <th colspan="2"> header rows
+        amz_merged = (
+            "<table><thead>"
+            "<tr><th colspan=\"2\">REGISTERED NAME AMAZON DISTRIBUTORS</th><th colspan=\"2\">INVOICE NO</th><th colspan=\"2\">ABTMK-26-0191506</th></tr>"
+            "<tr><th colspan=\"2\">GSTIN</th><th colspan=\"2\">29AAFCA9197E1Z9</th><th colspan=\"2\">Invoice Date 31-Jul-2026</th></tr>"
+            "<tr><th colspan=\"2\">SI</th><th colspan=\"2\">P Code</th><th colspan=\"2\">Item Description</th><th colspan=\"2\">HSN</th><th colspan=\"2\">UPC/MRP</th><th colspan=\"2\">C.Pcs</th><th colspan=\"2\">Gross</th><th colspan=\"2\">Taxable</th></tr>"
+            "<tr><th colspan=\"2\">1</th><th colspan=\"2\">8390953</th><th colspan=\"2\">Tide</th><th colspan=\"2\">34025000</th></tr>"
+            "</thead></table>"
+        )
+        preserved = hybrid_merger._preserve_leading_header_rows(amz_merged, "<table><tr><td>1</td></tr></table>")
+        self.assertIn("29AAFCA9197E1Z9", preserved)
+        self.assertIn("ABTMK-26-0191506", preserved)
+
+        # 6. Optimus 6 GB live-VRAM (>=5400 MB free) automatically enables Dual-Small co-residency,
+        # and max_qwen_streak=4 drains consecutive 3s Qwen calls without unloading
+        with tempfile.TemporaryDirectory() as td:
+            ns = argparse.Namespace(
+                llama_server="llama-server.exe",
+                lighton_model="ocr.gguf", lighton_mmproj="ocr-mm.gguf",
+                qwen_model="qwen.gguf", qwen_mmproj="qwen-mm.gguf",
+                table_helper_model="glm.gguf", table_helper_mmproj="glm-mm.gguf",
+                bank_ocr_model="bank.gguf", bank_ocr_mmproj="bank-mm.gguf",
+                ocr_ctx=0, ocr_parallel=2, qwen_ctx=0, table_helper_ctx=12288,
+                bank_ocr_ctx=0, bank_ocr_parallel=0,
+                ocr_ngl=99, qwen_ngl=99, table_helper_ngl=99, bank_ocr_ngl=99,
+                threads=8, log_dir=str(Path(td) / "logs"),
+                auto_download_table_helper=False, auto_download_bank_ocr=False,
+            )
+            with mock.patch.object(gws, "_probe_machine_specs", return_value={"vramGb": 6.0, "ramGb": 7.3, "gpuBackend": "cuda", "gpuName": "RTX 3050 6GB"}):
+                sup_opt = gws.SingleSlotGpuSupervisor(ns)
+            self.assertFalse(sup_opt.co_residency_enabled)
+            with mock.patch.object(gws.subprocess, "check_output", return_value=b"143, 6001, 6144\n"):
+                sup_opt.refresh_live_vram()
+            self.assertTrue(sup_opt.co_residency_enabled, "Optimus 6GB laptop with 6001 MB free VRAM must enable Dual-Small co-residency")
+
+            sched_q = gws._GpuRoleScheduler(initial_group="qwen", max_group_streak=6, ocr_parallel=2, co_resident_small=True, max_qwen_streak=4)
+            order_q = []
+            lk = threading.Lock()
+            e1 = threading.Event()
+            rel = threading.Event()
+            def _q1():
+                with sched_q.slot("qwen"):
+                    with lk:
+                        order_q.append("q1")
+                    e1.set()
+                    rel.wait(timeout=2.0)
+            def _mk(tag, role):
+                def _f():
+                    with sched_q.slot(role):
+                        time.sleep(0.01)
+                        with lk:
+                            order_q.append(tag)
+                return threading.Thread(target=_f)
+            t1 = threading.Thread(target=_q1)
+            t1.start()
+            self.assertTrue(e1.wait(timeout=1.0))
+            t2, t3 = _mk("q2", "qwen"), _mk("o1", "ocr")
+            t2.start(); time.sleep(0.02); t3.start(); time.sleep(0.02)
+            rel.set()
+            for t in (t1, t2, t3):
+                t.join(timeout=3.0)
+            self.assertEqual(order_q, ["q1", "q2", "o1"], f"max_qwen_streak=4 must batch queued Qwen calls before swapping: {order_q}")
 
 
 if __name__ == "__main__":

@@ -339,8 +339,9 @@ def _decode_single(image_path: str) -> Dict[str, Any]:
             for f in [pool.submit(try_region, rn, reg, False, rf) for rn, reg, rf in quads]:
                 f.result()
             if not stop_event.is_set():
-                # Wave 2: upscaled/adaptive/global-binarizer pass across all overlapping header/corner ROIs
-                heavy_rois = [quads[0], quads[5], quads[4], quads[2], quads[1], quads[6], quads[3]]
+                # Wave 2: upscaled/adaptive/global-binarizer pass across overlapping header/corner ROIs + tight top-right NIC QR crop
+                tr_tight = ("tr_tight", img_bgr[0:int(h * 0.38), int(w * 0.55):w], (0.55, 0.0, 1.0, 0.38))
+                heavy_rois = [tr_tight, quads[0], quads[5], quads[4], quads[2], quads[1], quads[6], quads[3]]
                 for f in [pool.submit(try_region, rn, reg, True, rf) for rn, reg, rf in heavy_rois]:
                     f.result()
 
