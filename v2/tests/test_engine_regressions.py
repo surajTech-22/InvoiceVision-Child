@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.49")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.50")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4675,7 +4675,7 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.49")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.50")
         self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
         self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
@@ -4832,7 +4832,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.49")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.50")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5292,7 +5292,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.49")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.50")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5415,7 +5415,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.49")
+                self.assertEqual(health["workerVersion"], "2.10.50")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5616,7 +5616,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.49")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.50")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -8734,6 +8734,147 @@ Invoice NO: E87029
             logo_matcher.save_supplier_logo_memory(db, p1, "29AACCM4684P1ZN", "Metro")
             mt_neg = logo_matcher.match_supplier_logo(db, p2)
             self.assertFalse(mt_neg["matched"], f"Distinct colored box should not false-match: {mt_neg}")
+
+    def test_v21050_fast_tier_dual_slot_coresidency_and_legacy_preservation(self) -> None:
+        """v2.10.50: Verify 6 GB RTX 3050 keeps ocr_fast pinned in Slot 1 while Slot 2 swaps
+        table_helper_fast <-> qwen_fast concurrently with ocr_fast, AND legacy roles remain intact."""
+        gpu_dir = Path(__file__).resolve().parents[1] / "gpu_worker"
+        if str(gpu_dir) not in sys.path:
+            sys.path.insert(0, str(gpu_dir))
+        import argparse
+        import threading
+        from unittest import mock
+        import gpu_worker_server as gws
+
+        self.assertEqual(gws._normalize_role_name("ocr_fast"), "ocr_fast")
+        self.assertEqual(gws._normalize_role_name("glm-fast"), "table_helper_fast")
+        self.assertEqual(gws._normalize_role_name("qwen2b"), "qwen_fast")
+        self.assertEqual(gws._vram_group_for_role("ocr_fast", co_resident_fast=True), "fast")
+        self.assertEqual(gws._vram_group_for_role("table_helper_fast", co_resident_fast=True), "fast")
+        self.assertEqual(gws._vram_group_for_role("qwen_fast", co_resident_fast=True), "fast")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dummy_files = {
+                "lo": root / "lightonocr-2-1b" / "LightOnOCR-2-1B-Q8_0.gguf",
+                "lo_mm": root / "lightonocr-2-1b" / "mmproj-LightOnOCR-2-1B-f16.gguf",
+                "lo_mm_fast": root / "lightonocr-2-1b" / "mmproj-LightOnOCR-2-1B-Q8_0.gguf",
+                "th": root / "glm-ocr" / "GLM-OCR-Q8_0.gguf",
+                "th_fast": root / "glm-ocr" / "GLM-OCR-Q4_K_M.gguf",
+                "th_mm": root / "glm-ocr" / "mmproj-GLM-OCR-Q8_0.gguf",
+                "qw": root / "qwen3-vl-4b" / "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+                "qw_mm": root / "qwen3-vl-4b" / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+                "qw_fast": root / "qwen3-vl-2b" / "Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+                "qw_fast_mm": root / "qwen3-vl-2b" / "mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf",
+            }
+            for fp in dummy_files.values():
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(b"0" * 1024)
+            ns = argparse.Namespace(
+                llama_server="llama-server.exe",
+                lighton_model=str(dummy_files["lo"]),
+                lighton_mmproj=str(dummy_files["lo_mm"]),
+                lighton_mmproj_fast=str(dummy_files["lo_mm_fast"]),
+                qwen_model=str(dummy_files["qw"]),
+                qwen_mmproj=str(dummy_files["qw_mm"]),
+                qwen_fast_model=str(dummy_files["qw_fast"]),
+                qwen_fast_mmproj=str(dummy_files["qw_fast_mm"]),
+                table_helper_model=str(dummy_files["th"]),
+                table_helper_fast_model=str(dummy_files["th_fast"]),
+                table_helper_mmproj=str(dummy_files["th_mm"]),
+                ocr_ctx=0,
+                ocr_parallel=2,
+                qwen_ctx=0,
+                table_helper_ctx=12288,
+                ocr_ngl=99,
+                qwen_ngl=99,
+                table_helper_ngl=99,
+                auto_download_table_helper=False,
+                auto_download_bank_ocr=False,
+                auto_download_fast_tier=False,
+                threads=8,
+                idle_unload_sec=180.0,
+                log_dir=str(root / "logs"),
+            )
+            with mock.patch.object(gws, "_probe_machine_specs", return_value={"vramGb": 6.0, "ramGb": 7.3, "gpuName": "RTX 3050 6GB", "gpuBackend": "cuda", "hostName": "Suraj"}):
+                sup = gws.SingleSlotGpuSupervisor(ns)
+                # Legacy 6 GB co-residency remains False; Fast Tier 2-slot co-residency is True!
+                self.assertFalse(sup.co_residency_enabled)
+                self.assertTrue(sup.fast_co_residency_enabled)
+                self.assertEqual(sup.fast_max_resident_slots, 2)
+
+                # Verify compact command lines & context caps on 6 GB VRAM
+                cmd_lo, _ = sup._role_cmd("ocr_fast", 18101, coresident=True)
+                self.assertEqual(int(cmd_lo[cmd_lo.index("-c") + 1]), 10240)
+                self.assertIn("mmproj-LightOnOCR-2-1B-Q8_0.gguf", " ".join(cmd_lo))
+                cmd_glm, _ = sup._role_cmd("table_helper_fast", 18102, coresident=True)
+                self.assertEqual(int(cmd_glm[cmd_glm.index("-c") + 1]), 6144)
+                self.assertIn("GLM-OCR-Q4_K_M.gguf", " ".join(cmd_glm))
+                cmd_qw, _ = sup._role_cmd("qwen_fast", 18103, coresident=True)
+                self.assertEqual(int(cmd_qw[cmd_qw.index("-c") + 1]), 4096)
+                self.assertIn("Qwen3VL-2B-Instruct-Q4_K_M.gguf", " ".join(cmd_qw))
+
+                # Simulate loading ocr_fast -> table_helper_fast -> qwen_fast on 6 GB GPU:
+                # ocr_fast MUST stay pinned in Slot 1 while Slot 2 swaps table_helper_fast -> qwen_fast!
+                class _FakeProc:
+                    def __init__(self, pid): self.pid = pid; self._alive = True
+                    def poll(self): return None if self._alive else 0
+                    def terminate(self): self._alive = False
+                    def wait(self, timeout=None): return 0
+
+                started = []
+                stopped = []
+                port_seq = iter([19001, 19002, 19003, 19004])
+
+                def _fake_start(role_name, *, coresident):
+                    p_num = next(port_seq)
+                    started.append((role_name, coresident))
+                    sup.loaded_slots[role_name] = {"role": role_name, "port": p_num, "proc": _FakeProc(p_num), "last_used": 1.0, "coresident": coresident}
+                    sup._sync_legacy_active_locked(preferred_role=role_name)
+                    return p_num
+
+                orig_stop = sup._stop_slot_locked
+                def _track_stop(role_name):
+                    if role_name in sup.loaded_slots:
+                        stopped.append(role_name)
+                    orig_stop(role_name)
+
+                with mock.patch.object(sup, "_start_slot_locked", side_effect=_fake_start), \
+                     mock.patch.object(sup, "_stop_slot_locked", side_effect=_track_stop), \
+                     mock.patch.object(sup, "refresh_live_vram"):
+                    sup.ensure_role("ocr_fast")
+                    sup.ensure_role("table_helper_fast")
+                    self.assertEqual(sorted(sup.loaded_slots.keys()), ["ocr_fast", "table_helper_fast"])
+                    sup.ensure_role("qwen_fast")
+                    self.assertEqual(sorted(sup.loaded_slots.keys()), ["ocr_fast", "qwen_fast"])
+                    self.assertNotIn("ocr_fast", stopped, "ocr_fast must stay pinned in Slot 1 during Slot 2 swap!")
+                    self.assertIn("table_helper_fast", stopped)
+                    # Switching to legacy full-weight 'qwen' (Priority 2 fallback) cleanly unloads fast tier
+                    sup.ensure_role("qwen")
+                    self.assertEqual(sorted(sup.loaded_slots.keys()), ["qwen"])
+
+                # Scheduler allows ocr_fast & table_helper_fast to overlap simultaneously!
+                sched = gws._GpuRoleScheduler(initial_group="fast", ocr_parallel=2, co_resident_small=False, co_resident_fast=True, fast_max_slots=2)
+                in_ocr = threading.Event()
+                both_active = threading.Event()
+                release = threading.Event()
+
+                def _run_ocr():
+                    with sched.slot("ocr_fast"):
+                        in_ocr.set()
+                        release.wait(timeout=3.0)
+
+                def _run_glm():
+                    in_ocr.wait(timeout=2.0)
+                    with sched.slot("table_helper_fast"):
+                        both_active.set()
+                        release.set()
+
+                t1 = threading.Thread(target=_run_ocr)
+                t2 = threading.Thread(target=_run_glm)
+                t1.start(); t2.start()
+                t1.join(timeout=4.0); t2.join(timeout=4.0)
+                self.assertTrue(both_active.is_set(), "ocr_fast and table_helper_fast must run concurrently in 'fast' group!")
 
 
 if __name__ == "__main__":

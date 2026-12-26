@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.49"
+WORKER_VERSION = "2.10.50"
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
 
 _RAPID_WORKER_LOCK = threading.Lock()
@@ -322,10 +322,17 @@ def _resolve_bank_ocr_parallel_slots(vram_gb: float, requested: int = 0) -> int:
         return 2
     return 1
 SMALL_CO_RESIDENT_ROLES = ("ocr", "table_helper")
+FAST_CO_RESIDENT_ROLES = ("ocr_fast", "table_helper_fast", "qwen_fast")
+FAST_SLOT2_ROLES = ("table_helper_fast", "qwen_fast")
 GLM_OCR_MODEL_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/GLM-OCR-Q8_0.gguf"
 GLM_OCR_MMPROJ_URL = "https://huggingface.co/ggml-org/GLM-OCR-GGUF/resolve/main/mmproj-GLM-OCR-Q8_0.gguf"
 PADDLE_BANK_OCR_MODEL_URL = "https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/PaddleOCR-VL-1.6-GGUF.gguf"
 PADDLE_BANK_OCR_MMPROJ_URL = "https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF/resolve/main/PaddleOCR-VL-1.6-GGUF-mmproj.gguf"
+# v2.10.50: Quantized co-resident Fast Tier assets (stored alongside existing full-weight models, never replacing them)
+LIGHTON_MMPROJ_Q8_URL = "https://huggingface.co/staghado/LightOnOCR-2-1B-Q4_K_M-GGUF/resolve/main/mmproj-LightOnOCR-2-1B-Q8_0.gguf"
+GLM_OCR_Q4_MODEL_URL = "https://huggingface.co/mradermacher/GLM-OCR-GGUF/resolve/main/GLM-OCR.Q4_K_M.gguf"
+QWEN2B_MODEL_URL = "https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/main/Qwen3VL-2B-Instruct-Q4_K_M.gguf"
+QWEN2B_MMPROJ_URL = "https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf"
 
 
 def _probe_machine_specs() -> Dict[str, Any]:
@@ -494,10 +501,14 @@ class SingleSlotGpuSupervisor:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.machine_specs: Dict[str, Any] = _probe_machine_specs()
         _vram_gb = float(self.machine_specs.get("vramGb") or 0.0)
-        # v2.10.31: On <=6.5 GB VRAM GPUs (e.g. RTX 3050 6 GB), running LightOnOCR (-np 3) + GLM-OCR
+        # v2.10.31: On <=6.5 GB VRAM GPUs (e.g. RTX 3050 6 GB), running legacy LightOnOCR (-np 3) + GLM-OCR-Q8
         # simultaneously overflows dedicated VRAM into slow Windows WDDM shared RAM (45-65s/page).
-        # Keep Dual-Small co-residency enabled only on >=7.5 GB GPUs (or unknown 0.0 test environments).
+        # Keep legacy Dual-Small co-residency enabled only on >=7.5 GB GPUs (or unknown 0.0 test environments).
         self.co_residency_enabled = (_vram_gb <= 0.0) or (_vram_gb >= 7.5)
+        # v2.10.50: Quantized Fast Tier (LightOnOCR Q8+Q8mmproj ~1.84GB + GLM-OCR Q4 ~1.38GB / Qwen3-VL-2B Q4 ~1.88GB)
+        # fits 2 models simultaneously inside 6.0 GB VRAM (~3.22-3.72 GB total) with >=1.5 GB headroom!
+        self.fast_co_residency_enabled = (_vram_gb <= 0.0) or (_vram_gb >= 5.5)
+        self.fast_max_resident_slots = 3 if (_vram_gb <= 0.0 or _vram_gb >= 7.5) else 2
         self.ocr_parallel_slots: int = _resolve_ocr_parallel_slots(
             float(self.machine_specs.get("vramGb") or 0.0),
             int(getattr(self.args, "ocr_parallel", 0) or 0),
@@ -510,6 +521,12 @@ class SingleSlotGpuSupervisor:
         self.table_helper_download_error: str = ""
         self.bank_ocr_downloading: bool = False
         self.bank_ocr_download_error: str = ""
+        self.fast_tier_downloading: bool = False
+        self.fast_tier_download_current: str = ""
+        self.fast_tier_download_error: str = ""
+        self._live_vram_used_mb: int = 0
+        self._live_vram_free_mb: int = 0
+        self._live_vram_total_mb: int = 0
         self._disable_no_mmap_flag: bool = False
 
     def _resolve_ocr_ctx(self, slots: Optional[int] = None, *, coresident: bool = False) -> int:
@@ -574,6 +591,126 @@ class SingleSlotGpuSupervisor:
             return m.is_file() and m.stat().st_size >= 10_000_000 and mm.is_file() and mm.stat().st_size >= 10_000_000
         except Exception:
             return False
+
+    def _fast_tier_paths(self) -> Dict[str, Path]:
+        lo_m = Path(str(getattr(self.args, "lighton_model", "") or ""))
+        th_mm = Path(str(getattr(self.args, "table_helper_mmproj", "") or ""))
+        models_dir = lo_m.parent.parent if lo_m.parent.name else Path(r"C:\AccountingAutomationHub\InvoiceVisionChild\Runtime\models")
+        return {
+            "lighton_model": lo_m,
+            "lighton_mmproj_fast": Path(str(getattr(self.args, "lighton_mmproj_fast", "") or (lo_m.parent / "mmproj-LightOnOCR-2-1B-Q8_0.gguf"))),
+            "table_helper_fast_model": Path(str(getattr(self.args, "table_helper_fast_model", "") or (th_mm.parent / "GLM-OCR-Q4_K_M.gguf"))),
+            "table_helper_mmproj": th_mm,
+            "qwen_fast_model": Path(str(getattr(self.args, "qwen_fast_model", "") or (models_dir / "qwen3-vl-2b" / "Qwen3VL-2B-Instruct-Q4_K_M.gguf"))),
+            "qwen_fast_mmproj": Path(str(getattr(self.args, "qwen_fast_mmproj", "") or (models_dir / "qwen3-vl-2b" / "mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf"))),
+        }
+
+    def ocr_fast_ready(self) -> bool:
+        try:
+            fp = self._fast_tier_paths()
+            return (
+                fp["lighton_model"].is_file() and fp["lighton_model"].stat().st_size >= 10_000_000
+                and fp["lighton_mmproj_fast"].is_file() and fp["lighton_mmproj_fast"].stat().st_size >= 10_000_000
+            )
+        except Exception:
+            return False
+
+    def table_helper_fast_ready(self) -> bool:
+        try:
+            fp = self._fast_tier_paths()
+            return (
+                fp["table_helper_fast_model"].is_file() and fp["table_helper_fast_model"].stat().st_size >= 10_000_000
+                and fp["table_helper_mmproj"].is_file() and fp["table_helper_mmproj"].stat().st_size >= 10_000_000
+            )
+        except Exception:
+            return False
+
+    def qwen_fast_ready(self) -> bool:
+        try:
+            fp = self._fast_tier_paths()
+            return (
+                fp["qwen_fast_model"].is_file() and fp["qwen_fast_model"].stat().st_size >= 10_000_000
+                and fp["qwen_fast_mmproj"].is_file() and fp["qwen_fast_mmproj"].stat().st_size >= 10_000_000
+            )
+        except Exception:
+            return False
+
+    def fast_tier_ready(self) -> bool:
+        return self.ocr_fast_ready() and self.table_helper_fast_ready() and self.qwen_fast_ready()
+
+    def fast_tier_files_status(self) -> Dict[str, Dict[str, Any]]:
+        fp = self._fast_tier_paths()
+        out: Dict[str, Dict[str, Any]] = {}
+        for k in ("lighton_mmproj_fast", "table_helper_fast_model", "qwen_fast_model", "qwen_fast_mmproj"):
+            p = fp[k]
+            part = p.with_name(p.name + ".part")
+            sz = 0
+            ready = False
+            try:
+                if p.is_file():
+                    sz = p.stat().st_size
+                    ready = sz >= 10_000_000
+                elif part.is_file():
+                    sz = part.stat().st_size
+            except Exception:
+                pass
+            out[k] = {"file": p.name, "ready": ready, "sizeMb": round(sz / 1048576.0, 1)}
+        return out
+
+    def refresh_live_vram(self) -> None:
+        if str(self.machine_specs.get("gpuBackend") or "") != "cuda":
+            return
+        try:
+            cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.used,memory.free,memory.total", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                creationflags=cflags,
+            ).decode("utf-8", errors="ignore")
+            first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+            parts = [x.strip() for x in first.split(",")]
+            if len(parts) == 3:
+                used_mb, free_mb, tot_mb = int(float(parts[0])), int(float(parts[1])), int(float(parts[2]))
+                with self.state_lock:
+                    self._live_vram_used_mb = used_mb
+                    self._live_vram_free_mb = free_mb
+                    self._live_vram_total_mb = tot_mb
+        except Exception:
+            pass
+
+    def start_fast_tier_download_bg(self, stop_ev: threading.Event) -> None:
+        if not getattr(self.args, "auto_download_fast_tier", True) or self.fast_tier_ready():
+            return
+
+        def _bg() -> None:
+            self.fast_tier_downloading = True
+            self.fast_tier_download_error = ""
+            fp = self._fast_tier_paths()
+            targets = (
+                (fp["lighton_mmproj_fast"], LIGHTON_MMPROJ_Q8_URL),
+                (fp["table_helper_fast_model"], GLM_OCR_Q4_MODEL_URL),
+                (fp["qwen_fast_model"], QWEN2B_MODEL_URL),
+                (fp["qwen_fast_mmproj"], QWEN2B_MMPROJ_URL),
+            )
+            try:
+                for target, url in targets:
+                    if stop_ev.is_set():
+                        return
+                    if target.is_file() and target.stat().st_size >= 10_000_000:
+                        continue
+                    self.fast_tier_download_current = target.name
+                    print(f"[GPU Worker] Downloading Fast-Tier asset {target.name}...", flush=True)
+                    self._download_file_atomic(url, target, stop_ev)
+                    print(f"[GPU Worker] Fast-Tier asset ready: {target.name}", flush=True)
+            except Exception as ex:
+                self.fast_tier_download_error = str(ex)
+                print(f"[GPU Worker] Fast-Tier background download deferred/failed: {ex}", flush=True)
+            finally:
+                self.fast_tier_download_current = ""
+                self.fast_tier_downloading = False
+
+        threading.Thread(target=_bg, daemon=True, name="fast-tier-dl").start()
 
     @staticmethod
     def _download_file_atomic(url: str, target: Path, stop_ev: threading.Event) -> None:
@@ -767,7 +904,35 @@ class SingleSlotGpuSupervisor:
             if mmproj.is_file():
                 cmd.extend(["--mmproj", str(mmproj)])
             return cmd, model
-        if role == "qwen":
+        if role == "ocr_fast":
+            fp = self._fast_tier_paths()
+            model = fp["lighton_model"]
+            mmproj = fp["lighton_mmproj_fast"]
+            slots = max(1, int(self.ocr_parallel_slots))
+            vram = float(self.machine_specs.get("vramGb") or 0.0)
+            per_slot = 5120 if (0.0 < vram <= 6.5) else 8192
+            ctx_val = slots * per_slot
+            rp = "1.0"
+            ngl = str(self.args.ocr_ngl)
+        elif role == "table_helper_fast":
+            fp = self._fast_tier_paths()
+            model = fp["table_helper_fast_model"]
+            mmproj = fp["table_helper_mmproj"]
+            slots = 1
+            vram = float(self.machine_specs.get("vramGb") or 0.0)
+            ctx_val = 6144 if (0.0 < vram <= 6.5) else 8192
+            rp = "1.05"
+            ngl = str(self.args.table_helper_ngl)
+        elif role == "qwen_fast":
+            fp = self._fast_tier_paths()
+            model = fp["qwen_fast_model"]
+            mmproj = fp["qwen_fast_mmproj"]
+            slots = 1
+            vram = float(self.machine_specs.get("vramGb") or 0.0)
+            ctx_val = 4096 if (0.0 < vram <= 6.5) else 8192
+            rp = "1.05"
+            ngl = str(self.args.qwen_ngl)
+        elif role == "qwen":
             model = Path(self.args.qwen_model)
             mmproj = Path(self.args.qwen_mmproj)
             slots = 1
@@ -812,9 +977,9 @@ class SingleSlotGpuSupervisor:
             "-ctv", "q8_0",
             "--no-warmup",
         ]
-        if role == "qwen":
+        if role in ("qwen", "qwen_fast"):
             cmd.extend(self._resolve_no_mmap_args())
-        if role in ("qwen", "table_helper"):
+        if role in ("qwen", "table_helper", "qwen_fast", "table_helper_fast"):
             cmd.extend(["--cache-reuse", "256"])
         if mmproj.is_file():
             cmd.extend(["--mmproj", str(mmproj)])
@@ -903,7 +1068,76 @@ class SingleSlotGpuSupervisor:
                 ]:
                     self._stop_slot_locked(dead_r)
 
-                if norm_role in SMALL_CO_RESIDENT_ROLES and self.co_residency_enabled:
+                if norm_role in FAST_CO_RESIDENT_ROLES and self.fast_co_residency_enabled:
+                    # Unload any legacy / exclusive non-fast roles first (bank_ocr, ocr, table_helper, qwen)
+                    for non_fast_r in [
+                        r for r in list(self.loaded_slots.keys())
+                        if r not in FAST_CO_RESIDENT_ROLES
+                    ]:
+                        self._stop_slot_locked(non_fast_r)
+                    # On 6 GB GPUs (max 2 resident fast slots): keep 'ocr_fast' pinned in Slot 1,
+                    # and swap only Slot 2 ('table_helper_fast' <-> 'qwen_fast')!
+                    if self.fast_max_resident_slots <= 2:
+                        if norm_role in FAST_SLOT2_ROLES:
+                            evict_list = [r for r in FAST_SLOT2_ROLES if r != norm_role and r in self.loaded_slots]
+                        else:
+                            # Loading 'ocr_fast': keep at most 1 Slot-2 sibling warm
+                            loaded_s2 = [r for r in FAST_SLOT2_ROLES if r in self.loaded_slots]
+                            evict_list = sorted(
+                                loaded_s2,
+                                key=lambda r: float((self.loaded_slots.get(r) or {}).get("last_used") or 0.0),
+                            )[:-1] if len(loaded_s2) > 1 else []
+                        for ev_r in evict_list:
+                            drain_deadline = time.monotonic() + 60.0
+                            with self.state_lock:
+                                while self.role_in_flight.get(ev_r, 0) > 0 and time.monotonic() < drain_deadline:
+                                    self.role_cond.wait(timeout=0.5)
+                            self._stop_slot_locked(ev_r)
+                    has_sibling = any(
+                        r in self.loaded_slots and r != norm_role
+                        for r in FAST_CO_RESIDENT_ROLES
+                    )
+                    try:
+                        p_fast = self._start_slot_locked(norm_role, coresident=has_sibling)
+                        self.refresh_live_vram()
+                        return p_fast
+                    except Exception as co_ex:
+                        if norm_role == "ocr_fast" and int(self.ocr_parallel_slots) > 1:
+                            print(
+                                f"[GPU Worker] Multi-slot ocr_fast start (-np {self.ocr_parallel_slots}) failed ({co_ex}); "
+                                "falling back to -np 1.",
+                                flush=True,
+                            )
+                            self.ocr_parallel_slots = 1
+                            if self.scheduler is not None:
+                                self.scheduler.set_group_concurrency("fast", 2)
+                                self.scheduler.set_group_concurrency("small", 1)
+                            self._stop_slot_locked("ocr_fast")
+                            try:
+                                p_fast = self._start_slot_locked("ocr_fast", coresident=has_sibling)
+                                self.refresh_live_vram()
+                                return p_fast
+                            except Exception as single_ex:
+                                co_ex = single_ex
+                        if not has_sibling:
+                            raise co_ex
+                        print(
+                            f"[GPU Worker] Co-resident fast start of '{norm_role}' failed ({co_ex}); "
+                            "falling back to single-slot fast mode.",
+                            flush=True,
+                        )
+                        drain_deadline = time.monotonic() + 60.0
+                        with self.state_lock:
+                            while any(
+                                cnt > 0 for r, cnt in self.role_in_flight.items() if r != norm_role
+                            ) and time.monotonic() < drain_deadline:
+                                self.role_cond.wait(timeout=0.5)
+                        self.fast_co_residency_enabled = False
+                        self._stop_current_locked()
+                        p_fast = self._start_slot_locked(norm_role, coresident=False)
+                        self.refresh_live_vram()
+                        return p_fast
+                elif norm_role in SMALL_CO_RESIDENT_ROLES and self.co_residency_enabled:
                     # Unload any exclusive slot ('qwen', 'bank_ocr', etc.), keep sibling small model warm
                     for exclusive_r in [
                         r for r in list(self.loaded_slots.keys())
@@ -1035,6 +1269,19 @@ class SingleSlotGpuSupervisor:
                 "loadedRoles": loaded_roles,
                 "coResident": len(loaded_roles) > 1,
                 "coResidencyEnabled": bool(self.co_residency_enabled),
+                "fastCoResidencyEnabled": bool(self.fast_co_residency_enabled),
+                "fastMaxResidentSlots": int(self.fast_max_resident_slots),
+                "fastTierReady": self.fast_tier_ready(),
+                "ocrFastReady": self.ocr_fast_ready(),
+                "tableHelperFastReady": self.table_helper_fast_ready(),
+                "qwenFastReady": self.qwen_fast_ready(),
+                "fastTierDownloading": bool(self.fast_tier_downloading),
+                "fastTierDownloadCurrent": str(self.fast_tier_download_current or ""),
+                "fastTierDownloadError": str(self.fast_tier_download_error or ""),
+                "fastTierFiles": self.fast_tier_files_status(),
+                "vramUsedMb": int(self._live_vram_used_mb),
+                "vramFreeMb": int(self._live_vram_free_mb),
+                "vramTotalMb": int(self._live_vram_total_mb),
                 "busyRequests": self.busy_requests,
                 "queueDepth": int(q_snap.get("total", 0)),
                 "queueByGroup": q_snap,
@@ -1056,7 +1303,7 @@ class SingleSlotGpuSupervisor:
                 "bankOcrDownloadError": str(self.bank_ocr_download_error or ""),
                 "bankOcrParallelSlots": int(self.bank_ocr_parallel_slots),
                 "bankOcrContextTokens": int(self._resolve_bank_ocr_ctx()),
-                "supportedRoles": ["ocr", "table_helper", "qwen", "bank_ocr"],
+                "supportedRoles": ["ocr", "table_helper", "qwen", "bank_ocr", "ocr_fast", "table_helper_fast", "qwen_fast"],
                 "rapidOcrReady": _is_worker_rapid_ocr_available(),
                 "llamaServerFound": Path(self.args.llama_server).is_file(),
                 "schedulerMode": "role_grouped",
@@ -1113,9 +1360,13 @@ def resolve_defaults() -> Dict[str, Path]:
         "llama_server": llama_srv or (base_rt / "llama_bin" / "llama-server.exe"),
         "lighton_model": md_eff / "lightonocr-2-1b" / "LightOnOCR-2-1B-Q8_0.gguf",
         "lighton_mmproj": md_eff / "lightonocr-2-1b" / "mmproj-LightOnOCR-2-1B-f16.gguf",
+        "lighton_mmproj_fast": md_eff / "lightonocr-2-1b" / "mmproj-LightOnOCR-2-1B-Q8_0.gguf",
         "qwen_model": md_eff / "qwen3-vl-4b" / "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
         "qwen_mmproj": md_eff / "qwen3-vl-4b" / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+        "qwen_fast_model": md_eff / "qwen3-vl-2b" / "Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+        "qwen_fast_mmproj": md_eff / "qwen3-vl-2b" / "mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf",
         "table_helper_model": md_eff / "glm-ocr" / "GLM-OCR-Q8_0.gguf",
+        "table_helper_fast_model": md_eff / "glm-ocr" / "GLM-OCR-Q4_K_M.gguf",
         "table_helper_mmproj": md_eff / "glm-ocr" / "mmproj-GLM-OCR-Q8_0.gguf",
         "bank_ocr_model": bank_model,
         "bank_ocr_mmproj": bank_mmproj,
@@ -1129,6 +1380,12 @@ def _normalize_role_name(role: str) -> str:
         return "bank_ocr"
     if "paddleocr" in r_low or r_low.startswith("bank_ocr") or r_low.startswith("bank-ocr"):
         return "bank_ocr"
+    if r_low in ("ocr_fast", "ocr-fast", "lighton_fast", "lighton-fast"):
+        return "ocr_fast"
+    if r_low in ("table_helper_fast", "table-helper-fast", "table_fast", "glm_fast", "glm-fast"):
+        return "table_helper_fast"
+    if r_low in ("qwen_fast", "qwen-fast", "qwen2b", "qwen-2b", "qwen3-vl-2b"):
+        return "qwen_fast"
     if r_low in ("qwen", "vision", "text"):
         return "qwen"
     if r_low in ("table_helper", "table-helper", "table", "glm_ocr", "glm-ocr"):
@@ -1136,8 +1393,12 @@ def _normalize_role_name(role: str) -> str:
     return "ocr"
 
 
-def _vram_group_for_role(role: str, *, co_resident_small: bool = True) -> str:
+def _vram_group_for_role(role: str, *, co_resident_small: bool = True, co_resident_fast: bool = True) -> str:
     norm = _normalize_role_name(role)
+    if norm in FAST_CO_RESIDENT_ROLES:
+        if co_resident_fast:
+            return "fast"
+        return norm
     if norm == "qwen":
         return "qwen"
     if norm == "bank_ocr":
@@ -1149,11 +1410,12 @@ def _vram_group_for_role(role: str, *, co_resident_small: bool = True) -> str:
 
 class _GpuRoleScheduler:
     """Groups co-resident 'small' requests (ocr + table_helper on >=7.5GB GPUs) together,
-    separates 'ocr' ('small') and 'table_helper' into dedicated VRAM batches on <=6.5GB GPUs
+    groups quantized 2-slot co-resident 'fast' requests (ocr_fast + table_helper_fast/qwen_fast on >=5.5GB GPUs),
+    separates legacy 'ocr' ('small') and 'table_helper' into dedicated VRAM batches on <=6.5GB GPUs
     to prevent WDDM shared-RAM thrashing, allows up to `bank_ocr_parallel` concurrent requests,
     and cycles fairly across exclusive groups so no role starves."""
 
-    _GROUPS = ("small", "table_helper", "qwen", "bank_ocr")
+    _GROUPS = ("fast", "small", "table_helper", "qwen", "bank_ocr", "ocr_fast", "table_helper_fast", "qwen_fast")
 
     def __init__(
         self,
@@ -1162,21 +1424,34 @@ class _GpuRoleScheduler:
         bank_ocr_parallel: int = 1,
         ocr_parallel: int = 1,
         co_resident_small: bool = True,
+        co_resident_fast: bool = True,
+        fast_max_slots: int = 2,
     ) -> None:
         self._cond = threading.Condition()
         self._active_count = 0
         self._current_group = initial_group if initial_group in self._GROUPS else "small"
         self._active_group = ""
         self._co_resident_small = bool(co_resident_small)
+        self._co_resident_fast = bool(co_resident_fast)
         self._waiters: Dict[str, deque[threading.Event]] = {
             g: deque() for g in self._GROUPS
         }
+        ocr_p = max(1, min(16, int(ocr_parallel or 1)))
+        slot2_p = 2 if int(fast_max_slots or 2) >= 3 else 1
         self._group_concurrency: Dict[str, int] = {
-            "small": max(1, min(16, int(ocr_parallel or 1))),
+            "fast": ocr_p + slot2_p,
+            "small": ocr_p,
             "table_helper": 1,
             "qwen": 1,
             "bank_ocr": max(1, min(16, int(bank_ocr_parallel or 1))),
+            "ocr_fast": ocr_p,
+            "table_helper_fast": 1,
+            "qwen_fast": 1,
         }
+        # Per-subslot semaphores inside 'fast' group so ocr_fast (Slot 1) runs in parallel
+        # with table_helper_fast/qwen_fast (Slot 2) without starvation or Slot-2 collision!
+        self._fast_ocr_sem = threading.Semaphore(ocr_p)
+        self._fast_slot2_sem = threading.Semaphore(slot2_p)
         self._group_streak = 0
         self._max_group_streak = max(1, int(max_group_streak))
 
@@ -1215,7 +1490,7 @@ class _GpuRoleScheduler:
             # back-to-back Qwen escalations never starve fast LightOnOCR bills.
             if cur == "qwen":
                 streak_cap = 1
-            elif cur in ("bank_ocr", "small") and cur_conc > 1:
+            elif cur in ("bank_ocr", "small", "fast") and cur_conc > 1:
                 streak_cap = max(self._max_group_streak, cur_conc * 4)
             else:
                 streak_cap = self._max_group_streak
@@ -1240,7 +1515,7 @@ class _GpuRoleScheduler:
         other = self._next_other_with_waiters(grp)
         if grp == "qwen":
             streak_cap = 1
-        elif grp in ("bank_ocr", "small") and max_conc > 1:
+        elif grp in ("bank_ocr", "small", "fast") and max_conc > 1:
             streak_cap = max(self._max_group_streak, max_conc * 4)
         else:
             streak_cap = self._max_group_streak
@@ -1255,7 +1530,11 @@ class _GpuRoleScheduler:
             ev.set()
 
     def acquire(self, role: str) -> None:
-        grp = _vram_group_for_role(role, co_resident_small=self._co_resident_small)
+        grp = _vram_group_for_role(
+            role,
+            co_resident_small=self._co_resident_small,
+            co_resident_fast=self._co_resident_fast,
+        )
         ev = threading.Event()
         with self._cond:
             self._waiters[grp].append(ev)
@@ -1274,11 +1553,21 @@ class _GpuRoleScheduler:
 
     @contextlib.contextmanager
     def slot(self, role: str):
-        self.acquire(role)
+        norm = _normalize_role_name(role)
+        sub_sem: Optional[threading.Semaphore] = None
+        if self._co_resident_fast and norm in FAST_CO_RESIDENT_ROLES:
+            sub_sem = self._fast_ocr_sem if norm == "ocr_fast" else self._fast_slot2_sem
+        if sub_sem is not None:
+            sub_sem.acquire()
         try:
-            yield
+            self.acquire(role)
+            try:
+                yield
+            finally:
+                self.release()
         finally:
-            self.release()
+            if sub_sem is not None:
+                sub_sem.release()
 
 
 def create_handler_class(
@@ -1344,6 +1633,12 @@ def create_handler_class(
                     items.append({"id": Path(sup.args.table_helper_model).stem, "object": "model", "owned_by": "aah-gpu-worker", "role": "table_helper"})
                 if Path(sup.args.qwen_model).is_file():
                     items.append({"id": Path(sup.args.qwen_model).stem, "object": "model", "owned_by": "aah-gpu-worker", "role": "qwen"})
+                if sup.ocr_fast_ready():
+                    items.append({"id": Path(sup.args.lighton_model).stem + "-fast", "object": "model", "owned_by": "aah-gpu-worker", "role": "ocr_fast"})
+                if sup.table_helper_fast_ready():
+                    items.append({"id": sup._fast_tier_paths()["table_helper_fast_model"].stem, "object": "model", "owned_by": "aah-gpu-worker", "role": "table_helper_fast"})
+                if sup.qwen_fast_ready():
+                    items.append({"id": sup._fast_tier_paths()["qwen_fast_model"].stem, "object": "model", "owned_by": "aah-gpu-worker", "role": "qwen_fast"})
                 self._send_json(200, {"object": "list", "data": items})
                 return
             self.send_response(404)
@@ -1364,6 +1659,15 @@ def create_handler_class(
                 norm_r = _normalize_role_name(role)
                 if norm_r == "bank_ocr" and not sup.bank_ocr_ready():
                     self._send_json(503, {"ok": False, "role": norm_r, "downloading": bool(sup.bank_ocr_downloading), "error": "bank_ocr_model_not_ready"})
+                    return
+                if norm_r == "ocr_fast" and not sup.ocr_fast_ready():
+                    self._send_json(503, {"ok": False, "role": norm_r, "downloading": bool(sup.fast_tier_downloading), "error": "ocr_fast_model_not_ready"})
+                    return
+                if norm_r == "table_helper_fast" and not sup.table_helper_fast_ready():
+                    self._send_json(503, {"ok": False, "role": norm_r, "downloading": bool(sup.fast_tier_downloading), "error": "table_helper_fast_model_not_ready"})
+                    return
+                if norm_r == "qwen_fast" and not sup.qwen_fast_ready():
+                    self._send_json(503, {"ok": False, "role": norm_r, "downloading": bool(sup.fast_tier_downloading), "error": "qwen_fast_model_not_ready"})
                     return
                 with sup.state_lock:
                     existing = sup.loaded_slots.get(norm_r)
@@ -1439,6 +1743,15 @@ def create_handler_class(
                     model_hint = str(req_json.get("model") or "").strip().lower()
                     role = "bank_ocr" if ("paddleocr" in model_hint or "bank_ocr" in model_hint or "bank-ocr" in model_hint) else "ocr"
                 norm_r = _normalize_role_name(role)
+                if norm_r == "ocr_fast" and not sup.ocr_fast_ready():
+                    self._send_json(503, {"ok": False, "role": norm_r, "downloading": bool(sup.fast_tier_downloading), "error": "ocr_fast_model_not_ready"})
+                    return
+                if norm_r == "table_helper_fast" and not sup.table_helper_fast_ready():
+                    self._send_json(503, {"ok": False, "role": norm_r, "downloading": bool(sup.fast_tier_downloading), "error": "table_helper_fast_model_not_ready"})
+                    return
+                if norm_r == "qwen_fast" and not sup.qwen_fast_ready():
+                    self._send_json(503, {"ok": False, "role": norm_r, "downloading": bool(sup.fast_tier_downloading), "error": "qwen_fast_model_not_ready"})
+                    return
                 with scheduler.slot(norm_r):
                     with sup.state_lock:
                         sup.busy_requests += 1
@@ -1511,9 +1824,13 @@ def main() -> int:
     p.add_argument("--llama-server", default=str(d["llama_server"]))
     p.add_argument("--lighton-model", default=str(d["lighton_model"]))
     p.add_argument("--lighton-mmproj", default=str(d["lighton_mmproj"]))
+    p.add_argument("--lighton-mmproj-fast", default=str(d["lighton_mmproj_fast"]))
     p.add_argument("--qwen-model", default=str(d["qwen_model"]))
     p.add_argument("--qwen-mmproj", default=str(d["qwen_mmproj"]))
+    p.add_argument("--qwen-fast-model", default=str(d["qwen_fast_model"]))
+    p.add_argument("--qwen-fast-mmproj", default=str(d["qwen_fast_mmproj"]))
     p.add_argument("--table-helper-model", default=str(d["table_helper_model"]))
+    p.add_argument("--table-helper-fast-model", default=str(d["table_helper_fast_model"]))
     p.add_argument("--table-helper-mmproj", default=str(d["table_helper_mmproj"]))
     p.add_argument("--bank-ocr-model", default=str(d["bank_ocr_model"]))
     p.add_argument("--bank-ocr-mmproj", default=str(d["bank_ocr_mmproj"]))
@@ -1531,6 +1848,8 @@ def main() -> int:
     p.add_argument("--no-auto-download-table-helper", dest="auto_download_table_helper", action="store_false")
     p.add_argument("--auto-download-bank-ocr", dest="auto_download_bank_ocr", action="store_true", default=True)
     p.add_argument("--no-auto-download-bank-ocr", dest="auto_download_bank_ocr", action="store_false")
+    p.add_argument("--auto-download-fast-tier", dest="auto_download_fast_tier", action="store_true", default=True)
+    p.add_argument("--no-auto-download-fast-tier", dest="auto_download_fast_tier", action="store_false")
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--idle-unload-sec", type=float, default=300.0)
     p.add_argument("--log-dir", default=str(d["log_dir"]))
@@ -1555,12 +1874,16 @@ def main() -> int:
         bank_ocr_parallel=sup.bank_ocr_parallel_slots,
         ocr_parallel=sup.ocr_parallel_slots,
         co_resident_small=sup.co_residency_enabled,
+        co_resident_fast=sup.fast_co_residency_enabled,
+        fast_max_slots=sup.fast_max_resident_slots,
     )
     sup.scheduler = scheduler
+    sup.refresh_live_vram()
 
     def _idle_reaper() -> None:
-        while not stop_ev.wait(10.0):
+        while not stop_ev.wait(5.0):
             sup.maybe_unload_idle(args.idle_unload_sec)
+            sup.refresh_live_vram()
 
     threading.Thread(target=_idle_reaper, daemon=True).start()
     Handler = create_handler_class(sup, scheduler, api_key)
@@ -1589,6 +1912,7 @@ def main() -> int:
     print(f"[GPU Worker] Bank OCR   : {args.bank_ocr_model} (parallelSlots={sup.bank_ocr_parallel_slots}, ctx={sup._resolve_bank_ocr_ctx()})", flush=True)
     sup.start_table_helper_download_bg(stop_ev)
     sup.start_bank_ocr_download_bg(stop_ev)
+    sup.start_fast_tier_download_bg(stop_ev)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
