@@ -1,0 +1,186 @@
+<Window x:Class="InvoiceVisionChild.App.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="InvoiceVision Child — Settings &amp; Updates"
+        Height="560" Width="740" MinHeight="480" MinWidth="640"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="CanResize"
+        Background="{StaticResource BgBrush}">
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,10">
+            <StackPanel>
+                <TextBlock Text="InvoiceVision Child Settings" FontSize="18" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}"/>
+                <TextBlock Text="Configure Remote GPU Worker, extraction defaults, local cache, and check for verified GitHub updates."
+                           FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,2,0,0"/>
+            </StackPanel>
+        </DockPanel>
+
+        <!-- Tabs -->
+        <TabControl x:Name="SettingsTabs" Grid.Row="1">
+            <!-- Tab 1: Remote GPU Worker -->
+            <TabItem Header="Remote GPU &amp; Speed">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12">
+                        <Border Background="{StaticResource CardBrush}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="Remote LAN GPU Worker (e.g. Suraj RTX 3050)" FontWeight="Bold" FontSize="13.5" Margin="0,0,0,6"/>
+                                <TextBlock Text="Stored in %LOCALAPPDATA%\InvoiceVisionChild\remote_gpu.json (shared with AAH Mobile Link and preserved across updates)."
+                                           FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+
+                                <CheckBox x:Name="RemoteGpuEnabledCheck" Content="Enable Remote GPU Worker (100% GPU OCR, GLM-OCR, and Qwen3-VL-4B)" FontWeight="SemiBold" Margin="0,0,0,10"/>
+
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="135"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="GPU Worker URL:" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="RemoteGpuUrlBox" Grid.Column="1" Padding="6,4" ToolTip="Example: http://192.168.1.11:8081"/>
+                                </Grid>
+
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="135"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="12"/>
+                                        <ColumnDefinition Width="115"/>
+                                        <ColumnDefinition Width="90"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="Host Name (DHCP):" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="RemoteGpuHostBox" Grid.Column="1" Padding="6,4" ToolTip="Windows PC name (e.g. Suraj) for automatic DHCP IP recovery"/>
+                                    <TextBlock Grid.Column="3" Text="Health Timeout (s):" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="HealthTimeoutBox" Grid.Column="4" Padding="6,4"/>
+                                </Grid>
+
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="135"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="API Key (optional):" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="RemoteGpuApiKeyBox" Grid.Column="1" Padding="6,4"/>
+                                </Grid>
+
+                                <CheckBox x:Name="AutoDetectLocalGpuCheck" Content="Auto-detect local GPU worker (127.0.0.1:8081) when running on a GPU PC" Margin="0,0,0,6"/>
+                                <CheckBox x:Name="FallbackCpuCheck" Content="Allow automatic local CPU fallback only if Remote GPU is completely offline" Margin="0,0,0,10"/>
+
+                                <WrapPanel Orientation="Horizontal">
+                                    <Button x:Name="TestGpuBtn" Content="Test GPU Connection" Click="TestGpu_Click" Style="{StaticResource PrimaryButtonStyle}" Padding="12,5" Margin="0,0,8,0"/>
+                                    <Button Content="Open remote_gpu.json Folder" Click="OpenConfigFolder_Click" Padding="10,5"/>
+                                </WrapPanel>
+
+                                <Border Background="#F8FAFC" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="6" Padding="9,7" Margin="0,10,0,0">
+                                    <TextBlock x:Name="GpuProbeStatusText" Text="Click 'Test GPU Connection' to inspect live worker version, VRAM, and loaded models."
+                                               FontSize="12" TextWrapping="Wrap" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 2: OCR & Runtime -->
+            <TabItem Header="OCR &amp; Runtime">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12">
+                        <Border Background="{StaticResource CardBrush}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="Extraction Defaults" FontWeight="Bold" FontSize="13.5" Margin="0,0,0,8"/>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="170"/>
+                                        <ColumnDefinition Width="220"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="Default extraction mode:" VerticalAlignment="Center"/>
+                                    <ComboBox x:Name="DefaultModeCombo" Grid.Column="1" Padding="6,4">
+                                        <ComboBoxItem Content="Hybrid Auto (Full Accuracy)" Tag="hybrid"/>
+                                        <ComboBoxItem Content="Fast (LightOn 1B only)" Tag="fast"/>
+                                    </ComboBox>
+                                </Grid>
+                                <CheckBox x:Name="BypassCacheCheck" Content="Always bypass local OCR cache on manual Extract (force fresh GPU scan)" Margin="0,4,0,6"/>
+                                <CheckBox x:Name="AutoCheckUpdatesCheck" Content="Check for newer InvoiceVision updates automatically when opening app" Margin="0,2,0,0"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{StaticResource CardBrush}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="8" Padding="14">
+                            <StackPanel>
+                                <TextBlock Text="Local Runtime &amp; Cache" FontWeight="Bold" FontSize="13.5" Margin="0,0,0,6"/>
+                                <TextBlock x:Name="RuntimeSummaryText" FontSize="12" FontWeight="SemiBold" Margin="0,0,0,8" TextWrapping="Wrap"/>
+                                <TextBox x:Name="RuntimePathsBox" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True" Height="115"
+                                         VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="11.5" Background="#F8FAFC" Padding="8"/>
+                                <WrapPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                    <Button Content="Clear OCR Cache" Click="ClearCache_Click" Padding="10,5" Margin="0,0,8,0"/>
+                                    <Button Content="Open Cache Folder" Click="OpenCacheFolder_Click" Padding="10,5" Margin="0,0,8,0"/>
+                                    <Button Content="Open Worker Logs" Click="OpenLogsFolder_Click" Padding="10,5"/>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 3: Updates & About -->
+            <TabItem x:Name="UpdatesTab" Header="Updates &amp; About">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12">
+                        <Border Background="{StaticResource CardBrush}" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="8" Padding="14">
+                            <StackPanel>
+                                <TextBlock Text="InvoiceVision Child — Version &amp; Updates" FontWeight="Bold" FontSize="14" Margin="0,0,0,8"/>
+
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="165"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+                                    <TextBlock Text="Installed App Version:" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,3"/>
+                                    <TextBlock x:Name="InstalledVersionText" Grid.Column="1" FontWeight="Bold" Foreground="#1E40AF" Margin="0,3"/>
+
+                                    <TextBlock Grid.Row="1" Text="Remote GPU Worker:" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,3"/>
+                                    <TextBlock x:Name="RemoteWorkerVersionText" Grid.Row="1" Grid.Column="1" FontWeight="SemiBold" Margin="0,3" Text="Not checked yet"/>
+
+                                    <TextBlock Grid.Row="2" Text="Update Channel:" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,3"/>
+                                    <TextBlock Grid.Row="2" Grid.Column="1" Text="GitHub Releases · SHA-256 Verified (preserves Runtime\ models)" Margin="0,3"/>
+                                </Grid>
+
+                                <WrapPanel Orientation="Horizontal" Margin="0,4,0,10">
+                                    <Button x:Name="CheckUpdatesBtn" Content="↻ Check for Updates Now" Click="CheckUpdates_Click" Style="{StaticResource PrimaryButtonStyle}" Padding="12,6" Margin="0,0,8,0"/>
+                                    <Button x:Name="InstallUpdateBtn" Content="Download &amp; Install Update" Click="InstallUpdate_Click" IsEnabled="False" Background="#059669" Foreground="White" BorderBrush="#047857" Padding="12,6" FontWeight="SemiBold"/>
+                                </WrapPanel>
+
+                                <Border Background="#F8FAFC" BorderBrush="{StaticResource BorderBrushLight}" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+                                    <TextBlock x:Name="UpdateStatusText" Text="Click 'Check for Updates Now' to query the latest verified GitHub release."
+                                               FontSize="12" TextWrapping="Wrap"/>
+                                </Border>
+
+                                <TextBlock Text="Release Notes:" FontWeight="SemiBold" FontSize="12" Margin="0,4,0,4"/>
+                                <TextBox x:Name="ReleaseNotesBox" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True" Height="150"
+                                         VerticalScrollBarVisibility="Auto" FontSize="11.5" Background="#F8FAFC" Padding="8"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+
+        <!-- Footer Buttons -->
+        <DockPanel Grid.Row="2" Margin="0,12,0,0">
+            <TextBlock x:Name="DialogStatusText" VerticalAlignment="Center" Foreground="{StaticResource TextSecondaryBrush}" FontSize="12" Text=""/>
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="Cancel" Click="Cancel_Click" Padding="14,6" Margin="0,0,8,0"/>
+                <Button Content="Save Settings" Click="Save_Click" Style="{StaticResource PrimaryButtonStyle}" Padding="16,6"/>
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</Window>

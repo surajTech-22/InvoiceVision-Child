@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text.Json;
 using InvoiceVisionChild.App;
 using InvoiceVisionChild.Contracts;
@@ -28,7 +29,8 @@ internal static class Program
             ("v2.10.13 multi-box discount isolation, e-Invoice category aliases, and inter-state IGST blocking check", TestV21013MultiBoxDiscountEinvoiceAndInterstateIgst),
             ("v2.10.14 multi-box snapshot isolation & UPI QR GST breakdown verification", TestV21014MultiBoxAndUpiBreakdown),
             ("v2.10.23 AgentCalculationEngine preserves distinct per-row discounts instead of flat pro-rata clobber", TestV21023PreserveDistinctPerRowDiscounts),
-            ("v2.10.25 Verification error promotion, PostTaxDiscount reconciliation, and ForceDeepRerun request contract", TestV21025ErrorPromotionPostTaxDiscountAndForceDeepRerun)
+            ("v2.10.25 Verification error promotion, PostTaxDiscount reconciliation, and ForceDeepRerun request contract", TestV21025ErrorPromotionPostTaxDiscountAndForceDeepRerun),
+            ("v2.10.56 InvoiceVisionSettingsStore BOM-free GPU config round-trip and InvoiceVisionUpdateService checks", TestV21056SettingsStoreAndUpdateService)
         };
 
         var passed = 0;
@@ -1528,5 +1530,89 @@ internal static class Program
         var json = JsonSerializer.Serialize(req);
         var roundTrip = JsonSerializer.Deserialize<InvoiceExtractionRequest>(json);
         Check(roundTrip is { ForceFreshOcr: true, ForceDeepRerun: true }, "ForceDeepRerun must serialize and deserialize cleanly.");
+    }
+
+    private static void TestV21056SettingsStoreAndUpdateService()
+    {
+        var tmpRoot = Path.Combine(Path.GetTempPath(), "iv_test_v21056_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpRoot);
+        try
+        {
+            // 1. SaveRemoteGpuConfig writes BOM-free UTF-8 and preserves secondary nodes
+            var gpuPath = Path.Combine(tmpRoot, "remote_gpu.json");
+            File.WriteAllText(gpuPath, """
+            {
+              "enabled": true,
+              "url": "http://192.168.1.11:8081",
+              "hostName": "Suraj",
+              "nodes": [
+                { "enabled": true, "url": "http://192.168.1.11:8081", "hostName": "Suraj" },
+                { "enabled": true, "url": "http://192.168.1.25:8081", "hostName": "BackupGpu" }
+              ]
+            }
+            """);
+            InvoiceVisionSettingsStore.SaveRemoteGpuConfig(new RemoteGpuConfig
+            {
+                Enabled = true,
+                Url = "192.168.1.11:8081/v1",
+                HostName = "Suraj",
+                ApiKey = "secret-key",
+                HealthTimeoutSec = 5.0,
+                FallbackToLocalCpu = false,
+                AutoDetectLocalGpu = true
+            }, gpuPath);
+
+            var rawBytes = File.ReadAllBytes(gpuPath);
+            Check(rawBytes.Length > 0 && rawBytes[0] == 0x7B, "remote_gpu.json must be BOM-free UTF-8 starting with '{'");
+            var loaded = InvoiceVisionSettingsStore.LoadRemoteGpuConfig(gpuPath);
+            Check(loaded.Enabled && loaded.Url == "http://192.168.1.11:8081", "URL should normalize cleanly: " + loaded.Url);
+            Check(loaded.HostName == "Suraj" && loaded.ApiKey == "secret-key" && !loaded.FallbackToLocalCpu, "Loaded fields mismatch");
+            Check(File.ReadAllText(gpuPath).Contains("BackupGpu", StringComparison.Ordinal), "Secondary node must be preserved on save");
+
+            // 2. App settings round-trip + ClearOcrCache
+            var appPath = Path.Combine(tmpRoot, "app_settings.json");
+            InvoiceVisionSettingsStore.SaveAppSettings(new InvoiceVisionAppSettings
+            {
+                DefaultMode = "fast",
+                AlwaysBypassOcrCache = true,
+                AutoCheckUpdatesOnStartup = false
+            }, appPath);
+            var loadedApp = InvoiceVisionSettingsStore.LoadAppSettings(appPath);
+            Check(loadedApp.DefaultMode == "fast" && loadedApp.AlwaysBypassOcrCache && !loadedApp.AutoCheckUpdatesOnStartup, "App settings round-trip failed");
+
+            var cacheDir = Path.Combine(tmpRoot, "ocr_cache");
+            Directory.CreateDirectory(cacheDir);
+            File.WriteAllText(Path.Combine(cacheDir, "a.json"), "{}");
+            File.WriteAllText(Path.Combine(cacheDir, "b.json"), "{}");
+            Check(InvoiceVisionSettingsStore.ClearOcrCache(cacheDir) == 2, "ClearOcrCache should delete both files");
+
+            // 3. InvoiceVisionUpdateService version comparison + trusted URL + protocol check
+            Check(InvoiceVisionUpdateService.IsNewer("v2.10.57", "2.10.56"), "v2.10.57 must be newer than 2.10.56");
+            Check(!InvoiceVisionUpdateService.IsNewer("v2.10.56", "2.10.56"), "Same version must not be newer");
+            Check(InvoiceVisionUpdateService.IsTrustedAssetUrl(
+                "https://github.com/surajTech-22/InvoiceVision-Child/releases/download/v2.10.56/InvoiceVisionChild-v2.10.56-win-x64.zip",
+                "v2.10.56",
+                "InvoiceVisionChild-v2.10.56-win-x64.zip"), "Valid GitHub release asset URL must pass");
+            Check(!InvoiceVisionUpdateService.IsTrustedAssetUrl("http://evil.example/a.zip", "v2.10.56", "a.zip"), "Untrusted URL must fail");
+
+            var validManifest = JsonSerializer.Serialize(new
+            {
+                protocol = InvoiceVisionUpdateService.Protocol,
+                repository = "surajTech-22/InvoiceVision-Child",
+                release = "v2.10.56",
+                version = "2.10.56",
+                asset = "InvoiceVisionChild-v2.10.56-win-x64.zip",
+                sha256 = new string('a', 64),
+                verification = "github-release-sha256-v1",
+                automatic_install_allowed = true
+            });
+            Check(InvoiceVisionUpdateService.IsProtocolAccepted(validManifest, "v2.10.56", out var asset, out var sha)
+                  && asset == "InvoiceVisionChild-v2.10.56-win-x64.zip" && sha.Length == 64,
+                "Valid manifest must be accepted");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpRoot, true); } catch { }
+        }
     }
 }

@@ -176,6 +176,46 @@ public partial class MainWindow : Window
     private async void RunHybrid_Click(object sender, RoutedEventArgs e) => await RunExtractionAsync("hybrid");
     private async void RunFast_Click(object sender, RoutedEventArgs e) => await RunExtractionAsync("fast");
 
+    private void OpenSettings_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new SettingsWindow(_runtime) { Owner = this };
+        if (dlg.ShowDialog() == true && dlg.SettingsSaved)
+        {
+            StatusFooterText.Text = "Settings saved (Remote GPU & OCR preferences updated).";
+        }
+    }
+
+    private async void CheckUpdatesToolbar_Click(object sender, RoutedEventArgs e)
+    {
+        CheckUpdatesToolbarBtn.IsEnabled = false;
+        StatusFooterText.Text = "Checking GitHub for verified InvoiceVision Child updates...";
+        try
+        {
+            var asmVer = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+            var curVer = asmVer is not null ? $"{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "2.10.56";
+            var res = await InvoiceVisionUpdateService.CheckForUpdatesAsync(curVer);
+            StatusFooterText.Text = res.Success ? res.Summary : ("Update check failed: " + res.Error);
+            if (res.Success && res.IsUpdateAvailable)
+            {
+                var dlg = new SettingsWindow(_runtime, openOnUpdatesTab: true, preloadedCheck: res) { Owner = this };
+                dlg.ShowDialog();
+            }
+            else
+            {
+                System.Windows.MessageBox.Show(
+                    this,
+                    res.Success ? res.Summary : ("Could not check for updates:\n" + res.Error),
+                    "InvoiceVision Child Updates",
+                    MessageBoxButton.OK,
+                    res.Success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            }
+        }
+        finally
+        {
+            CheckUpdatesToolbarBtn.IsEnabled = true;
+        }
+    }
+
     private void CancelRun_Click(object sender, RoutedEventArgs e)
     {
         _runCts?.Cancel();
@@ -200,6 +240,7 @@ public partial class MainWindow : Window
         SetBusy(true);
         try
         {
+            var appPrefs = InvoiceVisionSettingsStore.LoadAppSettings();
             var isManualRerun = _currentResult is not null &&
                                 (_currentResult.Rows.Count > 0 ||
                                  _currentResult.InvoiceTotal > 0m ||
@@ -213,7 +254,7 @@ public partial class MainWindow : Window
                 FinancialYear = _launch.FinancialYear,
                 ScanId = _launch.ScanId,
                 Mode = mode,
-                ForceFreshOcr = isManualRerun,
+                ForceFreshOcr = isManualRerun || appPrefs.AlwaysBypassOcrCache,
                 ForceDeepRerun = isManualRerun,
                 MemoryDbPath = ResolveDefaultMemoryDbPath(),
                 SourceFiles = _sourceFiles.ToList(),

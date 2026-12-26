@@ -45,7 +45,9 @@
                     <Button x:Name="RunHybridBtn" Content="Extract (Hybrid Auto)" Click="RunHybrid_Click" Style="{StaticResource PrimaryButtonStyle}" Margin="0,0,6,2"/>
                     <Button x:Name="RunFastBtn" Content="Fast (LightOn 1B)" Click="RunFast_Click" Margin="0,0,6,2"/>
                     <Button x:Name="CancelRunBtn" Content="Cancel" Click="CancelRun_Click" IsEnabled="False" Margin="0,0,8,2"/>
-                    <ToggleButton x:Name="FullScreenBtn" Content="⛶ Full Screen" Click="FullScreenBtn_Click" ToolTip="Toggle Full Screen Window (F11)" Padding="8,4" Margin="0,0,0,2"/>
+                    <ToggleButton x:Name="FullScreenBtn" Content="⛶ Full Screen" Click="FullScreenBtn_Click" ToolTip="Toggle Full Screen Window (F11)" Padding="8,4" Margin="0,0,8,2"/>
+                    <Button x:Name="SettingsBtn" Content="⚙ Settings" Click="OpenSettings_Click" ToolTip="Configure Remote GPU Worker, OCR Cache, and Preferences" Padding="9,4" Margin="0,0,6,2"/>
+                    <Button x:Name="CheckUpdatesToolbarBtn" Content="↻ Check Updates" Click="CheckUpdatesToolbar_Click" ToolTip="Check GitHub for verified InvoiceVision Child updates now" Padding="9,4" Margin="0,0,0,2"/>
                 </WrapPanel>
             </Grid>
         </Border>
