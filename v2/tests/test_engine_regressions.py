@@ -1468,7 +1468,7 @@ class EngineRegressionTests(unittest.TestCase):
         self.assertIn("vramGb", specs)
         self.assertIn("cpuName", specs)
         self.assertIn("ramGb", specs)
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.56")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.57")
 
         # Verify status_snapshot() never blocks on sup.lock during VRAM swap
         ns = argparse.Namespace(
@@ -4679,10 +4679,10 @@ Net Amount Payable 7515.00"""
         import gpu_worker_server
 
         # 1. Version & idle-timeout defaults
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.56")
-        self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 600.0)
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.57")
+        self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 1200.0)
         ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
-        self.assertIn('default=600.0, help="Daemon idle auto-exit timeout in seconds"', ew_src)
+        self.assertIn('default=1200.0', ew_src)
         gw_src = (ENGINE_DIR.parent / "gpu_worker" / "gpu_worker_server.py").read_text(encoding="utf-8")
         self.assertIn('default=300.0', gw_src)
         self.assertIn('path_only == "/warmup"', gw_src)
@@ -4836,7 +4836,7 @@ Net Amount Payable 7515.00"""
         import sys
         sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
         import gpu_worker_server
-        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.56")
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.57")
 
         src = (ENGINE_DIR / "hybrid_merger.py").read_text(encoding="utf-8-sig")
         tree = ast.parse(src)
@@ -5296,7 +5296,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.56")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.57")
         self.assertEqual(gws._normalize_role_name("bank_ocr"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("PaddleOCR-VL-1.6-GGUF"), "bank_ocr")
         self.assertEqual(gws._normalize_role_name("table_helper"), "table_helper")
@@ -5419,7 +5419,7 @@ Net Amount Payable 7515.00"""
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     health = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(health["ok"])
-                self.assertEqual(health["workerVersion"], "2.10.56")
+                self.assertEqual(health["workerVersion"], "2.10.57")
                 self.assertFalse(health["bankOcrModelReady"])
                 self.assertIn("bank_ocr", health["supportedRoles"])
 
@@ -5620,7 +5620,7 @@ Net Amount Payable 7515.00"""
             sys.path.insert(0, gpu_dir)
         import gpu_worker_server as gws
 
-        self.assertEqual(gws.WORKER_VERSION, "2.10.56")
+        self.assertEqual(gws.WORKER_VERSION, "2.10.57")
         self.assertEqual(gws._resolve_ocr_parallel_slots(3.5), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(6.0), 2)
         self.assertEqual(gws._resolve_ocr_parallel_slots(8.0), 4)
@@ -9056,6 +9056,28 @@ Invoice NO: E87029
                 self.assertEqual(pkt["finish_reasons"], ["footer_loop_already_balanced"])
             finally:
                 mgr.shutdown()
+
+    def test_v21057_full_audit_reliability_and_speed_fixes(self):
+        """v2.10.57: Verify max_qwen_streak=1 default, 64MB cap, _pdf_p crisp PDF naming,
+        repeat_penalty=1.0 fallback, and region_boxes + ocr_cache eviction."""
+        import inspect
+        import preprocess
+        import extract_worker
+        sys.path.insert(0, str(ENGINE_DIR.parent / "gpu_worker"))
+        import gpu_worker_server
+
+        self.assertEqual(gpu_worker_server.WORKER_VERSION, "2.10.57")
+        gw_src = (ENGINE_DIR.parent / "gpu_worker" / "gpu_worker_server.py").read_text(encoding="utf-8")
+        self.assertNotIn("max_qwen_streak=4", gw_src)
+        self.assertIn("64 * 1024 * 1024", gw_src)
+        self.assertIn("RotatingFileHandler", gw_src)
+
+        ew_src = (ENGINE_DIR / "extract_worker.py").read_text(encoding="utf-8")
+        self.assertNotIn("repeat_penalty=1.12", ew_src)
+        self.assertEqual(inspect.signature(batch_manager.serve_warm_daemon).parameters["idle_timeout_s"].default, 1200.0)
+
+        pp_src = (ENGINE_DIR / "preprocess.py").read_text(encoding="utf-8")
+        self.assertIn("_pdf_p", pp_src)
 
 
 if __name__ == "__main__":

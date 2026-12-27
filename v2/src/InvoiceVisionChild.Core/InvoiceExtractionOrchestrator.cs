@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -15,6 +16,224 @@ public static class InvoiceExtractionOrchestrator
         WriteIndented = true,
         PropertyNameCaseInsensitive = true
     };
+
+    private static readonly HttpClient WarmDaemonHttp = new()
+    {
+        Timeout = Timeout.InfiniteTimeSpan
+    };
+
+    private static async Task<int> TryGetLiveWarmDaemonPortAsync(string sharedCacheDir, CancellationToken cancellationToken)
+    {
+        var daemonInfoPath = Path.Combine(sharedCacheDir, "warm_daemon.json");
+        if (!File.Exists(daemonInfoPath)) return 0;
+        try
+        {
+            var raw = await File.ReadAllTextAsync(daemonInfoPath, cancellationToken).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(raw);
+            if (!doc.RootElement.TryGetProperty("port", out var pEl) || !pEl.TryGetInt32(out var port) || port <= 0)
+                return 0;
+            using var pingCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            pingCts.CancelAfter(TimeSpan.FromMilliseconds(800));
+            using var resp = await WarmDaemonHttp.GetAsync($"http://127.0.0.1:{port}/health", pingCts.Token).ConfigureAwait(false);
+            return resp.IsSuccessStatusCode ? port : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static async Task<bool> TrySubmitDirectToWarmDaemonAsync(
+        int port,
+        InvoiceExtractionRequest request,
+        OcrRuntimePaths runtime,
+        string[] resolvedFiles,
+        string workDir,
+        string workerOutput,
+        string modeArg,
+        Action<int, string>? onProgress,
+        CancellationToken cancellationToken)
+    {
+        var invoiceId = Path.GetFileName(workDir) + "_" + Path.GetFileNameWithoutExtension(workerOutput);
+        var extraGstins = request.ClientAdditionalGstins is { Count: > 0 }
+            ? string.Join(",", request.ClientAdditionalGstins.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()))
+            : string.Empty;
+
+        var reqPayload = new Dictionary<string, object?>
+        {
+            ["invoiceId"] = invoiceId,
+            ["inputs"] = resolvedFiles,
+            ["output"] = workerOutput,
+            ["workDir"] = workDir,
+            ["mode"] = modeArg,
+            ["clientGstin"] = request.ClientGstin ?? string.Empty,
+            ["clientName"] = request.ClientName ?? string.Empty,
+            ["clientAdditionalGstins"] = extraGstins,
+            ["financialYear"] = (request.FinancialYear ?? string.Empty).Trim(),
+            ["direction"] = string.IsNullOrWhiteSpace(request.DirectionHint) ? "Auto" : request.DirectionHint,
+            ["memoryDb"] = string.IsNullOrWhiteSpace(request.MemoryDbPath) ? string.Empty : Path.GetFullPath(request.MemoryDbPath),
+            ["cachedOcrJson"] = null,
+            ["bypassOcrCache"] = request.ForceFreshOcr || request.ForceDeepRerun,
+            ["forceDeepRerun"] = request.ForceDeepRerun,
+            ["textModel"] = File.Exists(runtime.QwenModel) ? runtime.QwenModel : string.Empty,
+            ["mmprojPath"] = File.Exists(runtime.QwenMmproj) ? runtime.QwenMmproj : string.Empty
+        };
+
+        var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(reqPayload);
+        onProgress?.Invoke(6, "Submitting directly to warm local OCR daemon...");
+
+        using var extractCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var maxWallMinutes = Math.Clamp(resolvedFiles.Length * 12, 45, 240);
+        extractCts.CancelAfter(TimeSpan.FromMinutes(maxWallMinutes));
+
+        using var reqMsg = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}/extract")
+        {
+            Content = new ByteArrayContent(jsonBytes)
+        };
+        reqMsg.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+
+        var postTask = WarmDaemonHttp.SendAsync(reqMsg, extractCts.Token);
+        var stagePct = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["QUEUED"] = 10,
+            ["PREP_QR"] = 20,
+            ["VISUAL_OCR"] = 45,
+            ["CATEGORY_DISPATCH"] = 70,
+            ["PEER_SUBAGENTS"] = 78,
+            ["AUDIT"] = 85,
+            ["SELF_CORRECT"] = 90,
+            ["FINAL_HANDOFF"] = 96
+        };
+        var lastStage = string.Empty;
+        while (!postTask.IsCompleted)
+        {
+            try
+            {
+                await Task.WhenAny(postTask, Task.Delay(750, extractCts.Token)).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            if (postTask.IsCompleted) break;
+            try
+            {
+                using var pCts = CancellationTokenSource.CreateLinkedTokenSource(extractCts.Token);
+                pCts.CancelAfter(TimeSpan.FromMilliseconds(1500));
+                using var pr = await WarmDaemonHttp.GetAsync($"http://127.0.0.1:{port}/progress?invoiceId={Uri.EscapeDataString(invoiceId)}", pCts.Token).ConfigureAwait(false);
+                if (pr.IsSuccessStatusCode)
+                {
+                    var prTxt = await pr.Content.ReadAsStringAsync(pCts.Token).ConfigureAwait(false);
+                    using var pDoc = JsonDocument.Parse(prTxt);
+                    var stage = ReadStr(pDoc.RootElement, "stage");
+                    if (!string.IsNullOrWhiteSpace(stage) && !string.Equals(stage, lastStage, StringComparison.OrdinalIgnoreCase))
+                    {
+                        lastStage = stage;
+                        onProgress?.Invoke(stagePct.GetValueOrDefault(stage, 50), $"Warm daemon stage: {stage}");
+                    }
+                }
+            }
+            catch { }
+        }
+
+        using var postResp = await postTask.ConfigureAwait(false);
+        if (!postResp.IsSuccessStatusCode || !File.Exists(workerOutput))
+            return false;
+
+        // Check whether the daemon output is already complete or needs Qwen escalation / 2-stage cross-check
+        var outRaw = await File.ReadAllTextAsync(workerOutput, extractCts.Token).ConfigureAwait(false);
+        using var outDoc = JsonDocument.Parse(outRaw);
+        var outRoot = outDoc.RootElement;
+        if (modeArg == "fast" || ReadBool(outRoot, "separateInvoicesDetected"))
+            return true;
+
+        var auditEl = outRoot.TryGetProperty("audit", out var aEl) && aEl.ValueKind == JsonValueKind.Object ? aEl : default;
+        var fullyBalanced = auditEl.ValueKind == JsonValueKind.Object && ReadBool(auditEl, "fully_balanced");
+        var missingDate = auditEl.ValueKind == JsonValueKind.Object && ReadBool(auditEl, "missing_invoice_date");
+        var needsCrossCheck = auditEl.ValueKind == JsonValueKind.Object && ReadBool(auditEl, "needs_ai_crosscheck");
+        var stage2Done = auditEl.ValueKind == JsonValueKind.Object &&
+                         auditEl.TryGetProperty("two_stage_verification", out var tsEl) &&
+                         tsEl.ValueKind == JsonValueKind.Object &&
+                         ReadBool(tsEl, "stage2AiCrossChecked");
+
+        if (fullyBalanced && !missingDate && (!needsCrossCheck || stage2Done))
+            return true;
+
+        // Escalate via the same warm daemon when Qwen is needed (avoiding any Python CLI spawn!)
+        if ((!fullyBalanced || missingDate) && runtime.HasQwenHybrid)
+        {
+            var traceEl = outRoot.TryGetProperty("agentPipelineTrace", out var trEl) && trEl.ValueKind == JsonValueKind.Object ? trEl : default;
+            var qwenUsed = traceEl.ValueKind == JsonValueKind.Object && ReadBool(traceEl, "qwenPassUsed");
+            var tableClean = auditEl.ValueKind == JsonValueKind.Object &&
+                             ReadBool(auditEl, "taxable_match") &&
+                             ReadBool(auditEl, "tax_match") &&
+                             ReadBool(auditEl, "slab_match") &&
+                             ReadBool(auditEl, "grand_balanced");
+            if (!(qwenUsed && tableClean))
+            {
+                onProgress?.Invoke(78, "Warm daemon escalating unresolved bill to Qwen3-VL-4B...");
+                var escBody = JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object?>
+                {
+                    ["workerOutput"] = workerOutput,
+                    ["qwenModel"] = runtime.QwenModel,
+                    ["qwenMmproj"] = runtime.QwenMmproj,
+                    ["workDir"] = workDir,
+                    ["clientGstin"] = request.ClientGstin ?? string.Empty,
+                    ["clientName"] = request.ClientName ?? string.Empty,
+                    ["clientAdditionalGstins"] = extraGstins,
+                    ["financialYear"] = (request.FinancialYear ?? string.Empty).Trim(),
+                    ["direction"] = string.IsNullOrWhiteSpace(request.DirectionHint) ? "Auto" : request.DirectionHint,
+                    ["memoryDb"] = string.IsNullOrWhiteSpace(request.MemoryDbPath) ? string.Empty : Path.GetFullPath(request.MemoryDbPath),
+                    ["waitOffsetSec"] = 0.0
+                });
+                using var escReq = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}/escalate-qwen")
+                {
+                    Content = new ByteArrayContent(escBody)
+                };
+                escReq.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                using var escResp = await WarmDaemonHttp.SendAsync(escReq, extractCts.Token).ConfigureAwait(false);
+                if (!escResp.IsSuccessStatusCode)
+                    return false;
+            }
+        }
+
+        // Re-check whether Stage-2 AI cross-check is still needed after escalation
+        var latestRaw = await File.ReadAllTextAsync(workerOutput, extractCts.Token).ConfigureAwait(false);
+        using var latestDoc = JsonDocument.Parse(latestRaw);
+        var lAudit = latestDoc.RootElement.TryGetProperty("audit", out var laEl) && laEl.ValueKind == JsonValueKind.Object ? laEl : default;
+        var lNeedsXv = lAudit.ValueKind == JsonValueKind.Object && ReadBool(lAudit, "needs_ai_crosscheck");
+        var lStage2Done = lAudit.ValueKind == JsonValueKind.Object &&
+                          lAudit.TryGetProperty("two_stage_verification", out var ltsEl) &&
+                          ltsEl.ValueKind == JsonValueKind.Object &&
+                          ReadBool(ltsEl, "stage2AiCrossChecked");
+        if (lNeedsXv && !lStage2Done && File.Exists(runtime.QwenModel))
+        {
+            onProgress?.Invoke(90, "Warm daemon running Stage 2 AI cross-check...");
+            var xvBody = JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object?>
+            {
+                ["workerOutput"] = workerOutput,
+                ["textModel"] = runtime.QwenModel,
+                ["mmprojPath"] = File.Exists(runtime.QwenMmproj) ? runtime.QwenMmproj : string.Empty,
+                ["workDir"] = workDir,
+                ["clientGstin"] = request.ClientGstin ?? string.Empty,
+                ["clientName"] = request.ClientName ?? string.Empty,
+                ["clientAdditionalGstins"] = extraGstins,
+                ["financialYear"] = (request.FinancialYear ?? string.Empty).Trim(),
+                ["direction"] = string.IsNullOrWhiteSpace(request.DirectionHint) ? "Auto" : request.DirectionHint,
+                ["memoryDb"] = string.IsNullOrWhiteSpace(request.MemoryDbPath) ? string.Empty : Path.GetFullPath(request.MemoryDbPath)
+            });
+            using var xvReq = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{port}/cross-verify")
+            {
+                Content = new ByteArrayContent(xvBody)
+            };
+            xvReq.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+            using var xvResp = await WarmDaemonHttp.SendAsync(xvReq, extractCts.Token).ConfigureAwait(false);
+            if (!xvResp.IsSuccessStatusCode)
+                return false;
+        }
+
+        return File.Exists(workerOutput);
+    }
 
     public static string ComputeSha256(string filePath)
     {
@@ -76,176 +295,210 @@ public static class InvoiceExtractionOrchestrator
             _ => "hybrid"
         };
 
-        var psi = new ProcessStartInfo(runtime.PythonExe)
-        {
-            WorkingDirectory = Path.GetDirectoryName(runtime.WorkerScript)!,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
-        psi.ArgumentList.Add("-B");
-        psi.ArgumentList.Add("-u");
-        psi.ArgumentList.Add(runtime.WorkerScript);
-        foreach (var file in resolvedFiles)
-        {
-            psi.ArgumentList.Add("--input");
-            psi.ArgumentList.Add(file);
-        }
-        psi.ArgumentList.Add("--output");
-        psi.ArgumentList.Add(workerOutput);
-        psi.ArgumentList.Add("--work-dir");
-        psi.ArgumentList.Add(workDir);
         var sharedCacheDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "InvoiceVisionChild",
             "Cache");
         Directory.CreateDirectory(sharedCacheDir);
-        psi.ArgumentList.Add("--cache-dir");
-        psi.ArgumentList.Add(sharedCacheDir);
-        psi.ArgumentList.Add("--mode");
-        psi.ArgumentList.Add(modeArg);
-        if (!string.IsNullOrWhiteSpace(request.ClientGstin))
+
+        // Fast path: submit directly over loopback HTTP when warm_daemon is already alive (skips Python CLI startup)
+        var usedDirectDaemon = false;
+        var hasCachedOcrOverride = !(request.ForceFreshOcr || request.ForceDeepRerun) &&
+                                   request.CachedPageOcrTexts.Count == resolvedFiles.Length &&
+                                   request.CachedPageOcrTexts.All(t => !string.IsNullOrWhiteSpace(t));
+        if (runtimeOverride is null &&
+            !hasCachedOcrOverride &&
+            modeArg is "hybrid" or "fast" &&
+            !string.Equals(Environment.GetEnvironmentVariable("AAH_IVC_NO_DAEMON"), "1", StringComparison.Ordinal))
         {
-            psi.ArgumentList.Add("--client-gstin");
-            psi.ArgumentList.Add(request.ClientGstin);
-        }
-        if (!string.IsNullOrWhiteSpace(request.ClientName))
-        {
-            psi.ArgumentList.Add("--client-name");
-            psi.ArgumentList.Add(request.ClientName);
-        }
-        if (request.ClientAdditionalGstins is { Count: > 0 })
-        {
-            var extraGstins = string.Join(",", request.ClientAdditionalGstins.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()));
-            if (!string.IsNullOrWhiteSpace(extraGstins))
+            var livePort = await TryGetLiveWarmDaemonPortAsync(sharedCacheDir, cancellationToken).ConfigureAwait(false);
+            if (livePort > 0)
             {
-                psi.ArgumentList.Add("--client-additional-gstins");
-                psi.ArgumentList.Add(extraGstins);
-            }
-        }
-        if (!string.IsNullOrWhiteSpace(request.FinancialYear))
-        {
-            psi.ArgumentList.Add("--financial-year");
-            psi.ArgumentList.Add(request.FinancialYear.Trim());
-        }
-        if (!string.IsNullOrWhiteSpace(request.DirectionHint))
-        {
-            psi.ArgumentList.Add("--direction");
-            psi.ArgumentList.Add(request.DirectionHint);
-        }
-        psi.ArgumentList.Add("--llama-server");
-        psi.ArgumentList.Add(runtime.LlamaServerExe);
-        psi.ArgumentList.Add("--lighton-model");
-        psi.ArgumentList.Add(runtime.LightOnModel);
-        psi.ArgumentList.Add("--lighton-mmproj");
-        psi.ArgumentList.Add(runtime.LightOnMmproj);
-        if (runtime.HasQwenHybrid)
-        {
-            psi.ArgumentList.Add("--qwen-model");
-            psi.ArgumentList.Add(runtime.QwenModel);
-            psi.ArgumentList.Add("--qwen-mmproj");
-            psi.ArgumentList.Add(runtime.QwenMmproj);
-        }
-        if (!string.IsNullOrWhiteSpace(runtime.PaddleXCacheDir))
-        {
-            psi.ArgumentList.Add("--paddlex-cache");
-            psi.ArgumentList.Add(runtime.PaddleXCacheDir);
-        }
-        if (!string.IsNullOrWhiteSpace(request.MemoryDbPath))
-        {
-            psi.ArgumentList.Add("--memory-db");
-            psi.ArgumentList.Add(Path.GetFullPath(request.MemoryDbPath));
-        }
-        if (request.ForceFreshOcr || request.ForceDeepRerun)
-        {
-            psi.ArgumentList.Add("--no-ocr-cache");
-        }
-        else if (request.CachedPageOcrTexts.Count == resolvedFiles.Length &&
-                 request.CachedPageOcrTexts.All(t => !string.IsNullOrWhiteSpace(t)))
-        {
-            var cachedOcrPath = Path.Combine(workDir, "cached_ocr.json");
-            WriteJsonAtomically(cachedOcrPath, request.CachedPageOcrTexts);
-            psi.ArgumentList.Add("--cached-ocr-json");
-            psi.ArgumentList.Add(cachedOcrPath);
-        }
-        if (request.ForceDeepRerun)
-        {
-            psi.ArgumentList.Add("--force-deep");
-        }
-        psi.ArgumentList.Add("--progress");
-
-        onProgress?.Invoke(2, "Starting InvoiceVision v2 OCR worker...");
-
-        // Auto-retry once on transient Windows warm-daemon / console termination codes (e.g. 1073807364 / 0x40010004)
-        var stderr = string.Empty;
-        var stdoutLog = new StringBuilder();
-        var exitCode = -1;
-        for (var attempt = 1; attempt <= 2; attempt++)
-        {
-            stdoutLog.Clear();
-            using var proc = new Process { StartInfo = psi };
-            if (!proc.Start())
-                throw new IOException("Failed to launch InvoiceVision Python OCR worker.");
-
-            var idleTimeout = TimeSpan.FromMinutes(8);
-            var maxWallMinutes = Math.Clamp(resolvedFiles.Length * 12, 45, 240);
-            using var hardCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            hardCts.CancelAfter(TimeSpan.FromMinutes(maxWallMinutes));
-            using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(hardCts.Token);
-            idleCts.CancelAfter(idleTimeout);
-
-            var stderrTask = proc.StandardError.ReadToEndAsync(idleCts.Token);
-            var stdoutTask = Task.Run(async () =>
-            {
-                string? line;
-                while ((line = await proc.StandardOutput.ReadLineAsync(idleCts.Token).ConfigureAwait(false)) is not null)
+                try
                 {
-                    try { idleCts.CancelAfter(idleTimeout); } catch { }
-                    stdoutLog.AppendLine(line);
-                    if (line.StartsWith("PROGRESS|", StringComparison.Ordinal))
-                    {
-                        var parts = line.Split('|', 3);
-                        if (parts.Length == 3 && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var pct))
-                            onProgress?.Invoke(pct, parts[2]);
-                    }
+                    usedDirectDaemon = await TrySubmitDirectToWarmDaemonAsync(
+                        livePort, request, runtime, resolvedFiles, workDir, workerOutput, modeArg, onProgress, cancellationToken).ConfigureAwait(false);
                 }
-            }, idleCts.Token);
-
-            try
-            {
-                await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync(idleCts.Token)).ConfigureAwait(false);
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    usedDirectDaemon = false;
+                }
             }
-            catch (OperationCanceledException)
-            {
-                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
-                if (cancellationToken.IsCancellationRequested) throw;
-                if (hardCts.IsCancellationRequested)
-                    throw new TimeoutException($"InvoiceVision OCR extraction exceeded {maxWallMinutes} minutes total.");
-                throw new TimeoutException("InvoiceVision OCR extraction stalled for 8 minutes without progress.");
-            }
-
-            stderr = await stderrTask.ConfigureAwait(false);
-            exitCode = proc.ExitCode;
-            if (exitCode == 0 && File.Exists(workerOutput))
-                break;
-
-            var isTransientTerm = exitCode is 1073807364 or -1073741510 or -1073741819;
-            if (attempt == 1 && isTransientTerm && !cancellationToken.IsCancellationRequested)
-            {
-                onProgress?.Invoke(5, $"Warm OCR daemon restarted (exit {exitCode}) — auto-retrying cleanly...");
-                await Task.Delay(1500, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-            break;
         }
 
-        if (exitCode != 0 || !File.Exists(workerOutput))
+        if (!usedDirectDaemon)
         {
-            var detail = (stderr + "\n" + stdoutLog).Trim();
-            if (detail.Length > 1000) detail = detail[^1000..];
-            throw new InvalidOperationException($"InvoiceVision worker failed (exit {exitCode}): {detail}");
+            var psi = new ProcessStartInfo(runtime.PythonExe)
+            {
+                WorkingDirectory = Path.GetDirectoryName(runtime.WorkerScript)!,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
+            psi.ArgumentList.Add("-B");
+            psi.ArgumentList.Add("-u");
+            psi.ArgumentList.Add(runtime.WorkerScript);
+            foreach (var file in resolvedFiles)
+            {
+                psi.ArgumentList.Add("--input");
+                psi.ArgumentList.Add(file);
+            }
+            psi.ArgumentList.Add("--output");
+            psi.ArgumentList.Add(workerOutput);
+            psi.ArgumentList.Add("--work-dir");
+            psi.ArgumentList.Add(workDir);
+            psi.ArgumentList.Add("--cache-dir");
+            psi.ArgumentList.Add(sharedCacheDir);
+            psi.ArgumentList.Add("--idle-timeout");
+            psi.ArgumentList.Add("1200");
+            psi.ArgumentList.Add("--mode");
+            psi.ArgumentList.Add(modeArg);
+            if (!string.IsNullOrWhiteSpace(request.ClientGstin))
+            {
+                psi.ArgumentList.Add("--client-gstin");
+                psi.ArgumentList.Add(request.ClientGstin);
+            }
+            if (!string.IsNullOrWhiteSpace(request.ClientName))
+            {
+                psi.ArgumentList.Add("--client-name");
+                psi.ArgumentList.Add(request.ClientName);
+            }
+            if (request.ClientAdditionalGstins is { Count: > 0 })
+            {
+                var extraGstins = string.Join(",", request.ClientAdditionalGstins.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()));
+                if (!string.IsNullOrWhiteSpace(extraGstins))
+                {
+                    psi.ArgumentList.Add("--client-additional-gstins");
+                    psi.ArgumentList.Add(extraGstins);
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(request.FinancialYear))
+            {
+                psi.ArgumentList.Add("--financial-year");
+                psi.ArgumentList.Add(request.FinancialYear.Trim());
+            }
+            if (!string.IsNullOrWhiteSpace(request.DirectionHint))
+            {
+                psi.ArgumentList.Add("--direction");
+                psi.ArgumentList.Add(request.DirectionHint);
+            }
+            psi.ArgumentList.Add("--llama-server");
+            psi.ArgumentList.Add(runtime.LlamaServerExe);
+            psi.ArgumentList.Add("--lighton-model");
+            psi.ArgumentList.Add(runtime.LightOnModel);
+            psi.ArgumentList.Add("--lighton-mmproj");
+            psi.ArgumentList.Add(runtime.LightOnMmproj);
+            if (runtime.HasQwenHybrid)
+            {
+                psi.ArgumentList.Add("--qwen-model");
+                psi.ArgumentList.Add(runtime.QwenModel);
+                psi.ArgumentList.Add("--qwen-mmproj");
+                psi.ArgumentList.Add(runtime.QwenMmproj);
+            }
+            if (!string.IsNullOrWhiteSpace(runtime.PaddleXCacheDir))
+            {
+                psi.ArgumentList.Add("--paddlex-cache");
+                psi.ArgumentList.Add(runtime.PaddleXCacheDir);
+            }
+            if (!string.IsNullOrWhiteSpace(request.MemoryDbPath))
+            {
+                psi.ArgumentList.Add("--memory-db");
+                psi.ArgumentList.Add(Path.GetFullPath(request.MemoryDbPath));
+            }
+            if (request.ForceFreshOcr || request.ForceDeepRerun)
+            {
+                psi.ArgumentList.Add("--no-ocr-cache");
+            }
+            else if (hasCachedOcrOverride)
+            {
+                var cachedOcrPath = Path.Combine(workDir, "cached_ocr.json");
+                WriteJsonAtomically(cachedOcrPath, request.CachedPageOcrTexts);
+                psi.ArgumentList.Add("--cached-ocr-json");
+                psi.ArgumentList.Add(cachedOcrPath);
+            }
+            if (request.ForceDeepRerun)
+            {
+                psi.ArgumentList.Add("--force-deep");
+            }
+            psi.ArgumentList.Add("--progress");
+
+            onProgress?.Invoke(2, "Starting InvoiceVision v2 OCR worker...");
+
+            // Auto-retry once on transient Windows warm-daemon / console termination codes (e.g. 1073807364 / 0x40010004)
+            var stderr = string.Empty;
+            var stdoutLog = new StringBuilder();
+            var exitCode = -1;
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                stdoutLog.Clear();
+                using var proc = new Process { StartInfo = psi };
+                if (!proc.Start())
+                    throw new IOException("Failed to launch InvoiceVision Python OCR worker.");
+
+                var idleTimeout = TimeSpan.FromMinutes(8);
+                var maxWallMinutes = Math.Clamp(resolvedFiles.Length * 12, 45, 240);
+                using var hardCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                hardCts.CancelAfter(TimeSpan.FromMinutes(maxWallMinutes));
+                using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(hardCts.Token);
+                idleCts.CancelAfter(idleTimeout);
+
+                var stderrTask = proc.StandardError.ReadToEndAsync(idleCts.Token);
+                var stdoutTask = Task.Run(async () =>
+                {
+                    string? line;
+                    while ((line = await proc.StandardOutput.ReadLineAsync(idleCts.Token).ConfigureAwait(false)) is not null)
+                    {
+                        try { idleCts.CancelAfter(idleTimeout); } catch { }
+                        stdoutLog.AppendLine(line);
+                        if (line.StartsWith("PROGRESS|", StringComparison.Ordinal))
+                        {
+                            var parts = line.Split('|', 3);
+                            if (parts.Length == 3 && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var pct))
+                                onProgress?.Invoke(pct, parts[2]);
+                        }
+                    }
+                }, idleCts.Token);
+
+                try
+                {
+                    await Task.WhenAll(stdoutTask, stderrTask, proc.WaitForExitAsync(idleCts.Token)).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    if (cancellationToken.IsCancellationRequested) throw;
+                    if (hardCts.IsCancellationRequested)
+                        throw new TimeoutException($"InvoiceVision OCR extraction exceeded {maxWallMinutes} minutes total.");
+                    throw new TimeoutException("InvoiceVision OCR extraction stalled for 8 minutes without progress.");
+                }
+
+                stderr = await stderrTask.ConfigureAwait(false);
+                exitCode = proc.ExitCode;
+                if (exitCode == 0 && File.Exists(workerOutput))
+                    break;
+
+                var isTransientTerm = exitCode is 1073807364 or -1073741510 or -1073741819;
+                if (attempt == 1 && isTransientTerm && !cancellationToken.IsCancellationRequested)
+                {
+                    onProgress?.Invoke(5, $"Warm OCR daemon restarted (exit {exitCode}) — auto-retrying cleanly...");
+                    await Task.Delay(1500, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+                break;
+            }
+
+            if (exitCode != 0 || !File.Exists(workerOutput))
+            {
+                var detail = (stderr + "\n" + stdoutLog).Trim();
+                if (detail.Length > 1000) detail = detail[^1000..];
+                throw new InvalidOperationException($"InvoiceVision worker failed (exit {exitCode}): {detail}");
+            }
         }
 
         // Verify source files were never mutated during extraction
@@ -908,79 +1161,7 @@ public static class InvoiceExtractionOrchestrator
         var reqPath = Path.Combine(workDir, "reocr_request.json");
         var outJsonPath = Path.Combine(workDir, "reocr_worker_output.json");
 
-        var canonMap = new Dictionary<string, object?>
-        {
-            ["documentType"] = current.DocumentType,
-            ["invoiceNumber"] = current.InvoiceNumber,
-            ["invoiceDate"] = current.InvoiceDate,
-            ["placeOfSupply"] = current.PlaceOfSupply,
-            ["irn"] = current.Irn,
-            ["ackNo"] = current.AckNo,
-            ["ackDate"] = current.AckDate,
-            ["reverseCharge"] = current.ReverseCharge,
-            ["taxBasis"] = current.TaxBasis,
-            ["invoiceDiscount"] = current.InvoiceDiscount,
-            ["postTaxDiscountTotal"] = current.PostTaxDiscountTotal,
-            ["discountMode"] = current.DiscountMode,
-            ["seller"] = new Dictionary<string, object?>
-            {
-                ["name"] = current.Seller.Name,
-                ["gstin"] = current.Seller.Gstin,
-                ["address"] = current.Seller.Address,
-                ["pan"] = current.Seller.Pan,
-                ["pincode"] = current.Seller.Pincode
-            },
-            ["buyer"] = new Dictionary<string, object?>
-            {
-                ["name"] = current.Buyer.Name,
-                ["gstin"] = current.Buyer.Gstin,
-                ["address"] = current.Buyer.Address,
-                ["pan"] = current.Buyer.Pan,
-                ["pincode"] = current.Buyer.Pincode
-            },
-            ["rows"] = current.Rows.Select(r => new Dictionary<string, object?>
-            {
-                ["description"] = r.Description,
-                ["hsnSac"] = r.HsnSac,
-                ["quantity"] = r.Quantity,
-                ["unit"] = r.Unit,
-                ["rate"] = r.Rate,
-                ["discount"] = r.Discount,
-                ["taxable"] = r.Taxable,
-                ["gstRate"] = r.GstRate,
-                ["cgst"] = r.Cgst,
-                ["sgst"] = r.Sgst,
-                ["igst"] = r.Igst,
-                ["cess"] = r.Cess,
-                ["lineTotal"] = r.LineTotal,
-                ["ocrBaseAmount"] = r.OcrBaseAmount,
-                ["ocrRawGstRate"] = r.OcrRawGstRate,
-                ["gstRateSource"] = r.GstRateSource,
-                ["rowKind"] = r.RowKind,
-                ["lockGstRate"] = r.LockGstRate
-            }).ToList(),
-            ["gstSlabs"] = current.GstSlabs.Select(s => new Dictionary<string, object?>
-            {
-                ["gstRate"] = s.GstRate,
-                ["taxable"] = s.Taxable,
-                ["cgst"] = s.Cgst,
-                ["sgst"] = s.Sgst,
-                ["igst"] = s.Igst,
-                ["cess"] = s.Cess
-            }).ToList(),
-            ["taxableTotal"] = current.TaxableTotal,
-            ["discountTotal"] = current.DiscountTotal,
-            ["invoiceDiscount"] = current.InvoiceDiscount,
-            ["postTaxDiscountTotal"] = current.PostTaxDiscountTotal,
-            ["discountMode"] = current.DiscountMode,
-            ["cgstTotal"] = current.CgstTotal,
-            ["sgstTotal"] = current.SgstTotal,
-            ["igstTotal"] = current.IgstTotal,
-            ["cessTotal"] = current.CessTotal,
-            ["creditNoteTotal"] = current.CreditNoteTotal,
-            ["roundOff"] = current.RoundOff,
-            ["invoiceTotal"] = current.InvoiceTotal
-        };
+        var canonMap = BuildReocrCanonicalMap(current);
 
         var qrInfoMap = new Dictionary<string, object?>();
         if (current.QrEvidence is { Detected: true } curQr)
@@ -1219,14 +1400,89 @@ public static class InvoiceExtractionOrchestrator
         }
         updated.PendingLearnedLabels = mergedPending;
 
-        InvoiceMathVerifier.Verify(updated, baseRequest.ClientGstin, baseRequest.DirectionHint);
+        InvoiceMathVerifier.Verify(updated, baseRequest.ClientGstin, baseRequest.DirectionHint, baseRequest.ClientAdditionalGstins);
         AgentCalculationEngine.BuildOrRefreshAgentViews(updated);
 
-        if (!string.IsNullOrWhiteSpace(baseRequest.OutputPath))
-            WriteJsonAtomically(baseRequest.OutputPath, updated);
-
+        // Never overwrite AAH's handoff file (baseRequest.OutputPath) automatically after Region Re-OCR;
+        // persist to AAH ONLY when the user explicitly clicks Save & Pass to AAH.
         onProgress?.Invoke(100, $"Updated {regions.Count} region(s) via {updated.EngineUsed}");
         return updated;
+    }
+
+    public static Dictionary<string, object?> BuildReocrCanonicalMap(InvoiceExtractionResult current)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        return new Dictionary<string, object?>
+        {
+            ["documentType"] = current.DocumentType,
+            ["invoiceNumber"] = current.InvoiceNumber,
+            ["invoiceDate"] = current.InvoiceDate,
+            ["placeOfSupply"] = current.PlaceOfSupply,
+            ["irn"] = current.Irn,
+            ["ackNo"] = current.AckNo,
+            ["ackDate"] = current.AckDate,
+            ["reverseCharge"] = current.ReverseCharge,
+            ["taxBasis"] = current.TaxBasis,
+            ["seller"] = new Dictionary<string, object?>
+            {
+                ["name"] = current.Seller.Name,
+                ["gstin"] = current.Seller.Gstin,
+                ["address"] = current.Seller.Address,
+                ["pan"] = current.Seller.Pan,
+                ["pincode"] = current.Seller.Pincode
+            },
+            ["buyer"] = new Dictionary<string, object?>
+            {
+                ["name"] = current.Buyer.Name,
+                ["gstin"] = current.Buyer.Gstin,
+                ["address"] = current.Buyer.Address,
+                ["pan"] = current.Buyer.Pan,
+                ["pincode"] = current.Buyer.Pincode
+            },
+            ["rows"] = current.Rows.Select(r => new Dictionary<string, object?>
+            {
+                ["description"] = r.Description,
+                ["hsnSac"] = r.HsnSac,
+                ["quantity"] = r.Quantity,
+                ["unit"] = r.Unit,
+                ["rate"] = r.Rate,
+                ["discount"] = r.Discount,
+                ["taxable"] = r.Taxable,
+                ["gstRate"] = r.GstRate,
+                ["cgst"] = r.Cgst,
+                ["sgst"] = r.Sgst,
+                ["igst"] = r.Igst,
+                ["cess"] = r.Cess,
+                ["lineTotal"] = r.LineTotal,
+                ["ocrBaseAmount"] = r.OcrBaseAmount,
+                ["ocrRawGstRate"] = r.OcrRawGstRate,
+                ["gstRateSource"] = r.GstRateSource,
+                ["rowKind"] = r.RowKind,
+                ["lockGstRate"] = r.LockGstRate
+            }).ToList(),
+            ["gstSlabs"] = current.GstSlabs.Select(s => new Dictionary<string, object?>
+            {
+                ["gstRate"] = s.GstRate,
+                ["taxable"] = s.Taxable,
+                ["cgst"] = s.Cgst,
+                ["sgst"] = s.Sgst,
+                ["igst"] = s.Igst,
+                ["cess"] = s.Cess
+            }).ToList(),
+            ["taxableTotal"] = current.TaxableTotal,
+            ["discountTotal"] = current.DiscountTotal,
+            ["invoiceDiscount"] = current.InvoiceDiscount,
+            ["postTaxDiscountTotal"] = current.PostTaxDiscountTotal,
+            ["discountMode"] = current.DiscountMode,
+            ["cgstTotal"] = current.CgstTotal,
+            ["sgstTotal"] = current.SgstTotal,
+            ["igstTotal"] = current.IgstTotal,
+            ["cessTotal"] = current.CessTotal,
+            ["otherCharges"] = current.OtherCharges,
+            ["creditNoteTotal"] = current.CreditNoteTotal,
+            ["roundOff"] = current.RoundOff,
+            ["invoiceTotal"] = current.InvoiceTotal
+        };
     }
 
     public static async Task<int> CommitLearnedLabelsAsync(

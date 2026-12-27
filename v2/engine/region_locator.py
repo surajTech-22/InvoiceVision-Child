@@ -8,6 +8,7 @@ import json
 import os
 import re
 import threading
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -17,6 +18,66 @@ import cv2
 _RAPID_OCR_SINGLETON: Any = None
 _RAPID_OCR_TRIED = False
 _RAPID_OCR_LOCK = threading.Lock()
+_REGION_CACHE_PRUNE_LOCK = threading.Lock()
+_REGION_CACHE_LAST_PRUNE: float = 0.0
+_REGION_CACHE_MAX_AGE_DAYS: float = 30.0
+_REGION_CACHE_MAX_BYTES: int = 500 * 1024 * 1024
+
+
+def prune_region_box_cache(
+    box_cache_dir: Path,
+    *,
+    max_age_days: float = _REGION_CACHE_MAX_AGE_DAYS,
+    max_total_bytes: int = _REGION_CACHE_MAX_BYTES,
+    force: bool = False,
+) -> int:
+    """Prune stale/oversized JSON files from Cache/region_boxes (30 days / 500 MB LRU cap)."""
+    global _REGION_CACHE_LAST_PRUNE
+    now = time.time()
+    if not force:
+        with _REGION_CACHE_PRUNE_LOCK:
+            if (now - _REGION_CACHE_LAST_PRUNE) < 300.0:
+                return 0
+            _REGION_CACHE_LAST_PRUNE = now
+    box_dir = Path(box_cache_dir)
+    if not box_dir.is_dir():
+        return 0
+    cutoff = now - max(0.0, float(max_age_days)) * 86400.0
+    removed = 0
+    entries: List[Tuple[float, int, Path]] = []
+    total_bytes = 0
+    try:
+        for p in box_dir.iterdir():
+            if not p.is_file() or p.suffix.lower() != ".json":
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if max_age_days >= 0.0 and st.st_mtime < cutoff:
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                    continue
+                except OSError:
+                    pass
+            total_bytes += int(st.st_size)
+            lru_ts = max(float(st.st_atime), float(st.st_mtime))
+            entries.append((lru_ts, int(st.st_size), p))
+    except OSError:
+        return removed
+    if max_total_bytes > 0 and total_bytes > max_total_bytes:
+        entries.sort(key=lambda item: item[0])
+        for _ts, sz, p in entries:
+            if total_bytes <= max_total_bytes:
+                break
+            try:
+                p.unlink(missing_ok=True)
+                total_bytes -= sz
+                removed += 1
+            except OSError:
+                continue
+    return removed
 
 AGENT_DISPLAY_NAMES = {
     "supplier_identity": "Supplier Info",
@@ -348,6 +409,7 @@ def _detect_word_boxes_with_orient(
                     json.dumps({"v": 2, "w": rw, "h": rh, "orient": best_orient, "boxes": boxes_out}),
                     encoding="utf-8",
                 )
+                prune_region_box_cache(cache_file.parent)
             except Exception:
                 pass
         return rw, rh, boxes_out, best_orient
@@ -408,6 +470,7 @@ def _detect_word_boxes_with_orient(
                 json.dumps({"v": 2, "w": w, "h": h, "orient": best_orient, "boxes": boxes_out}),
                 encoding="utf-8",
             )
+            prune_region_box_cache(cache_file.parent)
         except Exception:
             pass
     return w, h, boxes_out, best_orient

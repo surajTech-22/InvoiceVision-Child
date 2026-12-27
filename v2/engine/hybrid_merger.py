@@ -327,6 +327,37 @@ def img_to_data_url(image_path: str) -> str:
 _REMOTE_GPU_NEGATIVE_CACHE: Dict[str, float] = {}
 _REMOTE_GPU_HEALTH_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
 _REMOTE_GPU_CACHE_LOCK = threading.Lock() if "threading" in globals() else None
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
+_REMOTE_HTTP_SESSION: Optional[requests.Session] = None
+_REMOTE_HTTP_SESSION_LOCK = threading.Lock()
+_HEALTH_CONN_RETRY_CAP_SEC = 2.0
+
+
+def _get_remote_http_session() -> requests.Session:
+    """Shared connection-pooled requests.Session for LAN GPU /health probes and inference calls."""
+    global _REMOTE_HTTP_SESSION
+    if _REMOTE_HTTP_SESSION is None:
+        with _REMOTE_HTTP_SESSION_LOCK:
+            if _REMOTE_HTTP_SESSION is None:
+                sess = requests.Session()
+                adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
+                sess.mount("http://", adapter)
+                sess.mount("https://", adapter)
+                _REMOTE_HTTP_SESSION = sess
+    return _REMOTE_HTTP_SESSION
+
+
+def _http_get(url: str, **kwargs: Any):
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _get_remote_http_session().get(url, **kwargs)
+
+
+def _http_post(url: str, **kwargs: Any):
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(url, **kwargs)
+    return _get_remote_http_session().post(url, **kwargs)
 
 
 def _get_gpu_cache_lock():
@@ -686,10 +717,11 @@ def get_remote_gpu_pool(cache_dir: Optional[Path] = None, *, force_refresh: bool
         def _probe_url(target_url: str, attempts: int = 2, max_fast_refused: int = 6) -> Optional[Dict[str, Any]]:
             att = 0
             max_att = 1 if is_auto_local else max(1, int(attempts))
+            retry_deadline = time.monotonic() + _HEALTH_CONN_RETRY_CAP_SEC
             while att < max_att:
                 t0 = time.monotonic()
                 try:
-                    resp = requests.get(f"{target_url}/health", headers=hdrs, timeout=timeout_h)
+                    resp = _http_get(f"{target_url}/health", headers=hdrs, timeout=timeout_h)
                     if resp.status_code == 200:
                         try:
                             hdata = resp.json()
@@ -698,20 +730,23 @@ def get_remote_gpu_pool(cache_dir: Optional[Path] = None, *, force_refresh: bool
                         return hdata if isinstance(hdata, dict) else {}
                 except requests.exceptions.ConnectionError:
                     elapsed = time.monotonic() - t0
-                    # v2.10.34: A fast ConnectionRefused (<0.65s) means the LAN GPU host is alive
-                    # and its worker is momentarily restarting (e.g. auto-update). Grace-retry up to
-                    # ~6s so we never fall back to slow 10-minute local CPU during a 4s GPU restart.
+                    # Fast ConnectionRefused (<0.65s) means LAN GPU host is up & restarting; retry cleanly within <=2.0s cap.
                     if not is_auto_local and elapsed < 0.65 and max_att < max_fast_refused:
                         max_att = max_fast_refused
                     att += 1
-                    if att < max_att:
-                        time.sleep(1.0 if elapsed < 0.65 else 0.35)
-                    continue
+                    remaining = retry_deadline - time.monotonic()
+                    if att < max_att and remaining > 0.0:
+                        time.sleep(min(0.35, remaining))
+                        continue
+                    break
                 except Exception:
                     pass
                 att += 1
-                if att < max_att:
-                    time.sleep(0.35)
+                remaining = retry_deadline - time.monotonic()
+                if att < max_att and remaining > 0.0:
+                    time.sleep(min(0.35, remaining))
+                else:
+                    break
             return None
 
         parsed_orig = urlparse(url)
@@ -884,10 +919,11 @@ class RemoteLlamaSession:
         hdrs = {"X-API-Key": self.api_key} if self.api_key else {}
         att = 0
         max_att = 2
+        retry_deadline = time.monotonic() + _HEALTH_CONN_RETRY_CAP_SEC
         while att < max_att:
             t0 = time.monotonic()
             try:
-                r = requests.get(f"{self.base_url}/health", headers=hdrs, timeout=3.0)
+                r = _http_get(f"{self.base_url}/health", headers=hdrs, timeout=min(2.0, _HEALTH_CONN_RETRY_CAP_SEC))
                 if r.status_code == 200:
                     return True
             except requests.exceptions.ConnectionError:
@@ -895,14 +931,19 @@ class RemoteLlamaSession:
                 if elapsed < 0.65 and max_att < 6:
                     max_att = 6
                 att += 1
-                if att < max_att:
-                    time.sleep(1.0 if elapsed < 0.65 else 0.35)
-                continue
+                remaining = retry_deadline - time.monotonic()
+                if att < max_att and remaining > 0.0:
+                    time.sleep(min(0.35, remaining))
+                    continue
+                break
             except Exception:
                 pass
             att += 1
-            if att < max_att:
-                time.sleep(0.35)
+            remaining = retry_deadline - time.monotonic()
+            if att < max_att and remaining > 0.0:
+                time.sleep(min(0.35, remaining))
+            else:
+                break
         return False
 
     def _headers(self) -> Dict[str, str]:
@@ -941,7 +982,7 @@ class RemoteLlamaSession:
                 "type": "json_schema",
                 "json_schema": {"name": "gst_invoice", "strict": True, "schema": json_schema},
             }
-        r = requests.post(
+        r = _http_post(
             f"{self.base_url}/v1/chat/completions",
             json=payload,
             headers=self._headers(),
@@ -951,7 +992,7 @@ class RemoteLlamaSession:
         if r.status_code in (400, 422) and "response_format" in payload:
             r.close()
             payload.pop("response_format", None)
-            r = requests.post(
+            r = _http_post(
                 f"{self.base_url}/v1/chat/completions",
                 json=payload,
                 headers=self._headers(),
@@ -1089,10 +1130,10 @@ class RemoteLlamaSession:
                 "type": "json_schema",
                 "json_schema": {"name": "gst_invoice", "strict": True, "schema": json_schema},
             }
-        r = requests.post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
+        r = _http_post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
         if r.status_code in (400, 422) and "response_format" in payload:
             payload.pop("response_format", None)
-            r = requests.post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
+            r = _http_post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
         if r.status_code >= 400:
             err_detail = ""
             try:
@@ -1141,10 +1182,10 @@ class RemoteLlamaSession:
                 "type": "json_schema",
                 "json_schema": {"name": "gst_invoice", "strict": True, "schema": json_schema},
             }
-        r = requests.post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
+        r = _http_post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
         if r.status_code in (400, 422) and "response_format" in payload:
             payload.pop("response_format", None)
-            r = requests.post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
+            r = _http_post(f"{self.base_url}/v1/chat/completions", json=payload, headers=self._headers(), timeout=(10, timeout_s))
         if r.status_code >= 400:
             err_detail = ""
             try:
@@ -1281,7 +1322,7 @@ class LlamaServerSession:
                 tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
                 raise RuntimeError(f"llama-server exited early ({self.proc.returncode}):\n{tail}")
             try:
-                r = requests.get(url, timeout=2)
+                r = _http_get(url, timeout=2)
                 if r.status_code == 200:
                     return self
             except Exception:
@@ -1436,7 +1477,7 @@ class LlamaServerSession:
             }
 
         def _do_post(pl: Dict[str, Any]):
-            return requests.post(
+            return _http_post(
                 f"http://127.0.0.1:{self.port}/v1/chat/completions",
                 json=pl,
                 timeout=(15, timeout_s),
@@ -1636,10 +1677,10 @@ class LlamaServerSession:
                 "type": "json_schema",
                 "json_schema": {"name": "gst_invoice", "strict": True, "schema": json_schema},
             }
-        r = requests.post(f"http://127.0.0.1:{self.port}/v1/chat/completions", json=payload, timeout=timeout_s)
+        r = _http_post(f"http://127.0.0.1:{self.port}/v1/chat/completions", json=payload, timeout=timeout_s)
         if r.status_code in (400, 422) and "response_format" in payload:
             payload.pop("response_format", None)
-            r = requests.post(f"http://127.0.0.1:{self.port}/v1/chat/completions", json=payload, timeout=timeout_s)
+            r = _http_post(f"http://127.0.0.1:{self.port}/v1/chat/completions", json=payload, timeout=timeout_s)
         if r.status_code >= 400:
             err_detail = ""
             try:
@@ -1687,10 +1728,10 @@ class LlamaServerSession:
                 "type": "json_schema",
                 "json_schema": {"name": "gst_invoice", "strict": True, "schema": json_schema},
             }
-        r = requests.post(f"http://127.0.0.1:{self.port}/v1/chat/completions", json=payload, timeout=timeout_s)
+        r = _http_post(f"http://127.0.0.1:{self.port}/v1/chat/completions", json=payload, timeout=timeout_s)
         if r.status_code in (400, 422) and "response_format" in payload:
             payload.pop("response_format", None)
-            r = requests.post(f"http://127.0.0.1:{self.port}/v1/chat/completions", json=payload, timeout=timeout_s)
+            r = _http_post(f"http://127.0.0.1:{self.port}/v1/chat/completions", json=payload, timeout=timeout_s)
         if r.status_code >= 400:
             err_detail = ""
             try:
@@ -2035,6 +2076,9 @@ def escalate_with_qwen(
     canon_lighton: Optional[Dict[str, Any]],
     combined_lighton: str,
     client_gstin: str = "",
+    client_name: str = "",
+    financial_year: str = "",
+    client_additional_gstins: str = "",
     direction: str = "Auto",
     memory_db: str = "",
     threads: int = 8,
@@ -2096,6 +2140,7 @@ def escalate_with_qwen(
             r,
             qr_einvoice=qr_einv,
             known_client_gstin=client_gstin,
+            known_client_name=client_name,
             direction_hint=direction,
             qr_upi_meta=qr_upi_meta,
             memory_db=memory_db,
@@ -2138,6 +2183,7 @@ def escalate_with_qwen(
             qr_einv,
             qr_upi_meta=qr_upi_meta,
             known_client_gstin=client_gstin,
+            known_client_name=client_name,
             direction_hint=direction,
             memory_db=memory_db,
         )
@@ -2180,6 +2226,7 @@ def escalate_with_qwen(
                 qr_upi_meta=qr_upi_meta,
                 raw_text=combined_lighton,
                 known_client_gstin=client_gstin,
+                known_client_name=client_name,
                 direction_hint=direction,
                 memory_db=memory_db,
             )
@@ -2190,10 +2237,21 @@ def escalate_with_qwen(
         engine_used = "Qwen3-VL-4B-P2"
         final_raw = "\n\n".join(qwen_replies)
 
+    meta_fin = final_canon.get("_meta") if isinstance(final_canon.get("_meta"), dict) else {}
+    if client_name and not meta_fin.get("known_client_name"):
+        meta_fin["known_client_name"] = client_name
+    if financial_year:
+        meta_fin["financial_year"] = financial_year
+    if client_additional_gstins:
+        meta_fin["client_additional_gstins"] = client_additional_gstins
+    if meta_fin:
+        final_canon["_meta"] = meta_fin
+
     enforce_post_extraction_ground_rules(
         final_canon,
         raw_text=combined_lighton if canon_lighton is not None else "",
         known_client_gstin=client_gstin,
+        known_client_name=client_name,
         direction_hint=direction,
         memory_db=memory_db,
     )
@@ -2203,6 +2261,7 @@ def escalate_with_qwen(
         raw_text=combined_lighton if canon_lighton is not None else "",
         qr_einvoice=qr_einv,
         known_client_gstin=client_gstin,
+        known_client_name=client_name,
         direction_hint=direction,
     )
     # v2.10.25: Never auto-persist unconfirmed vision layout rules to supplier_memory.db before explicit user Confirm in AAH.
@@ -2223,6 +2282,9 @@ def apply_qwen_escalation_to_worker_payload(
     qwen_mmproj: Path,
     work_dir: Path,
     client_gstin: str = "",
+    client_name: str = "",
+    financial_year: str = "",
+    client_additional_gstins: str = "",
     direction: str = "Auto",
     memory_db: str = "",
     threads: int = 8,
@@ -2243,6 +2305,9 @@ def apply_qwen_escalation_to_worker_payload(
         canon_lighton=wo.get("canonical"),
         combined_lighton=str(wo.get("rawOcrText") or ""),
         client_gstin=client_gstin,
+        client_name=client_name,
+        financial_year=financial_year,
+        client_additional_gstins=client_additional_gstins,
         direction=direction,
         memory_db=memory_db,
         threads=threads,
@@ -2642,6 +2707,9 @@ def cross_verify_with_text_ai(
     work_dir: Path,
     qr_info: Optional[Dict[str, Any]] = None,
     client_gstin: str = "",
+    client_name: str = "",
+    financial_year: str = "",
+    client_additional_gstins: str = "",
     direction: str = "Auto",
     memory_db: str = "",
     threads: int = 8,
@@ -2893,12 +2961,23 @@ def cross_verify_with_text_ai(
         if used_visual_header or not raw_html or _is_date_grounded_in_text(ai_inv_dt, raw_html):
             canon["invoiceDate"] = ai_inv_dt
 
+    meta_xv = canon.get("_meta") if isinstance(canon.get("_meta"), dict) else {}
+    if client_name and not meta_xv.get("known_client_name"):
+        meta_xv["known_client_name"] = client_name
+    if financial_year:
+        meta_xv["financial_year"] = financial_year
+    if client_additional_gstins:
+        meta_xv["client_additional_gstins"] = client_additional_gstins
+    if meta_xv:
+        canon["_meta"] = meta_xv
+
     canon = normalize_canonical_dict(
         canon,
         raw_html,
         qr_einv,
         qr_upi_meta=qr_upi_meta,
         known_client_gstin=client_gstin,
+        known_client_name=client_name,
         direction_hint=direction,
         memory_db=memory_db,
     )
@@ -2916,6 +2995,7 @@ def cross_verify_with_text_ai(
         raw_text=raw_html,
         qr_einvoice=qr_einv,
         known_client_gstin=client_gstin,
+        known_client_name=client_name,
         direction_hint=direction,
         qr_upi_meta=qr_upi_meta,
     )
@@ -3102,6 +3182,9 @@ def apply_two_stage_cross_verify_to_worker_payload(
     text_model: Path,
     work_dir: Path,
     client_gstin: str = "",
+    client_name: str = "",
+    financial_year: str = "",
+    client_additional_gstins: str = "",
     direction: str = "Auto",
     memory_db: str = "",
     threads: int = 8,
@@ -3125,6 +3208,9 @@ def apply_two_stage_cross_verify_to_worker_payload(
         work_dir=work_dir,
         qr_info=wo.get("qrInfo") or {},
         client_gstin=client_gstin,
+        client_name=client_name,
+        financial_year=financial_year,
+        client_additional_gstins=client_additional_gstins,
         direction=direction,
         memory_db=memory_db,
         threads=threads,

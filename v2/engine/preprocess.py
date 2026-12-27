@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -96,7 +97,12 @@ def load_exif_bgr(path: str) -> np.ndarray:
 
 
 def render_input_to_images(input_paths: List[Path], pages_dir: Path, pdf_dpi: int = 200) -> List[Path]:
-    """Normalize input images or render PDF pages cleanly into PNGs without altering originals."""
+    """Normalize input images or render PDF pages cleanly without altering originals.
+
+    - Born-digital PDF pages are named `page_{idx:03d}_pdf_p{idx}.png` so the crisp digital fast path
+      activates cleanly without UVDoc/CLAHE distortion.
+    - Clean upright RGB JPEG inputs are copied directly without re-encoding into bloated multi-MB PNGs.
+    """
     pages_dir.mkdir(parents=True, exist_ok=True)
     out: List[Path] = []
     idx = 0
@@ -111,7 +117,7 @@ def render_input_to_images(input_paths: List[Path], pages_dir: Path, pdf_dpi: in
                     idx += 1
                     page = doc[pno]
                     try:
-                        dst = pages_dir / f"page_{idx:03d}.png"
+                        dst = pages_dir / f"page_{idx:03d}_pdf_p{idx}.png"
                         page.render(scale=pdf_dpi / 72.0).to_pil().save(str(dst))
                         out.append(dst)
                     finally:
@@ -120,9 +126,30 @@ def render_input_to_images(input_paths: List[Path], pages_dir: Path, pdf_dpi: in
                 doc.close()
         else:
             idx += 1
+            if ext in (".jpg", ".jpeg"):
+                dst_jpg = pages_dir / f"page_{idx:03d}.jpg"
+                try:
+                    with Image.open(src) as im:
+                        exif = im.getexif()
+                        ori_tag = int(exif.get(274, 1)) if exif else 1
+                        mode = im.mode
+                        if ori_tag == 1 and mode == "RGB":
+                            shutil.copy2(str(src), str(dst_jpg))
+                        else:
+                            ImageOps.exif_transpose(im).convert("RGB").save(
+                                str(dst_jpg),
+                                format="JPEG",
+                                quality=95,
+                                subsampling=0,
+                            )
+                    out.append(dst_jpg)
+                    continue
+                except Exception:
+                    pass
             dst = pages_dir / f"page_{idx:03d}.png"
-            pil = ImageOps.exif_transpose(Image.open(src)).convert("RGB")
-            pil.save(str(dst), "PNG")
+            with Image.open(src) as im:
+                pil = ImageOps.exif_transpose(im).convert("RGB")
+                pil.save(str(dst), "PNG")
             out.append(dst)
     return out
 

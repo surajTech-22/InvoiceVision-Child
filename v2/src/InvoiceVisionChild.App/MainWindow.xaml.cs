@@ -5,8 +5,10 @@ using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using InvoiceVisionChild.Contracts;
 using InvoiceVisionChild.Core;
 using Microsoft.Win32;
@@ -34,8 +36,13 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<InvoiceGstSlab> _slabs = [];
     private readonly ObservableCollection<AgentListItemVm> _agentItems = [];
     private readonly ObservableCollection<AgentListItemVm> _drawTargetItems = [];
+    private readonly DispatcherTimer _headerSyncDebounceTimer;
 
     private InvoiceExtractionResult _currentResult = new();
+    private InvoiceVisionUpdateCheckResult? _startupUpdateCheck;
+    private string _defaultExtractMode = "hybrid";
+    private double _zoomScale = 1.0;
+    private bool _isCustomZoom;
     private CancellationTokenSource? _runCts;
     private bool _suppressFieldEvents;
     private bool _suppressAgentEvents;
@@ -56,6 +63,15 @@ public partial class MainWindow : Window
         _launch = launch;
         _runtime = runtime;
         _lastSavedResultPath = launch.ResultPath;
+        _headerSyncDebounceTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(250)
+        };
+        _headerSyncDebounceTimer.Tick += (_, _) =>
+        {
+            _headerSyncDebounceTimer.Stop();
+            SyncControlsToResultAndReverify();
+        };
 
         var asmVer = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
         var verTag = asmVer is not null ? $"v{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "v2.10.13";
@@ -98,16 +114,78 @@ public partial class MainWindow : Window
         }
 
         Loaded += MainWindow_Loaded;
-        Closing += (_, _) => _runCts?.Cancel();
+        Closing += (_, _) =>
+        {
+            _headerSyncDebounceTimer.Stop();
+            _runCts?.Cancel();
+        };
     }
 
     private void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
+        ApplyAppPreferencesUi();
+        UpdateAgentBoxToolbarVisibility();
         AutoSelectMatchingPageView();
         ApplyAutoRotationForCurrentPage();
         ShowSelectedPreview();
         ApplyZoomMode();
-        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
+        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), DispatcherPriority.Loaded);
+
+        if (!_launch.SelfTest)
+        {
+            var prefs = InvoiceVisionSettingsStore.LoadAppSettings();
+            if (prefs.AutoCheckUpdatesOnStartup)
+            {
+                _ = CheckUpdatesOnStartupBackgroundAsync();
+            }
+        }
+    }
+
+    private void ApplyAppPreferencesUi()
+    {
+        var prefs = InvoiceVisionSettingsStore.LoadAppSettings();
+        _defaultExtractMode = string.Equals(prefs.DefaultMode, "fast", StringComparison.OrdinalIgnoreCase)
+            ? "fast"
+            : "hybrid";
+
+        var primaryStyle = TryFindResource("PrimaryButtonStyle") as Style;
+        if (_defaultExtractMode == "fast")
+        {
+            RunFastBtn.Style = primaryStyle;
+            RunFastBtn.ToolTip = "Default extraction mode (F5) · Fast LightOn 1B";
+            RunHybridBtn.ClearValue(StyleProperty);
+            RunHybridBtn.ToolTip = "Run Hybrid Auto extraction (LightOn + GLM + Qwen3-VL-4B)";
+        }
+        else
+        {
+            RunHybridBtn.Style = primaryStyle;
+            RunHybridBtn.ToolTip = "Default extraction mode (F5) · Hybrid Auto";
+            RunFastBtn.ClearValue(StyleProperty);
+            RunFastBtn.ToolTip = "Run Fast LightOn 1B extraction";
+        }
+    }
+
+    private async Task CheckUpdatesOnStartupBackgroundAsync()
+    {
+        try
+        {
+            await Task.Delay(1200).ConfigureAwait(false);
+            var asmVer = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+            var curVer = asmVer is not null ? $"{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "2.10.57";
+            var res = await InvoiceVisionUpdateService.CheckForUpdatesAsync(curVer).ConfigureAwait(false);
+            if (!res.Success || !res.IsUpdateAvailable) return;
+            await Dispatcher.InvokeAsync(() =>
+            {
+                _startupUpdateCheck = res;
+                CheckUpdatesToolbarBtn.Content = $"⬆ Update {res.LatestTag}";
+                CheckUpdatesToolbarBtn.Background = new SolidColorBrush(MediaColor.FromRgb(217, 119, 6));
+                CheckUpdatesToolbarBtn.Foreground = Brushes.White;
+                CheckUpdatesToolbarBtn.ToolTip = res.Summary;
+                if (string.IsNullOrWhiteSpace(StatusFooterText.Text) || StatusFooterText.Text == "Ready.")
+                    StatusFooterText.Text = $"Update available: {res.LatestTag} — click 'Update {res.LatestTag}' in the toolbar to install.";
+            });
+        }
+        catch { }
     }
 
     private void TryLoadExistingResult(string path)
@@ -129,13 +207,37 @@ public partial class MainWindow : Window
         }
     }
 
+    private int GetTotalPageCount() =>
+        Math.Max(_sourceFiles.Count, Math.Max(_currentResult.RenderedPageImages.Count, _currentResult.PreprocessedPageImages.Count));
+
     private void RefreshInputSelector()
     {
         var previous = InputSelector.SelectedIndex;
         InputSelector.Items.Clear();
-        foreach (var f in _sourceFiles) InputSelector.Items.Add(Path.GetFileName(f));
-        if (_sourceFiles.Count > 0)
-            InputSelector.SelectedIndex = previous >= 0 && previous < _sourceFiles.Count ? previous : 0;
+
+        var renderedCount = _currentResult.RenderedPageImages.Count;
+        var prepCount = _currentResult.PreprocessedPageImages.Count;
+        var totalPages = GetTotalPageCount();
+
+        if (renderedCount > _sourceFiles.Count || prepCount > _sourceFiles.Count)
+        {
+            var singleSourceName = _sourceFiles.Count == 1 ? Path.GetFileName(_sourceFiles[0]) : string.Empty;
+            for (var p = 0; p < totalPages; p++)
+            {
+                var label = !string.IsNullOrWhiteSpace(singleSourceName)
+                    ? $"Page {p + 1}/{totalPages} · {singleSourceName}"
+                    : $"Page {p + 1}/{totalPages}";
+                InputSelector.Items.Add(label);
+            }
+        }
+        else
+        {
+            foreach (var f in _sourceFiles)
+                InputSelector.Items.Add(Path.GetFileName(f));
+        }
+
+        if (InputSelector.Items.Count > 0)
+            InputSelector.SelectedIndex = previous >= 0 && previous < InputSelector.Items.Count ? previous : 0;
         else
             ClearImagePreview();
     }
@@ -181,22 +283,30 @@ public partial class MainWindow : Window
         var dlg = new SettingsWindow(_runtime) { Owner = this };
         if (dlg.ShowDialog() == true && dlg.SettingsSaved)
         {
-            StatusFooterText.Text = "Settings saved (Remote GPU & OCR preferences updated).";
+            ApplyAppPreferencesUi();
+            StatusFooterText.Text = $"Settings saved (default mode: {_defaultExtractMode}).";
         }
     }
 
     private async void CheckUpdatesToolbar_Click(object sender, RoutedEventArgs e)
     {
+        if (_startupUpdateCheck is { Success: true, IsUpdateAvailable: true } cached)
+        {
+            var dlgCached = new SettingsWindow(_runtime, openOnUpdatesTab: true, preloadedCheck: cached) { Owner = this };
+            dlgCached.ShowDialog();
+            return;
+        }
         CheckUpdatesToolbarBtn.IsEnabled = false;
         StatusFooterText.Text = "Checking GitHub for verified InvoiceVision Child updates...";
         try
         {
             var asmVer = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-            var curVer = asmVer is not null ? $"{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "2.10.56";
+            var curVer = asmVer is not null ? $"{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "2.10.57";
             var res = await InvoiceVisionUpdateService.CheckForUpdatesAsync(curVer);
             StatusFooterText.Text = res.Success ? res.Summary : ("Update check failed: " + res.Error);
             if (res.Success && res.IsUpdateAvailable)
             {
+                _startupUpdateCheck = res;
                 var dlg = new SettingsWindow(_runtime, openOnUpdatesTab: true, preloadedCheck: res) { Owner = this };
                 dlg.ShowDialog();
             }
@@ -245,9 +355,16 @@ public partial class MainWindow : Window
                                 (_currentResult.Rows.Count > 0 ||
                                  _currentResult.InvoiceTotal > 0m ||
                                  !string.IsNullOrWhiteSpace(_lastSavedResultPath));
+            var manualWorkRoot = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "InvoiceVisionChild",
+                "Cache",
+                "ManualExtractWork");
+            Directory.CreateDirectory(manualWorkRoot);
+            var reqId = Guid.NewGuid().ToString("N");
             var req = new InvoiceExtractionRequest
             {
-                RequestId = Guid.NewGuid().ToString("N"),
+                RequestId = reqId,
                 ClientId = _launch.ClientId,
                 ClientName = _launch.ClientName,
                 ClientGstin = _launch.ClientGstin,
@@ -258,7 +375,9 @@ public partial class MainWindow : Window
                 ForceDeepRerun = isManualRerun,
                 MemoryDbPath = ResolveDefaultMemoryDbPath(),
                 SourceFiles = _sourceFiles.ToList(),
-                OutputPath = _lastSavedResultPath ?? string.Empty
+                WorkDirectory = Path.Combine(manualWorkRoot, "work_" + reqId[..8]),
+                // Never overwrite AAH's handoff file until user clicks Save & Pass to AAH
+                OutputPath = string.Empty
             };
 
             var result = await InvoiceExtractionOrchestrator.ExtractAsync(
@@ -322,8 +441,11 @@ public partial class MainWindow : Window
         AgentSavePassBtn.ToolTip = tip;
     }
 
-    private void BindResult(InvoiceExtractionResult result)
+    private void BindResult(InvoiceExtractionResult result) => PopulateUiFromResult(result);
+
+    private void PopulateUiFromResult(InvoiceExtractionResult result)
     {
+        _headerSyncDebounceTimer.Stop();
         _currentResult = result;
         AgentCalculationEngine.BuildOrRefreshAgentViews(_currentResult);
         _suppressFieldEvents = true;
@@ -344,6 +466,8 @@ public partial class MainWindow : Window
             CgstTotalBox.Text = result.CgstTotal.ToString("0.00", CultureInfo.InvariantCulture);
             SgstTotalBox.Text = result.SgstTotal.ToString("0.00", CultureInfo.InvariantCulture);
             IgstTotalBox.Text = result.IgstTotal.ToString("0.00", CultureInfo.InvariantCulture);
+            CessTotalBox.Text = result.CessTotal.ToString("0.00", CultureInfo.InvariantCulture);
+            OtherChargesBox.Text = result.OtherCharges.ToString("0.00", CultureInfo.InvariantCulture);
             var combinedPostTaxDed = result.CreditNoteTotal > 0m && result.PostTaxDiscountTotal > 0m &&
                 Math.Abs(result.CreditNoteTotal - result.PostTaxDiscountTotal) > 0.01m
                 ? result.CreditNoteTotal + result.PostTaxDiscountTotal
@@ -365,6 +489,7 @@ public partial class MainWindow : Window
             foreach (var r in result.Rows) _rows.Add(r);
 
             RefreshComputedDisplays();
+            RefreshInputSelector();
             _userManualRotation = false;
             AutoSelectMatchingPageView();
             ApplyAutoRotationForCurrentPage();
@@ -456,6 +581,8 @@ public partial class MainWindow : Window
         _currentResult.CgstTotal = ParseDec(CgstTotalBox.Text);
         _currentResult.SgstTotal = ParseDec(SgstTotalBox.Text);
         _currentResult.IgstTotal = ParseDec(IgstTotalBox.Text);
+        _currentResult.CessTotal = ParseDec(CessTotalBox.Text);
+        _currentResult.OtherCharges = ParseDec(OtherChargesBox.Text);
         var enteredDed = Math.Abs(ParseDec(CreditNoteBox.Text));
         var existingCombined = _currentResult.CreditNoteTotal > 0m && _currentResult.PostTaxDiscountTotal > 0m &&
             Math.Abs(_currentResult.CreditNoteTotal - _currentResult.PostTaxDiscountTotal) > 0.01m
@@ -515,9 +642,24 @@ public partial class MainWindow : Window
     private static decimal ParseDec(string? s) =>
         decimal.TryParse(s?.Trim(), NumberStyles.Any, CultureInfo.InvariantCulture, out var d) ? d : 0m;
 
-    private void EditableHeader_Changed(object sender, TextChangedEventArgs e) => SyncControlsToResultAndReverify();
-    private void DirectionBox_SelectionChanged(object sender, SelectionChangedEventArgs e) => SyncControlsToResultAndReverify();
-    private void Reaudit_Click(object sender, RoutedEventArgs e) => SyncControlsToResultAndReverify();
+    private void EditableHeader_Changed(object sender, TextChangedEventArgs e)
+    {
+        if (_suppressFieldEvents || !IsLoaded) return;
+        _headerSyncDebounceTimer.Stop();
+        _headerSyncDebounceTimer.Start();
+    }
+
+    private void DirectionBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        _headerSyncDebounceTimer.Stop();
+        SyncControlsToResultAndReverify();
+    }
+
+    private void Reaudit_Click(object sender, RoutedEventArgs e)
+    {
+        _headerSyncDebounceTimer.Stop();
+        SyncControlsToResultAndReverify();
+    }
 
     private void RowsGrid_CellEditEnding(object? sender, DataGridCellEditEndingEventArgs e) =>
         Dispatcher.BeginInvoke(new Action(() =>
@@ -552,6 +694,7 @@ public partial class MainWindow : Window
 
     private async void SaveResult_Click(object sender, RoutedEventArgs e)
     {
+        _headerSyncDebounceTimer.Stop();
         RowsGrid.CommitEdit(DataGridEditingUnit.Cell, true);
         RowsGrid.CommitEdit(DataGridEditingUnit.Row, true);
         SyncControlsToResultAndReverify();
@@ -737,8 +880,48 @@ public partial class MainWindow : Window
     private void ZoomMode_Changed(object sender, RoutedEventArgs e)
     {
         if (!IsLoaded) return;
+        if (FitViewRadio?.IsChecked == true)
+        {
+            _isCustomZoom = false;
+            _zoomScale = 1.0;
+        }
+        else if (ActualViewRadio?.IsChecked == true)
+        {
+            _isCustomZoom = false;
+            _zoomScale = 1.0;
+        }
         ApplyZoomMode();
-        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), System.Windows.Threading.DispatcherPriority.Loaded);
+        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), DispatcherPriority.Loaded);
+    }
+
+    private void ZoomIn_Click(object sender, RoutedEventArgs e) => AdjustZoomByStep(1.2);
+    private void ZoomOut_Click(object sender, RoutedEventArgs e) => AdjustZoomByStep(1.0 / 1.2);
+
+    private void AdjustZoomByStep(double factor)
+    {
+        if (PreviewImage?.Source is not BitmapSource bmp) return;
+        if (!_isCustomZoom)
+        {
+            if (FitViewRadio?.IsChecked == true && PreviewImage.ActualWidth > 10 && bmp.PixelWidth > 0)
+                _zoomScale = PreviewImage.ActualWidth / bmp.PixelWidth;
+            else
+                _zoomScale = 1.0;
+        }
+        _zoomScale = Math.Clamp(_zoomScale * factor, 0.25, 4.0);
+        _isCustomZoom = true;
+        if (FitViewRadio is not null) FitViewRadio.IsChecked = false;
+        if (ActualViewRadio is not null) ActualViewRadio.IsChecked = false;
+        ApplyZoomMode();
+        Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), DispatcherPriority.Loaded);
+    }
+
+    private void ImageScroller_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+        {
+            AdjustZoomByStep(e.Delta > 0 ? 1.15 : (1.0 / 1.15));
+            e.Handled = true;
+        }
     }
 
     private void ImageScroller_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -801,6 +984,19 @@ public partial class MainWindow : Window
     private void ApplyZoomMode()
     {
         if (PreviewImage is null || ImageStageGrid is null || ImageScroller is null) return;
+        if (_isCustomZoom && PreviewImage.Source is BitmapSource zoomBmp)
+        {
+            ImageScroller.HorizontalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto;
+            ImageScroller.VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto;
+            PreviewImage.Stretch = Stretch.Uniform;
+            PreviewImage.Width = Math.Max(64.0, Math.Floor(zoomBmp.PixelWidth * _zoomScale));
+            PreviewImage.Height = Math.Max(64.0, Math.Floor(zoomBmp.PixelHeight * _zoomScale));
+            ImageStageGrid.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
+            ImageStageGrid.VerticalAlignment = System.Windows.VerticalAlignment.Top;
+            if (ZoomPercentText is not null)
+                ZoomPercentText.Text = $"{Math.Round(_zoomScale * 100.0):0}%";
+            return;
+        }
         if (ActualViewRadio?.IsChecked == true)
         {
             ImageScroller.HorizontalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto;
@@ -810,6 +1006,7 @@ public partial class MainWindow : Window
             PreviewImage.Height = double.NaN;
             ImageStageGrid.HorizontalAlignment = System.Windows.HorizontalAlignment.Left;
             ImageStageGrid.VerticalAlignment = System.Windows.VerticalAlignment.Top;
+            if (ZoomPercentText is not null) ZoomPercentText.Text = "100%";
             return;
         }
 
@@ -818,6 +1015,7 @@ public partial class MainWindow : Window
         PreviewImage.Stretch = Stretch.Uniform;
         ImageStageGrid.HorizontalAlignment = System.Windows.HorizontalAlignment.Center;
         ImageStageGrid.VerticalAlignment = System.Windows.VerticalAlignment.Center;
+        if (ZoomPercentText is not null) ZoomPercentText.Text = "Fit";
 
         if (PreviewImage.Source is BitmapSource bmp && ImageScroller.ViewportWidth > 32 && ImageScroller.ViewportHeight > 32)
         {
@@ -932,14 +1130,62 @@ public partial class MainWindow : Window
         }), System.Windows.Threading.DispatcherPriority.Loaded);
     }
 
-    private void MainWindow_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    private static bool IsTextInputFocused() =>
+        Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase or PasswordBox;
+
+    private async void MainWindow_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == System.Windows.Input.Key.F11)
+        var ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+        if (ctrl && e.Key == Key.S)
+        {
+            if (!_isBusy)
+            {
+                SaveResult_Click(SavePassAahBtn.IsEnabled ? SavePassAahBtn : SaveResultBtn, new RoutedEventArgs());
+            }
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.F5)
+        {
+            if (!_isBusy)
+                await RunExtractionAsync(_defaultExtractMode);
+            e.Handled = true;
+            return;
+        }
+        if (ctrl && e.Key == Key.Z && !IsTextInputFocused())
+        {
+            if (UndoLastAgentBoxChange())
+                e.Handled = true;
+            return;
+        }
+        if ((ctrl || !IsTextInputFocused()) && (e.Key is Key.OemPlus or Key.Add))
+        {
+            AdjustZoomByStep(1.2);
+            e.Handled = true;
+            return;
+        }
+        if ((ctrl || !IsTextInputFocused()) && (e.Key is Key.OemMinus or Key.Subtract))
+        {
+            AdjustZoomByStep(1.0 / 1.2);
+            e.Handled = true;
+            return;
+        }
+        if (ctrl && (e.Key is Key.D0 or Key.NumPad0))
+        {
+            _isCustomZoom = false;
+            _zoomScale = 1.0;
+            if (FitViewRadio is not null) FitViewRadio.IsChecked = true;
+            ApplyZoomMode();
+            _ = Dispatcher.BeginInvoke(new Action(RenderAgentOverlays), DispatcherPriority.Loaded);
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.F11)
         {
             SetWindowFullScreen(!_isWindowFullScreen);
             e.Handled = true;
         }
-        else if (e.Key == System.Windows.Input.Key.Escape)
+        else if (e.Key == Key.Escape)
         {
             if (_isPhotoFullScreen)
             {
@@ -974,19 +1220,21 @@ public partial class MainWindow : Window
     {
         if (InputSelector is null || PageViewSelector is null) return;
         var idx = Math.Max(0, InputSelector.SelectedIndex);
-        if (idx >= _sourceFiles.Count || idx >= _currentResult.PreprocessedPageImages.Count)
+        if (idx >= _currentResult.PreprocessedPageImages.Count)
             return;
         var p2Path = _currentResult.PreprocessedPageImages[idx];
         if (!File.Exists(p2Path))
             return;
-        var origPath = _sourceFiles[idx];
+        var origPath = idx < _currentResult.RenderedPageImages.Count && File.Exists(_currentResult.RenderedPageImages[idx])
+            ? _currentResult.RenderedPageImages[idx]
+            : (idx < _sourceFiles.Count ? _sourceFiles[idx] : string.Empty);
         var origSz = TryReadImagePixelSize(origPath);
         var p2Sz = TryReadImagePixelSize(p2Path);
         var dimsDiffer = origSz is { } o && p2Sz is { } p && (o.Width != p.Width || o.Height != p.Height);
         var hasPreprocessRotation = GetPagePreprocessOrientation(idx) is 90 or 180 or 270;
         var hasPageRegions = _currentResult.AgentRegions.Any(r => r.PageIndex == idx && r.HasRegion);
-        // v2.10.28: Always switch to preprocessed p2 (where agentRegions were located) whenever p2 was rotated
-        // (including 180° which preserves Width x Height!), resized/cropped, or carries detected zone boxes.
+        // Always switch to preprocessed p2 (where agentRegions were located) whenever p2 was rotated,
+        // resized/cropped, or carries detected zone boxes.
         if (dimsDiffer || hasPreprocessRotation || hasPageRegions)
         {
             if (PageViewSelector.SelectedIndex != 1)
@@ -1010,27 +1258,31 @@ public partial class MainWindow : Window
     {
         if (InputSelector is null || PreviewImage is null || PageViewSelector is null) return;
         var idx = InputSelector.SelectedIndex;
-        if (idx < 0 || idx >= _sourceFiles.Count)
+        var totalPages = GetTotalPageCount();
+        if (idx < 0 || idx >= totalPages)
         {
             ClearImagePreview();
             return;
         }
 
-        string path = _sourceFiles[idx];
         var wantDewarped = PageViewSelector.SelectedIndex == 1;
+        string path = string.Empty;
         if (wantDewarped && idx < _currentResult.PreprocessedPageImages.Count && File.Exists(_currentResult.PreprocessedPageImages[idx]))
             path = _currentResult.PreprocessedPageImages[idx];
-        else if (Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase) &&
-                 idx < _currentResult.RenderedPageImages.Count && File.Exists(_currentResult.RenderedPageImages[idx]))
+        else if (idx < _currentResult.RenderedPageImages.Count && File.Exists(_currentResult.RenderedPageImages[idx]))
             path = _currentResult.RenderedPageImages[idx];
+        else if (idx < _sourceFiles.Count)
+            path = _sourceFiles[idx];
+        else if (idx < _currentResult.PreprocessedPageImages.Count && File.Exists(_currentResult.PreprocessedPageImages[idx]))
+            path = _currentResult.PreprocessedPageImages[idx];
 
-        if (!File.Exists(path) || Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path) || Path.GetExtension(path).Equals(".pdf", StringComparison.OrdinalIgnoreCase))
         {
             _activeDisplayedImagePath = null;
             PreviewImage.Source = null;
-            NoImageHint.Text = Path.GetFileName(path) + " (PDF page preview renders during Extract)";
+            NoImageHint.Text = (string.IsNullOrWhiteSpace(path) ? $"Page {idx + 1}" : Path.GetFileName(path)) + " (PDF page preview renders during Extract)";
             NoImageHint.Visibility = Visibility.Visible;
-            ImageMetaText.Text = Path.GetFileName(path);
+            ImageMetaText.Text = string.IsNullOrWhiteSpace(path) ? $"Page {idx + 1}" : Path.GetFileName(path);
             return;
         }
 

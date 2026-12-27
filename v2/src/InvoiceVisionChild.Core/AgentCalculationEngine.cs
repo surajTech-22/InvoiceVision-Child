@@ -747,7 +747,7 @@ public static class AgentCalculationEngine
             case "round_off":
                 var roPass = Math.Abs(result.RoundOff) <= 5.0m;
                 var roPostTax = GetPostTaxDiscount(result);
-                var beforeRo = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal - roPostTax);
+                var beforeRo = Round2(result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal + result.OtherCharges - result.CreditNoteTotal - roPostTax);
                 box.Passed = roPass;
                 box.Summary = $"Round Off: {result.RoundOff:+0.00;-0.00;0.00}";
                 box.IssueText = roPass ? string.Empty : $"Large round-off ({result.RoundOff:+0.00;-0.00;0.00})";
@@ -762,11 +762,13 @@ public static class AgentCalculationEngine
                 box.Passed = result.InvoiceTotal > 0m && Math.Abs(diff) <= 1.00m;
                 box.Summary = $"Calc {calc:N2} vs Printed {result.InvoiceTotal:N2} (diff {diff:+0.00;-0.00;0.00})";
                 box.IssueText = result.InvoiceTotal <= 0m ? "Grand Total is zero/missing" : (Math.Abs(diff) > 1.00m ? $"Grand total diff {diff:N2}" : string.Empty);
+                var otherSeg = result.OtherCharges != 0m ? $" + OtherCharges ({result.OtherCharges:N2})" : string.Empty;
                 box.FormulaText = twPostTax > 0m
-                    ? $"Taxable ({result.TaxableTotal:N2}) + CGST ({result.CgstTotal:N2}) + SGST ({result.SgstTotal:N2}) + IGST ({result.IgstTotal:N2}) + Cess ({result.CessTotal:N2}) - CreditNote ({result.CreditNoteTotal:N2}) - PostTaxDisc ({twPostTax:N2}) + RoundOff ({result.RoundOff:+0.00;-0.00;0.00}) = {calc:N2} vs Printed InvoiceTotal ({result.InvoiceTotal:N2}) [diff {diff:+0.00;-0.00;0.00}]"
-                    : $"Taxable ({result.TaxableTotal:N2}) + CGST ({result.CgstTotal:N2}) + SGST ({result.SgstTotal:N2}) + IGST ({result.IgstTotal:N2}) + Cess ({result.CessTotal:N2}) - CreditNote ({result.CreditNoteTotal:N2}) + RoundOff ({result.RoundOff:+0.00;-0.00;0.00}) = {calc:N2} vs Printed InvoiceTotal ({result.InvoiceTotal:N2}) [diff {diff:+0.00;-0.00;0.00}]";
+                    ? $"Taxable ({result.TaxableTotal:N2}) + CGST ({result.CgstTotal:N2}) + SGST ({result.SgstTotal:N2}) + IGST ({result.IgstTotal:N2}) + Cess ({result.CessTotal:N2}){otherSeg} - CreditNote ({result.CreditNoteTotal:N2}) - PostTaxDisc ({twPostTax:N2}) + RoundOff ({result.RoundOff:+0.00;-0.00;0.00}) = {calc:N2} vs Printed InvoiceTotal ({result.InvoiceTotal:N2}) [diff {diff:+0.00;-0.00;0.00}]"
+                    : $"Taxable ({result.TaxableTotal:N2}) + CGST ({result.CgstTotal:N2}) + SGST ({result.SgstTotal:N2}) + IGST ({result.IgstTotal:N2}) + Cess ({result.CessTotal:N2}){otherSeg} - CreditNote ({result.CreditNoteTotal:N2}) + RoundOff ({result.RoundOff:+0.00;-0.00;0.00}) = {calc:N2} vs Printed InvoiceTotal ({result.InvoiceTotal:N2}) [diff {diff:+0.00;-0.00;0.00}]";
                 box.Properties["calculatedTotal"] = calc.ToString("0.00", inv);
                 box.Properties["invoiceTotal"] = result.InvoiceTotal.ToString("0.00", inv);
+                box.Properties["otherCharges"] = result.OtherCharges.ToString("0.00", inv);
                 box.Properties["diff"] = diff.ToString("0.00", inv);
                 break;
 

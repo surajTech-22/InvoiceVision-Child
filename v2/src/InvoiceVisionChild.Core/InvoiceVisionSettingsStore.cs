@@ -16,6 +16,16 @@ public sealed class RemoteGpuConfig
     public bool AutoDetectLocalGpu { get; set; } = true;
 }
 
+public sealed class RemoteGpuNodeSummary
+{
+    public bool Enabled { get; init; } = true;
+    public string Url { get; init; } = string.Empty;
+    public string HostName { get; init; } = string.Empty;
+    public double VramGb { get; init; }
+    public int OcrParallelSlots { get; init; }
+    public bool CoResidencyEnabled { get; init; }
+}
+
 public sealed class InvoiceVisionAppSettings
 {
     public string DefaultMode { get; set; } = "hybrid";
@@ -65,6 +75,7 @@ public static class InvoiceVisionSettingsStore
     public static string DefaultAppSettingsPath => Path.Combine(LocalDataRoot, "app_settings.json");
     public static string DefaultCacheDir => Path.Combine(LocalDataRoot, "Cache");
     public static string DefaultOcrCacheDir => Path.Combine(DefaultCacheDir, "ocr_cache");
+    public static string DefaultRegionBoxesCacheDir => Path.Combine(DefaultCacheDir, "region_boxes");
     public static string DefaultLogsDir => Path.Combine(LocalDataRoot, "GpuWorkerLogs");
     public static string DefaultAutoUpdateLogDir => Path.Combine(LocalDataRoot, "AutoUpdate");
 
@@ -168,9 +179,15 @@ public static class InvoiceVisionSettingsStore
         rootObj["fallbackToLocalCpu"] = cfg.FallbackToLocalCpu;
         rootObj["autoDetectLocalGpu"] = cfg.AutoDetectLocalGpu;
 
-        // Keep nodes[] synchronized without erasing any extra secondary GPU workers
+        // Keep nodes[] synchronized without erasing extra secondary GPU workers when a URL is configured;
+        // when the user explicitly clears the Remote GPU URL, clear stale nodes[] as well.
         var nodesArr = rootObj["nodes"] as JsonArray ?? new JsonArray();
-        if (!string.IsNullOrWhiteSpace(normUrl))
+        if (string.IsNullOrWhiteSpace(normUrl))
+        {
+            nodesArr.Clear();
+            rootObj["hostName"] = string.Empty;
+        }
+        else
         {
             JsonObject? matchNode = null;
             foreach (var item in nodesArr)
@@ -207,6 +224,40 @@ public static class InvoiceVisionSettingsStore
         var tmp = file + ".tmp";
         File.WriteAllText(tmp, json, Utf8NoBom);
         File.Move(tmp, file, overwrite: true);
+    }
+
+    public static List<RemoteGpuNodeSummary> LoadRemoteGpuNodes(string? path = null)
+    {
+        var list = new List<RemoteGpuNodeSummary>();
+        var file = string.IsNullOrWhiteSpace(path) ? DefaultRemoteGpuPath : path;
+        if (!File.Exists(file)) return list;
+        try
+        {
+            var raw = File.ReadAllText(file, Encoding.UTF8);
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
+                !doc.RootElement.TryGetProperty("nodes", out var nodesEl) ||
+                nodesEl.ValueKind != JsonValueKind.Array)
+                return list;
+
+            foreach (var n in nodesEl.EnumerateArray())
+            {
+                if (n.ValueKind != JsonValueKind.Object) continue;
+                var url = n.TryGetProperty("url", out var u) && u.ValueKind == JsonValueKind.String ? (u.GetString() ?? "").Trim() : "";
+                if (string.IsNullOrWhiteSpace(url)) continue;
+                list.Add(new RemoteGpuNodeSummary
+                {
+                    Enabled = !n.TryGetProperty("enabled", out var en) || en.ValueKind != JsonValueKind.False,
+                    Url = url,
+                    HostName = n.TryGetProperty("hostName", out var hn) && hn.ValueKind == JsonValueKind.String ? (hn.GetString() ?? "").Trim() : "",
+                    VramGb = n.TryGetProperty("vramGb", out var vr) && vr.TryGetDouble(out var vVal) ? vVal : 0.0,
+                    OcrParallelSlots = n.TryGetProperty("ocrParallelSlots", out var sl) && sl.TryGetInt32(out var sVal) ? sVal : 0,
+                    CoResidencyEnabled = n.TryGetProperty("coResidencyEnabled", out var cr) && cr.ValueKind == JsonValueKind.True
+                });
+            }
+        }
+        catch { }
+        return list;
     }
 
     public static InvoiceVisionAppSettings LoadAppSettings(string? path = null)
@@ -303,19 +354,46 @@ public static class InvoiceVisionSettingsStore
         }
     }
 
-    public static int ClearOcrCache(string? ocrCacheDir = null)
+    public static int ClearOcrCache(string? ocrCacheDir = null, string? regionBoxesDir = null)
     {
-        var dir = string.IsNullOrWhiteSpace(ocrCacheDir) ? DefaultOcrCacheDir : ocrCacheDir;
-        if (!Directory.Exists(dir)) return 0;
-        var removed = 0;
-        foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+        var dirs = new List<string>();
+        if (string.IsNullOrWhiteSpace(ocrCacheDir))
         {
-            try
+            dirs.Add(DefaultOcrCacheDir);
+            dirs.Add(string.IsNullOrWhiteSpace(regionBoxesDir) ? DefaultRegionBoxesCacheDir : regionBoxesDir);
+        }
+        else
+        {
+            dirs.Add(ocrCacheDir);
+            if (!string.IsNullOrWhiteSpace(regionBoxesDir))
             {
-                File.Delete(f);
-                removed++;
+                dirs.Add(regionBoxesDir);
             }
-            catch { }
+            else
+            {
+                var parent = Path.GetDirectoryName(Path.GetFullPath(ocrCacheDir));
+                if (!string.IsNullOrWhiteSpace(parent))
+                {
+                    var siblingRegions = Path.Combine(parent, "region_boxes");
+                    if (!string.Equals(Path.GetFullPath(siblingRegions), Path.GetFullPath(ocrCacheDir), StringComparison.OrdinalIgnoreCase))
+                        dirs.Add(siblingRegions);
+                }
+            }
+        }
+
+        var removed = 0;
+        foreach (var dir in dirs.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!Directory.Exists(dir)) continue;
+            foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    File.Delete(f);
+                    removed++;
+                }
+                catch { }
+            }
         }
         return removed;
     }

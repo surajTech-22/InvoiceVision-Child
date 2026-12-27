@@ -24,7 +24,7 @@ public partial class SettingsWindow : Window
         InitializeComponent();
         _runtime = runtime;
         var v = Assembly.GetExecutingAssembly().GetName().Version;
-        _installedVersion = v is not null ? $"{v.Major}.{v.Minor}.{v.Build}" : "2.10.56";
+        _installedVersion = v is not null ? $"{v.Major}.{v.Minor}.{v.Build}" : "2.10.57";
 
         LoadIntoUi();
         if (openOnUpdatesTab)
@@ -43,6 +43,7 @@ public partial class SettingsWindow : Window
         HealthTimeoutBox.Text = gpu.HealthTimeoutSec.ToString("0.0", CultureInfo.InvariantCulture);
         AutoDetectLocalGpuCheck.IsChecked = gpu.AutoDetectLocalGpu;
         FallbackCpuCheck.IsChecked = gpu.FallbackToLocalCpu;
+        RefreshGpuPoolNodesSummary();
 
         var appCfg = InvoiceVisionSettingsStore.LoadAppSettings();
         DefaultModeCombo.SelectedIndex = string.Equals(appCfg.DefaultMode, "fast", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
@@ -54,15 +55,38 @@ public partial class SettingsWindow : Window
             ? new SolidColorBrush(MediaColor.FromRgb(21, 128, 61))
             : new SolidColorBrush(MediaColor.FromRgb(185, 28, 28));
         RuntimePathsBox.Text =
-            $"App Root    : {_runtime.AppRoot}\n" +
-            $"Python      : {_runtime.PythonExe}\n" +
-            $"llama-server: {_runtime.LlamaServerExe}\n" +
-            $"LightOnOCR  : {_runtime.LightOnModel}\n" +
-            $"Qwen3-VL-4B : {_runtime.QwenModel}\n" +
-            $"PaddleX     : {_runtime.PaddleXCacheDir}\n" +
-            $"OCR Cache   : {InvoiceVisionSettingsStore.DefaultOcrCacheDir}";
+            $"App Root      : {_runtime.AppRoot}\n" +
+            $"Python        : {_runtime.PythonExe}\n" +
+            $"llama-server  : {_runtime.LlamaServerExe}\n" +
+            $"LightOnOCR    : {_runtime.LightOnModel}\n" +
+            $"Qwen3-VL-4B   : {_runtime.QwenModel}\n" +
+            $"PaddleX       : {_runtime.PaddleXCacheDir}\n" +
+            $"OCR Cache     : {InvoiceVisionSettingsStore.DefaultOcrCacheDir}\n" +
+            $"Region Boxes  : {InvoiceVisionSettingsStore.DefaultRegionBoxesCacheDir}";
 
         InstalledVersionText.Text = $"v{_installedVersion}";
+    }
+
+    private void RefreshGpuPoolNodesSummary()
+    {
+        var nodes = InvoiceVisionSettingsStore.LoadRemoteGpuNodes();
+        if (nodes.Count == 0)
+        {
+            GpuPoolNodesPanel.Visibility = Visibility.Collapsed;
+            GpuPoolNodesText.Text = string.Empty;
+            return;
+        }
+        var lines = nodes.Select((n, idx) =>
+        {
+            var hostTag = string.IsNullOrWhiteSpace(n.HostName) ? "(unnamed)" : n.HostName;
+            var specTag = n.VramGb > 0
+                ? $" · {n.VramGb:0.0} GB VRAM · {Math.Max(1, n.OcrParallelSlots)} slot(s)"
+                : string.Empty;
+            var stateTag = n.Enabled ? "ON" : "OFF";
+            return $"#{idx + 1} [{stateTag}] {hostTag} -> {n.Url}{specTag}";
+        });
+        GpuPoolNodesText.Text = string.Join("\n", lines);
+        GpuPoolNodesPanel.Visibility = Visibility.Visible;
     }
 
     private async void TestGpu_Click(object sender, RoutedEventArgs e)
@@ -96,8 +120,8 @@ public partial class SettingsWindow : Window
     {
         var count = InvoiceVisionSettingsStore.ClearOcrCache();
         DialogStatusText.Text = count > 0
-            ? $"Cleared {count} cached OCR file(s)."
-            : "OCR cache is already empty.";
+            ? $"Cleared {count} cached OCR & region box file(s)."
+            : "OCR & region box caches are already empty.";
     }
 
     private static void OpenFolder(string path)

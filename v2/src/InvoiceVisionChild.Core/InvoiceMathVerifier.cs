@@ -313,7 +313,7 @@ public static class InvoiceMathVerifier
             errors.Add($"Inter-state invoice (Seller state {normSellerGstin[..2]} != Buyer state {normBuyerGstin[..2]}) cannot book CGST+SGST instead of IGST.");
         }
 
-        var computedGrandTotal = result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal - result.CreditNoteTotal - postTaxDiscount + result.RoundOff;
+        var computedGrandTotal = result.TaxableTotal + result.CgstTotal + result.SgstTotal + result.IgstTotal + result.CessTotal + result.OtherCharges - result.CreditNoteTotal - postTaxDiscount + result.RoundOff;
         if (result.InvoiceTotal <= 0m)
         {
             errors.Add("Invoice grand total is missing or zero.");
@@ -326,9 +326,12 @@ public static class InvoiceMathVerifier
         {
             var grandDiff = Math.Abs(computedGrandTotal - result.InvoiceTotal);
             if (grandDiff > 1.00m)
+            {
+                var otherPart = result.OtherCharges != 0m ? " + OtherCharges" : string.Empty;
                 errors.Add(postTaxDiscount > 0m
-                    ? $"Taxable + Taxes - CreditNote - PostTaxDiscount + RoundOff ({computedGrandTotal:N2}) does not equal Invoice Total ({result.InvoiceTotal:N2}, diff {grandDiff:N2})."
-                    : $"Taxable + Taxes - CreditNote + RoundOff ({computedGrandTotal:N2}) does not equal Invoice Total ({result.InvoiceTotal:N2}, diff {grandDiff:N2}).");
+                    ? $"Taxable + Taxes{otherPart} - CreditNote - PostTaxDiscount + RoundOff ({computedGrandTotal:N2}) does not equal Invoice Total ({result.InvoiceTotal:N2}, diff {grandDiff:N2})."
+                    : $"Taxable + Taxes{otherPart} - CreditNote + RoundOff ({computedGrandTotal:N2}) does not equal Invoice Total ({result.InvoiceTotal:N2}, diff {grandDiff:N2}).");
+            }
             else
                 passed.Add($"Invoice header total balanced ({result.InvoiceTotal:N2}).");
         }

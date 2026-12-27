@@ -39,6 +39,22 @@ public partial class MainWindow
         ResizeBR
     }
 
+    private sealed record AgentBoxUndoSnapshot(
+        AgentRegionBox Box,
+        int PageIndex,
+        double X1,
+        double Y1,
+        double X2,
+        double Y2,
+        bool HasRegion,
+        bool IsUserDrawn,
+        bool IsModified,
+        bool WasAddedNew,
+        bool WasRemovedPeer,
+        int RemovedIndex);
+
+    private readonly Stack<AgentBoxUndoSnapshot> _boxUndoStack = new();
+    private AgentBoxUndoSnapshot? _pendingDragUndo;
     private string _selectedAgentName = "supplier_identity";
     private string _selectedRegionId = string.Empty;
     private bool _drawAsExtraBox;
@@ -48,15 +64,90 @@ public partial class MainWindow
     private double _origX1, _origY1, _origX2, _origY2;
     private WpfShape.Rectangle? _rubberBandRect;
 
+    private void PushAgentBoxUndo(AgentBoxUndoSnapshot snap)
+    {
+        if (_boxUndoStack.Count >= 30)
+        {
+            var keep = _boxUndoStack.Take(29).Reverse().ToList();
+            _boxUndoStack.Clear();
+            foreach (var item in keep) _boxUndoStack.Push(item);
+        }
+        _boxUndoStack.Push(snap);
+        if (UndoBoxBtn is not null) UndoBoxBtn.IsEnabled = _boxUndoStack.Count > 0;
+    }
+
+    private bool UndoLastAgentBoxChange()
+    {
+        if (_boxUndoStack.Count == 0) return false;
+        var snap = _boxUndoStack.Pop();
+        if (UndoBoxBtn is not null) UndoBoxBtn.IsEnabled = _boxUndoStack.Count > 0;
+
+        if (snap.WasAddedNew)
+        {
+            _currentResult.AgentRegions.Remove(snap.Box);
+        }
+        else if (snap.WasRemovedPeer)
+        {
+            if (!_currentResult.AgentRegions.Contains(snap.Box))
+            {
+                var idx = Math.Clamp(snap.RemovedIndex, 0, _currentResult.AgentRegions.Count);
+                _currentResult.AgentRegions.Insert(idx, snap.Box);
+            }
+            snap.Box.PageIndex = snap.PageIndex;
+            snap.Box.X1 = snap.X1;
+            snap.Box.Y1 = snap.Y1;
+            snap.Box.X2 = snap.X2;
+            snap.Box.Y2 = snap.Y2;
+            snap.Box.HasRegion = snap.HasRegion;
+            snap.Box.IsUserDrawn = snap.IsUserDrawn;
+            snap.Box.IsModified = snap.IsModified;
+        }
+        else
+        {
+            snap.Box.PageIndex = snap.PageIndex;
+            snap.Box.X1 = snap.X1;
+            snap.Box.Y1 = snap.Y1;
+            snap.Box.X2 = snap.X2;
+            snap.Box.Y2 = snap.Y2;
+            snap.Box.HasRegion = snap.HasRegion;
+            snap.Box.IsUserDrawn = snap.IsUserDrawn;
+            snap.Box.IsModified = snap.IsModified;
+        }
+
+        _selectedAgentName = snap.Box.AgentName;
+        _selectedRegionId = snap.Box.RegionId;
+        RefreshAgentListAndSelection();
+        RenderAgentOverlays();
+        StatusFooterText.Text = $"Undid last Agent Box change ({snap.Box.DisplayName}).";
+        return true;
+    }
+
+    private void UndoBoxBtn_Click(object sender, RoutedEventArgs e) => UndoLastAgentBoxChange();
+
+    private void UpdateAgentBoxToolbarVisibility()
+    {
+        if (AgentBoxToolsPanel is null || ShowAgentBoxesCheck is null) return;
+        AgentBoxToolsPanel.Visibility = ShowAgentBoxesCheck.IsChecked == true
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
     private void MainRightTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!IsLoaded) return;
+        if (!IsLoaded || !ReferenceEquals(e.Source, MainRightTabs)) return;
+        var inAgentMode = ReferenceEquals(MainRightTabs?.SelectedItem, AgentModeTab);
+        if (ShowAgentBoxesCheck is not null)
+        {
+            ShowAgentBoxesCheck.IsChecked = inAgentMode;
+        }
+        UpdateAgentBoxToolbarVisibility();
         RenderAgentOverlays();
     }
 
     private void ShowAgentBoxes_Changed(object sender, RoutedEventArgs e)
     {
         if (!IsLoaded) return;
+        UpdateAgentBoxToolbarVisibility();
         RenderAgentOverlays();
     }
 
@@ -342,6 +433,11 @@ public partial class MainWindow
             .ToList();
         if (peers.Count > 1)
         {
+            var removedIdx = _currentResult.AgentRegions.IndexOf(box);
+            PushAgentBoxUndo(new AgentBoxUndoSnapshot(
+                box, box.PageIndex, box.X1, box.Y1, box.X2, box.Y2,
+                box.HasRegion, box.IsUserDrawn, box.IsModified,
+                WasAddedNew: false, WasRemovedPeer: true, RemovedIndex: removedIdx));
             _currentResult.AgentRegions.Remove(box);
             AgentCalculationEngine.BuildOrRefreshAgentViews(_currentResult);
             var remaining = _currentResult.AgentRegions.FirstOrDefault(b => b.AgentName.Equals(box.AgentName, StringComparison.OrdinalIgnoreCase));
@@ -349,6 +445,10 @@ public partial class MainWindow
         }
         else
         {
+            PushAgentBoxUndo(new AgentBoxUndoSnapshot(
+                box, box.PageIndex, box.X1, box.Y1, box.X2, box.Y2,
+                box.HasRegion, box.IsUserDrawn, box.IsModified,
+                WasAddedNew: false, WasRemovedPeer: false, RemovedIndex: -1));
             box.HasRegion = false;
             box.IsUserDrawn = false;
             box.IsModified = false;
@@ -1175,6 +1275,11 @@ public partial class MainWindow
             }
             if (targetBox is not null)
             {
+                var isNewBox = !_currentResult.AgentRegions.Contains(targetBox);
+                _pendingDragUndo = new AgentBoxUndoSnapshot(
+                    targetBox, targetBox.PageIndex, targetBox.X1, targetBox.Y1, targetBox.X2, targetBox.Y2,
+                    targetBox.HasRegion, targetBox.IsUserDrawn, targetBox.IsModified,
+                    WasAddedNew: isNewBox, WasRemovedPeer: false, RemovedIndex: -1);
                 _dragBox = targetBox;
                 _dragMode = OverlayDragMode.DrawNew;
                 _rubberBandRect = new WpfShape.Rectangle
@@ -1206,6 +1311,10 @@ public partial class MainWindow
             {
                 _dragBox = handleInfo.Item1;
                 _dragMode = handleInfo.Item2;
+                _pendingDragUndo = new AgentBoxUndoSnapshot(
+                    _dragBox, _dragBox.PageIndex, _dragBox.X1, _dragBox.Y1, _dragBox.X2, _dragBox.Y2,
+                    _dragBox.HasRegion, _dragBox.IsUserDrawn, _dragBox.IsModified,
+                    WasAddedNew: false, WasRemovedPeer: false, RemovedIndex: -1);
                 SelectAgentFromOverlay(_dragBox);
                 var activePg = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
                 (_origX1, _origY1, _origX2, _origY2) = TransformP2ToDisplay(_dragBox.X1, _dragBox.Y1, _dragBox.X2, _dragBox.Y2, ActiveOriginalTransformDeg(activePg));
@@ -1216,6 +1325,10 @@ public partial class MainWindow
             {
                 _dragBox = clickedBox;
                 _dragMode = OverlayDragMode.MoveBox;
+                _pendingDragUndo = new AgentBoxUndoSnapshot(
+                    clickedBox, clickedBox.PageIndex, clickedBox.X1, clickedBox.Y1, clickedBox.X2, clickedBox.Y2,
+                    clickedBox.HasRegion, clickedBox.IsUserDrawn, clickedBox.IsModified,
+                    WasAddedNew: false, WasRemovedPeer: false, RemovedIndex: -1);
                 SelectAgentFromOverlay(clickedBox);
                 var activePg = Math.Max(0, InputSelector?.SelectedIndex ?? 0);
                 (_origX1, _origY1, _origX2, _origY2) = TransformP2ToDisplay(clickedBox.X1, clickedBox.Y1, clickedBox.X2, clickedBox.Y2, ActiveOriginalTransformDeg(activePg));
@@ -1346,7 +1459,26 @@ public partial class MainWindow
             }
             finally { _suppressAgentEvents = false; }
             AgentOverlayCanvas.Cursor = Cursors.Arrow;
+            if (_pendingDragUndo is not null)
+            {
+                PushAgentBoxUndo(_pendingDragUndo);
+                _pendingDragUndo = null;
+            }
             StatusFooterText.Text = $"Marked box ({_dragBox.DisplayName}) for {FormatShortAgentTarget(_dragBox.AgentName)}. Click 'Re-OCR This Region' to extract (nothing saved to memory until Confirmed).";
+        }
+        else if (_pendingDragUndo is not null && _dragBox is not null)
+        {
+            var moved = Math.Abs(_dragBox.X1 - _pendingDragUndo.X1) > 0.001 ||
+                        Math.Abs(_dragBox.Y1 - _pendingDragUndo.Y1) > 0.001 ||
+                        Math.Abs(_dragBox.X2 - _pendingDragUndo.X2) > 0.001 ||
+                        Math.Abs(_dragBox.Y2 - _pendingDragUndo.Y2) > 0.001;
+            if (moved)
+                PushAgentBoxUndo(_pendingDragUndo);
+            _pendingDragUndo = null;
+        }
+        else
+        {
+            _pendingDragUndo = null;
         }
 
         _dragMode = OverlayDragMode.None;

@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -25,25 +26,36 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from gst_math import audit_invoice_math
-from gst_parser import parse_document_text_to_canonical
-from hybrid_merger import (
-    LlamaServerSession,
-    RemoteLlamaSession,
-    apply_qwen_escalation_to_worker_payload,
-    apply_text_ai_repair_to_worker_payload,
-    apply_two_stage_cross_verify_to_worker_payload,
-    escalate_with_qwen,
-    get_remote_gpu_config,
-    img_to_data_url,
-    is_partial_continuation_payload,
-    should_attempt_stage25_text_ai,
-)
-from preprocess import configure_isolated_paddlex, preprocess_pages_p2, render_input_to_images
-from qr_decode import decode_qr_from_image
-from supplier_memory import apply_supplier_memory
-
 LIGHTON_PROMPT = "Extract all text and tables from this invoice accurately."
+
+
+def cleanup_stale_temp_work_dirs(
+    max_age_sec: float = 7200.0,
+    temp_root: Optional[Path] = None,
+) -> int:
+    """Remove abandoned temporary %TEMP%\\iv_work_* directories older than 2 hours."""
+    root = Path(temp_root) if temp_root is not None else Path(tempfile.gettempdir())
+    if not root.is_dir():
+        return 0
+    cutoff = time.time() - max(0.0, float(max_age_sec))
+    removed = 0
+    try:
+        for entry in root.iterdir():
+            if not entry.is_dir():
+                continue
+            name = entry.name
+            if not (name.startswith("iv_work_") or name.startswith("aah_ivc2_")):
+                continue
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    if not entry.exists():
+                        removed += 1
+            except OSError:
+                continue
+    except OSError:
+        return removed
+    return removed
 
 
 def emit_progress(enabled: bool, pct: int, message: str) -> None:
@@ -101,6 +113,20 @@ def sha256_file(path: Path) -> str:
 
 
 def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
+    from gst_math import audit_invoice_math
+    from gst_parser import parse_document_text_to_canonical
+    from hybrid_merger import (
+        LlamaServerSession,
+        RemoteLlamaSession,
+        escalate_with_qwen,
+        get_remote_gpu_config,
+        img_to_data_url,
+        should_attempt_stage25_text_ai,
+    )
+    from preprocess import configure_isolated_paddlex, preprocess_pages_p2, render_input_to_images
+    from qr_decode import decode_qr_from_image
+    from supplier_memory import apply_supplier_memory
+
     t_start = time.perf_counter()
     defaults = resolve_default_paths()
 
@@ -214,7 +240,7 @@ def run_extraction(args: argparse.Namespace) -> Dict[str, Any]:
         ocr_ctx = (
             RemoteLlamaSession(str(rcfg_ocr["url"]), role="ocr", api_key=str(rcfg_ocr.get("apiKey") or ""))
             if rcfg_ocr
-            else LlamaServerSession(str(llama_server), str(lighton_model), str(lighton_mmproj), log_dir, threads=args.threads, repeat_penalty=1.12)
+            else LlamaServerSession(str(llama_server), str(lighton_model), str(lighton_mmproj), log_dir, threads=args.threads, repeat_penalty=1.0)
         )
         with ocr_ctx as srv:
             for idx, p2_img in enumerate(p2_paths, 1):
@@ -615,9 +641,14 @@ def main() -> int:
     parser.add_argument("--force-deep", action="store_true", help="Manual deep rerun: bypass OCR & region_boxes caches, ignore unconfirmed memory rules, sample fresh OCR, and force GLM + Qwen deep escalation")
     parser.add_argument("--no-daemon", action="store_true", help="Run in-process and exit immediately after batch/job completes")
     parser.add_argument("--daemon", action="store_true", help="Serve warm ManagerAgent HTTP endpoint until idle timeout")
-    parser.add_argument("--idle-timeout", type=float, default=600.0, help="Daemon idle auto-exit timeout in seconds")
+    parser.add_argument("--idle-timeout", type=float, default=1200.0, help="Daemon idle auto-exit timeout in seconds")
     parser.add_argument("--progress", action="store_true")
     args = parser.parse_args()
+
+    try:
+        cleanup_stale_temp_work_dirs(max_age_sec=7200.0)
+    except Exception:
+        pass
 
     defaults = resolve_default_paths()
     cache_dir = Path(args.cache_dir) if args.cache_dir else (Path(tempfile.gettempdir()) / "aah_ivc_cache")
@@ -630,9 +661,9 @@ def main() -> int:
     q_mm_default = Path(getattr(args, "qwen_mmproj", "") or defaults["qwen_mmproj"])
     q_txt_default = Path(getattr(args, "qwen_text_model", "") or (str(q_m_default) if q_m_default.is_file() else "") or defaults["qwen_text_model"])
 
-    from batch_manager import BatchJob, ManagerAgent, run_batch_jobs, serve_warm_daemon
-
     if args.daemon:
+        from batch_manager import ManagerAgent, serve_warm_daemon
+
         mgr = ManagerAgent(
             llama_server=llama_srv,
             lighton_model=lo_model,
@@ -647,6 +678,8 @@ def main() -> int:
         return serve_warm_daemon(mgr, cache_dir / "warm_daemon.json", idle_timeout_s=args.idle_timeout)
 
     if args.batch_json:
+        from batch_manager import BatchJob, run_batch_jobs
+
         raw_jobs = json.loads(Path(args.batch_json).read_text(encoding="utf-8"))
         jobs: List[BatchJob] = []
         for idx, item in enumerate(raw_jobs, 1):
@@ -866,6 +899,12 @@ def main() -> int:
         )
         if mmproj_chk.is_file() and table_math_broken:
             return False
+        from hybrid_merger import (
+            apply_text_ai_repair_to_worker_payload,
+            get_remote_gpu_config,
+            should_attempt_stage25_text_ai,
+        )
+
         if not should_attempt_stage25_text_ai(audit_pl, raw_pl, payload_dict.get("canonical"), trace=trace_pl):
             return False
         q_txt = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
@@ -933,6 +972,8 @@ def main() -> int:
     def _escalate_payload_locally(payload_dict: Dict[str, Any]) -> Dict[str, Any]:
         if _try_stage25_text_ai(payload_dict):
             return payload_dict
+        from hybrid_merger import apply_qwen_escalation_to_worker_payload
+
         qwen_m = Path(args.qwen_model or defaults["qwen_model"])
         qwen_mm = Path(args.qwen_mmproj or defaults["qwen_mmproj"])
         t_esc0 = time.perf_counter()
@@ -944,6 +985,9 @@ def main() -> int:
                 qwen_mmproj=qwen_mm,
                 work_dir=Path(args.work_dir).resolve() if args.work_dir else out_path.parent,
                 client_gstin=args.client_gstin,
+                client_name=getattr(args, "client_name", "") or "",
+                financial_year=getattr(args, "financial_year", "") or "",
+                client_additional_gstins=getattr(args, "client_additional_gstins", "") or "",
                 direction=args.direction,
                 memory_db=args.memory_db,
                 threads=args.threads,
@@ -958,7 +1002,7 @@ def main() -> int:
         return payload_dict
 
     def _try_two_stage_ai_crosscheck(payload_dict: Dict[str, Any], daemon_port: int = 0) -> bool:
-        if payload_dict.get("separateInvoicesDetected") or is_partial_continuation_payload(payload_dict):
+        if payload_dict.get("separateInvoicesDetected"):
             return False
         audit_pl = payload_dict.get("audit") or {}
         if mode != "qwen" and not audit_pl.get("needs_ai_crosscheck"):
@@ -968,6 +1012,10 @@ def main() -> int:
             return True
         raw_pl = str(payload_dict.get("rawOcrText") or "").strip()
         if not raw_pl:
+            return False
+        from hybrid_merger import get_remote_gpu_config, is_partial_continuation_payload
+
+        if is_partial_continuation_payload(payload_dict):
             return False
         q_txt = Path(getattr(args, "qwen_text_model", "") or getattr(args, "qwen_model", "") or defaults["qwen_text_model"])
         text_model = q_txt if q_txt.is_file() else Path(args.qwen_model or defaults["qwen_model"])
@@ -987,6 +1035,9 @@ def main() -> int:
                         "mmprojPath": str(mmproj_p) if mmproj_p.is_file() else "",
                         "workDir": str(work_p),
                         "clientGstin": args.client_gstin,
+                        "clientName": getattr(args, "client_name", "") or "",
+                        "financialYear": getattr(args, "financial_year", "") or "",
+                        "clientAdditionalGstins": getattr(args, "client_additional_gstins", "") or "",
                         "direction": args.direction,
                         "memoryDb": args.memory_db,
                     }
@@ -1015,6 +1066,9 @@ def main() -> int:
                     text_model=text_model,
                     work_dir=work_p,
                     client_gstin=args.client_gstin,
+                    client_name=getattr(args, "client_name", "") or "",
+                    financial_year=getattr(args, "financial_year", "") or "",
+                    client_additional_gstins=getattr(args, "client_additional_gstins", "") or "",
                     direction=args.direction,
                     memory_db=args.memory_db,
                     threads=args.threads,
@@ -1036,7 +1090,11 @@ def main() -> int:
         audit_pl = payload_dict.get("audit") or {}
         if audit_pl.get("fully_balanced") and not audit_pl.get("missing_invoice_date"):
             return False
-        if payload_dict.get("separateInvoicesDetected") or is_partial_continuation_payload(payload_dict):
+        if payload_dict.get("separateInvoicesDetected"):
+            return False
+        from hybrid_merger import get_remote_gpu_config, is_partial_continuation_payload
+
+        if is_partial_continuation_payload(payload_dict):
             return False
         trace_pl = payload_dict.get("agentPipelineTrace") if isinstance(payload_dict.get("agentPipelineTrace"), dict) else {}
         table_clean = bool(
@@ -1317,6 +1375,7 @@ def main() -> int:
                                     "workDir": str(Path(args.work_dir).resolve() if args.work_dir else out_path.parent),
                                     "clientGstin": args.client_gstin,
                                     "clientName": getattr(args, "client_name", "") or "",
+                                    "clientAdditionalGstins": getattr(args, "client_additional_gstins", "") or "",
                                     "financialYear": getattr(args, "financial_year", "") or "",
                                     "direction": args.direction,
                                     "memoryDb": args.memory_db,
@@ -1353,6 +1412,8 @@ def main() -> int:
                     raise RuntimeError(f"Warm daemon extraction failed (HTTP {daemon_ex.code}): {daemon_ex}") from daemon_ex
 
     if mode in ("auto", "fast", "hybrid"):
+        from batch_manager import BatchJob, run_batch_jobs
+
         job = BatchJob(
             invoice_id=f"{out_path.parent.name}_{out_path.stem}",
             input_paths=[Path(p).resolve() for p in args.input],
@@ -1399,8 +1460,18 @@ def main() -> int:
     tmp_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp_path, out_path)
     emit_progress(args.progress, 100, f"Done in {result['elapsedSec']}s ({result['engineUsed']})")
+    try:
+        cleanup_stale_temp_work_dirs(max_age_sec=7200.0)
+    except Exception:
+        pass
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    finally:
+        try:
+            cleanup_stale_temp_work_dirs(max_age_sec=7200.0)
+        except Exception:
+            pass

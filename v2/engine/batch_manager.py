@@ -59,7 +59,12 @@ from hybrid_merger import (
 import cv2
 from preprocess import configure_isolated_paddlex, crop_footer_strip, crop_vertical_band, orient_image_upright, preprocess_pages_p2, render_input_to_images
 from qr_decode import decode_qr_from_image
-from region_locator import apply_upright_rotation_to_doc_index_page, build_document_line_index, locate_agent_regions
+from region_locator import (
+    apply_upright_rotation_to_doc_index_page,
+    build_document_line_index,
+    locate_agent_regions,
+    prune_region_box_cache,
+)
 from supplier_memory import apply_supplier_memory, resolve_upi_remaining_tax_gap
 from field_table_memory import (
     cross_check_tables_against_memory,
@@ -70,6 +75,108 @@ from table_verifier import verify_and_repair_table_html
 from logo_matcher import match_supplier_logo, suppress_colored_letterhead_overprint
 
 _OCR_CACHE_VERSION = "v5"
+_CACHE_MAX_AGE_DAYS = 30.0
+_CACHE_MAX_TOTAL_BYTES = 500 * 1024 * 1024
+_PRESTAGE_TTL_SEC = 600.0
+_PRESTAGE_MAX_ENTRIES = 32
+
+
+def prune_cache_directory(
+    cache_subdir: Path,
+    *,
+    max_age_days: float = _CACHE_MAX_AGE_DAYS,
+    max_total_bytes: int = _CACHE_MAX_TOTAL_BYTES,
+) -> int:
+    """Prune stale (>max_age_days) and oldest-used (>max_total_bytes) JSON cache files."""
+    d = Path(cache_subdir)
+    if not d.is_dir():
+        return 0
+    now = time.time()
+    cutoff = now - max(0.0, float(max_age_days)) * 86400.0
+    removed = 0
+    entries: List[Tuple[float, int, Path]] = []
+    total_bytes = 0
+    try:
+        for p in d.iterdir():
+            if not p.is_file() or p.suffix.lower() != ".json":
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if max_age_days >= 0.0 and st.st_mtime < cutoff:
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                    continue
+                except OSError:
+                    pass
+            total_bytes += int(st.st_size)
+            entries.append((max(float(st.st_atime), float(st.st_mtime)), int(st.st_size), p))
+    except OSError:
+        return removed
+    if max_total_bytes > 0 and total_bytes > max_total_bytes:
+        entries.sort(key=lambda item: item[0])
+        for _ts, sz, p in entries:
+            if total_bytes <= max_total_bytes:
+                break
+            try:
+                p.unlink(missing_ok=True)
+                total_bytes -= sz
+                removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+def prune_invoicevision_caches(
+    cache_dir: Path,
+    *,
+    max_age_days: float = _CACHE_MAX_AGE_DAYS,
+    max_total_bytes: int = _CACHE_MAX_TOTAL_BYTES,
+) -> int:
+    """Prune both Cache/ocr_cache and Cache/region_boxes under a combined 30-day / 500 MB LRU cap."""
+    root = Path(cache_dir)
+    subdirs = [root / "ocr_cache", root / "region_boxes"]
+    now = time.time()
+    cutoff = now - max(0.0, float(max_age_days)) * 86400.0
+    removed = 0
+    entries: List[Tuple[float, int, Path]] = []
+    total_bytes = 0
+    for d in subdirs:
+        if not d.is_dir():
+            continue
+        try:
+            for p in d.iterdir():
+                if not p.is_file() or p.suffix.lower() != ".json":
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if max_age_days >= 0.0 and st.st_mtime < cutoff:
+                    try:
+                        p.unlink(missing_ok=True)
+                        removed += 1
+                        continue
+                    except OSError:
+                        pass
+                total_bytes += int(st.st_size)
+                entries.append((max(float(st.st_atime), float(st.st_mtime)), int(st.st_size), p))
+        except OSError:
+            continue
+    if max_total_bytes > 0 and total_bytes > max_total_bytes:
+        entries.sort(key=lambda item: item[0])
+        for _ts, sz, p in entries:
+            if total_bytes <= max_total_bytes:
+                break
+            try:
+                p.unlink(missing_ok=True)
+                total_bytes -= sz
+                removed += 1
+            except OSError:
+                continue
+    return removed
 
 LIGHTON_PROMPT = "Extract all text and tables from this invoice accurately."
 LIGHTON_RERUN_PROMPT = (
@@ -245,6 +352,18 @@ class ManagerAgent:
         self._prestaged_bundles: Dict[str, Dict[str, Any]] = {}
         self._prestage_in_progress: set[str] = set()
         self._prestaged_total_count = 0
+        self._cache_writes_since_prune = 0
+        self._last_cache_prune_mono = time.monotonic()
+
+        try:
+            threading.Thread(
+                target=prune_invoicevision_caches,
+                args=(self.cache_dir,),
+                daemon=True,
+                name="CachePrunerStartup",
+            ).start()
+        except Exception:
+            pass
 
         self._server_lock = threading.Lock()
         self._ocr_session: Optional[LlamaServerSession] = None
@@ -798,6 +917,15 @@ class ManagerAgent:
             rec["oriLabel"] = ori_s
         tmp.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, cp)
+        self._cache_writes_since_prune += 1
+        now_m = time.monotonic()
+        if self._cache_writes_since_prune >= 50 or (now_m - self._last_cache_prune_mono) >= 3600.0:
+            self._cache_writes_since_prune = 0
+            self._last_cache_prune_mono = now_m
+            try:
+                prune_invoicevision_caches(self.cache_dir)
+            except Exception:
+                pass
 
     def _backfill_ocr_cache_ori_label(self, img_sha: str, ori_label: str) -> None:
         ori_s = str(ori_label or "").strip()
@@ -926,8 +1054,29 @@ class ManagerAgent:
                 parts.append(str(rp).lower())
         return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:32]
 
+    def _prune_prestaged_bundles_locked(self, now_ts: Optional[float] = None) -> int:
+        """Evict expired (>10 min TTL) and oldest entries above max 32 cap from _prestaged_bundles."""
+        now = time.time() if now_ts is None else float(now_ts)
+        removed = 0
+        expired_keys = [
+            k for k, b in self._prestaged_bundles.items()
+            if (now - float(b.get("prepared_utc") or 0.0)) > _PRESTAGE_TTL_SEC
+        ]
+        for k in expired_keys:
+            self._prestaged_bundles.pop(k, None)
+            removed += 1
+        while len(self._prestaged_bundles) > _PRESTAGE_MAX_ENTRIES:
+            oldest_k = min(
+                self._prestaged_bundles.keys(),
+                key=lambda k: float(self._prestaged_bundles[k].get("prepared_utc") or 0.0),
+            )
+            self._prestaged_bundles.pop(oldest_k, None)
+            removed += 1
+        return removed
+
     def prestaged_ready_count(self) -> int:
         with self._prestage_lock:
+            self._prune_prestaged_bundles_locked()
             return len(self._prestaged_bundles)
 
     def _claim_prestaged_bundle(self, job: BatchJob) -> Optional[Dict[str, Any]]:
@@ -939,6 +1088,7 @@ class ManagerAgent:
         )
         bundle: Optional[Dict[str, Any]] = None
         with self._prestage_lock:
+            self._prune_prestaged_bundles_locked()
             bundle = self._prestaged_bundles.pop(key, None)
         if bundle is None:
             disk_manifest = Path(job.work_dir) / "prep_ready.json"
@@ -998,6 +1148,7 @@ class ManagerAgent:
             force_deep=force_deep,
         )
         with self._prestage_lock:
+            self._prune_prestaged_bundles_locked()
             existing = self._prestaged_bundles.get(key)
             if existing is not None:
                 return {
@@ -1145,6 +1296,7 @@ class ManagerAgent:
             }
             with self._prestage_lock:
                 self._prestaged_bundles[key] = bundle
+                self._prune_prestaged_bundles_locked()
                 self._prestaged_total_count += 1
                 ready_now = len(self._prestaged_bundles)
 
@@ -3175,6 +3327,9 @@ class ManagerAgent:
                                 text_model=eff_text_model or self.lighton_model,
                                 work_dir=work_dir,
                                 client_gstin=job.client_gstin,
+                                client_name=job.client_name,
+                                financial_year=job.financial_year,
+                                client_additional_gstins=job.client_additional_gstins,
                                 direction=job.direction,
                                 memory_db=str(job.memory_db or ""),
                                 threads=self.threads,
@@ -3643,7 +3798,7 @@ def run_batch_jobs(
 def serve_warm_daemon(
     manager: ManagerAgent,
     daemon_info_file: Path,
-    idle_timeout_s: float = 600.0,
+    idle_timeout_s: float = 1200.0,
 ) -> int:
     """Keep ManagerAgent + warm LightOnOCR-2-1B alive across C# ExtractionQueue calls and auto-exit when idle."""
     if manager.daemon_log_dir is None:
@@ -3653,6 +3808,51 @@ def serve_warm_daemon(
     last_work_progress = [time.monotonic()]
     active_escalations = [0]
     stop_event = threading.Event()
+    last_periodic_prune = [time.monotonic()]
+
+    def _refresh_wo_agent_regions(wo_dict: Dict[str, Any], memory_db: str = "") -> None:
+        try:
+            imgs = [
+                str(p)
+                for p in (wo_dict.get("preprocessedImages") or wo_dict.get("renderedPageImages") or [])
+                if str(p).strip()
+            ]
+            if not imgs:
+                return
+            tr = wo_dict.get("agentPipelineTrace") if isinstance(wo_dict.get("agentPipelineTrace"), dict) else {}
+            learned_lbls: List[Dict[str, Any]] = []
+            if memory_db:
+                try:
+                    from ai_self_learning import load_learned_region_labels
+
+                    sg_l = str(((wo_dict.get("canonical") or {}).get("seller") or {}).get("gstin") or "")
+                    learned_lbls = load_learned_region_labels(memory_db, supplier_gstin=sg_l)
+                except Exception:
+                    learned_lbls = []
+            wo_dict["agentRegions"] = locate_agent_regions(
+                imgs,
+                wo_dict.get("canonical") or {},
+                audit=wo_dict.get("audit") or {},
+                agent_notes=tr.get("agentNotes") if isinstance(tr, dict) else None,
+                qr_info=wo_dict.get("qrInfo") or {},
+                cache_dir=manager.cache_dir,
+                audit_child_agents=tr.get("auditChildAgents") if isinstance(tr, dict) else None,
+                engine_used=str(wo_dict.get("engineUsed") or ""),
+                pipeline_trace=tr,
+                supplier_memory=wo_dict.get("supplierMemory"),
+                learned_region_labels=learned_lbls,
+            )
+            page_orients = wo_dict.get("pagePreprocessOrientations") or []
+            for reg_item in (wo_dict.get("agentRegions") or []):
+                if isinstance(reg_item, dict):
+                    rp_idx = int(reg_item.get("pageIndex") or 0)
+                    reg_item["preprocessOrientationDeg"] = (
+                        int(page_orients[rp_idx])
+                        if 0 <= rp_idx < len(page_orients)
+                        else int(reg_item.get("preprocessOrientationDeg") or 0)
+                    )
+        except Exception:
+            wo_dict.setdefault("agentRegions", [])
 
     def touch() -> None:
         with activity_lock:
@@ -3814,6 +4014,7 @@ def serve_warm_daemon(
                     q_model = Path(req["qwenModel"])
                     q_mm = Path(req["qwenMmproj"])
                     w_dir = Path(req["workDir"])
+                    mem_db_esc = str(req.get("memoryDb") or "")
                     manager._run_text_or_remote(
                         q_model,
                         w_dir / "logs",
@@ -3824,13 +4025,17 @@ def serve_warm_daemon(
                             qwen_mmproj=q_mm,
                             work_dir=w_dir,
                             client_gstin=str(req.get("clientGstin") or ""),
+                            client_name=str(req.get("clientName") or ""),
+                            financial_year=str(req.get("financialYear") or ""),
+                            client_additional_gstins=str(req.get("clientAdditionalGstins") or ""),
                             direction=str(req.get("direction") or "Auto"),
-                            memory_db=str(req.get("memoryDb") or ""),
+                            memory_db=mem_db_esc,
                             threads=manager.threads,
                             server_session=srv_vis,
                         ),
                         mmproj_path=q_mm,
                     )
+                    _refresh_wo_agent_regions(wo, memory_db=mem_db_esc)
                     wo["elapsedSec"] = round(
                         float(wo.get("elapsedSec") or 0.0)
                         + (time.perf_counter() - t_esc0)
@@ -3867,6 +4072,7 @@ def serve_warm_daemon(
                     t_model = Path(req["textModel"])
                     mm_p = Path(req["mmprojPath"]) if req.get("mmprojPath") else manager.qwen_mmproj
                     w_dir = Path(req["workDir"])
+                    mem_db_xv = str(req.get("memoryDb") or "")
                     manager._run_text_or_remote(
                         t_model,
                         w_dir / "logs",
@@ -3876,14 +4082,18 @@ def serve_warm_daemon(
                             text_model=t_model,
                             work_dir=w_dir,
                             client_gstin=str(req.get("clientGstin") or ""),
+                            client_name=str(req.get("clientName") or ""),
+                            financial_year=str(req.get("financialYear") or ""),
+                            client_additional_gstins=str(req.get("clientAdditionalGstins") or ""),
                             direction=str(req.get("direction") or "Auto"),
-                            memory_db=str(req.get("memoryDb") or ""),
+                            memory_db=mem_db_xv,
                             threads=manager.threads,
                             server_session=srv_txt,
                             mmproj_path=mm_p,
                         ),
                         mmproj_path=mm_p,
                     )
+                    _refresh_wo_agent_regions(wo, memory_db=mem_db_xv)
                     wo["elapsedSec"] = round(float(wo.get("elapsedSec") or 0.0) + (time.perf_counter() - t_xv0), 2)
                     tmp_out = out_p.with_suffix(".json.tmp")
                     tmp_out.parent.mkdir(parents=True, exist_ok=True)
@@ -4054,6 +4264,14 @@ def serve_warm_daemon(
             if idle_for >= 45.0 and manager._pending_count == 0 and esc_active == 0:
                 manager._close_ocr_session()
                 manager._close_text_session()
+                with manager._prestage_lock:
+                    manager._prune_prestaged_bundles_locked()
+                if (time.monotonic() - last_periodic_prune[0]) >= 3600.0:
+                    last_periodic_prune[0] = time.monotonic()
+                    try:
+                        prune_invoicevision_caches(manager.cache_dir)
+                    except Exception:
+                        pass
             if idle_for >= idle_timeout_s and manager._pending_count == 0 and esc_active == 0:
                 break
     finally:

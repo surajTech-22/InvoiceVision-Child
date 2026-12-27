@@ -20,9 +20,12 @@ import contextlib
 import ctypes
 import http.client
 import json
+import logging
+import logging.handlers
 import os
 import platform
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -34,11 +37,164 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
-WORKER_VERSION = "2.10.56"
+WORKER_VERSION = "2.10.57"
+MAX_POST_BODY_BYTES = 64 * 1024 * 1024
 _NO_MMAP_FLAG_CACHE: Dict[str, list[str]] = {}
+
+
+class _ClientDisconnectedError(ConnectionAbortedError):
+    """Raised when an HTTP caller disconnects or hits deadline while waiting for a GPU slot."""
+
+
+class _RotatingStdioWriter:
+    """Thread-safe rotating log file wrapper for pythonw.exe stdout/stderr (5 MB x 3 backups)."""
+
+    def __init__(self, log_path: Path, max_bytes: int = 5 * 1024 * 1024, backup_count: int = 3) -> None:
+        self.log_path = Path(log_path)
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._buf = ""
+        self.encoding = "utf-8"
+        self._handler = logging.handlers.RotatingFileHandler(
+            str(self.log_path),
+            maxBytes=max(1024, int(max_bytes)),
+            backupCount=max(1, int(backup_count)),
+            encoding="utf-8",
+            delay=False,
+        )
+        self._handler.setFormatter(logging.Formatter("%(message)s"))
+        self._logger = logging.getLogger(f"gpu_worker_stdio_{id(self)}")
+        self._logger.setLevel(logging.INFO)
+        self._logger.propagate = False
+        self._logger.addHandler(self._handler)
+
+    def write(self, s: str) -> int:
+        if not s:
+            return 0
+        text = str(s)
+        with self._lock:
+            self._buf += text
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                self._logger.info(line.rstrip("\r"))
+        return len(text)
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._buf:
+                self._logger.info(self._buf.rstrip("\r"))
+                self._buf = ""
+            try:
+                self._handler.flush()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self.flush()
+        with self._lock:
+            try:
+                self._logger.removeHandler(self._handler)
+                self._handler.close()
+            except Exception:
+                pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+def _create_rotating_stdio_log(
+    log_path: Path,
+    max_bytes: int = 5 * 1024 * 1024,
+    backup_count: int = 3,
+) -> _RotatingStdioWriter:
+    return _RotatingStdioWriter(log_path, max_bytes=max_bytes, backup_count=backup_count)
+
+
+_MODEL_ROLE_PREFIX_RE = re.compile(
+    rb'(?P<lead>,\s*)?"model_role"\s*:\s*"(?P<role>[A-Za-z0-9_\-]{1,48})"(?P<trail>\s*,)?'
+)
+_MODEL_HINT_PREFIX_RE = re.compile(rb'"model"\s*:\s*"([^"]{1,128})"')
+_STREAM_TRUE_RE = re.compile(rb'"stream"\s*:\s*true\b')
+
+
+def _extract_proxy_chat_request(
+    raw: bytes,
+    *,
+    is_bank_ocr_route: bool = False,
+    header_role: str = "",
+) -> Tuple[str, bool, bytes]:
+    """Extract (normalized_role, is_stream, forward_body) without redundant multi-MB json.loads+json.dumps
+    whenever no complex payload mutation is required."""
+    hdr_role = str(header_role or "").strip()
+    if not raw.strip():
+        role = "bank_ocr" if is_bank_ocr_route else (hdr_role or "ocr")
+        return _normalize_role_name(role), False, raw
+
+    has_model_role_key = b'"model_role"' in raw
+    msg_pos = raw.find(b'"messages"')
+
+    # Fast path 1: no "model_role" field present anywhere -> zero re-serialization needed!
+    if not has_model_role_key:
+        if msg_pos > 0:
+            head_slice = raw[:msg_pos]
+            # Tail after messages can hold top-level "stream": true or "model": "..."
+            tail_slice = raw[-2048:] if len(raw) > 4096 else raw[msg_pos:]
+            meta_bytes = head_slice + b"\n" + tail_slice
+        else:
+            meta_bytes = raw
+        is_stream = bool(_STREAM_TRUE_RE.search(meta_bytes))
+        if is_bank_ocr_route:
+            role = "bank_ocr"
+        elif hdr_role:
+            role = hdr_role
+        else:
+            m_mod = _MODEL_HINT_PREFIX_RE.search(meta_bytes)
+            model_hint = m_mod.group(1).decode("utf-8", errors="ignore").strip().lower() if m_mod else ""
+            role = (
+                "bank_ocr"
+                if ("paddleocr" in model_hint or "bank_ocr" in model_hint or "bank-ocr" in model_hint)
+                else "ocr"
+            )
+        return _normalize_role_name(role), is_stream, raw
+
+    # Fast path 2: single clean top-level "model_role" before "messages" -> O(1) byte splice avoids parsing/dumping MBs of base64!
+    if msg_pos > 0 and raw.count(b'"model_role"') == 1:
+        head_slice = raw[:msg_pos]
+        m_role = _MODEL_ROLE_PREFIX_RE.search(head_slice)
+        if m_role is not None:
+            explicit_role = m_role.group("role").decode("utf-8", errors="ignore")
+            has_lead = bool(m_role.group("lead"))
+            has_trail = bool(m_role.group("trail"))
+            sep = b"," if (has_lead and has_trail) else b""
+            forward_body = raw[: m_role.start()] + sep + raw[m_role.end() :]
+            tail_slice = raw[-2048:] if len(raw) > 4096 else raw[msg_pos:]
+            meta_bytes = head_slice + b"\n" + tail_slice
+            is_stream = bool(_STREAM_TRUE_RE.search(meta_bytes))
+            role = "bank_ocr" if is_bank_ocr_route else (explicit_role or hdr_role or "ocr")
+            return _normalize_role_name(role), is_stream, forward_body
+
+    # Safe fallback: full JSON parse/dump only for unusual payloads (e.g., model_role placed after messages)
+    req_json = json.loads(raw.decode("utf-8"))
+    explicit_role = req_json.pop("model_role", None)
+    if is_bank_ocr_route:
+        role = "bank_ocr"
+    elif explicit_role:
+        role = str(explicit_role)
+    elif hdr_role:
+        role = hdr_role
+    else:
+        model_hint = str(req_json.get("model") or "").strip().lower()
+        role = (
+            "bank_ocr"
+            if ("paddleocr" in model_hint or "bank_ocr" in model_hint or "bank-ocr" in model_hint)
+            else "ocr"
+        )
+    is_stream = bool(req_json.get("stream"))
+    forward_body = raw if explicit_role is None else json.dumps(req_json).encode("utf-8")
+    return _normalize_role_name(role), is_stream, forward_body
 
 _RAPID_WORKER_LOCK = threading.Lock()
 _RAPID_WORKER_INIT_LOCK = threading.Lock()
@@ -514,6 +670,8 @@ class SingleSlotGpuSupervisor:
         self._live_vram_used_mb: int = 0
         self._live_vram_free_mb: int = 0
         self._live_vram_total_mb: int = 0
+        self._last_vram_refresh_mono: float = 0.0
+        self._vram_refresh_lock = threading.Lock()
         self._disable_no_mmap_flag: bool = False
 
     def _resolve_ocr_ctx(self, slots: Optional[int] = None, *, coresident: bool = False) -> int:
@@ -610,27 +768,49 @@ class SingleSlotGpuSupervisor:
         self.retired_files_cleaned = removed
         return removed
 
+    def has_loaded_slots(self) -> bool:
+        with self.state_lock:
+            return any(
+                sl.get("proc") is not None and sl["proc"].poll() is None
+                for sl in self.loaded_slots.values()
+            )
+
     def refresh_live_vram(self) -> None:
         if str(self.machine_specs.get("gpuBackend") or "") != "cuda":
             return
-        try:
-            cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            out = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=memory.used,memory.free,memory.total", "--format=csv,noheader,nounits"],
-                stderr=subprocess.DEVNULL,
-                timeout=2,
-                creationflags=cflags,
-            ).decode("utf-8", errors="ignore")
-            first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
-            parts = [x.strip() for x in first.split(",")]
-            if len(parts) == 3:
-                used_mb, free_mb, tot_mb = int(float(parts[0])), int(float(parts[1])), int(float(parts[2]))
+        with self._vram_refresh_lock:
+            try:
+                cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                out = subprocess.check_output(
+                    ["nvidia-smi", "--query-gpu=memory.used,memory.free,memory.total", "--format=csv,noheader,nounits"],
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                    creationflags=cflags,
+                ).decode("utf-8", errors="ignore")
+                first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+                parts = [x.strip() for x in first.split(",")]
+                if len(parts) == 3:
+                    used_mb, free_mb, tot_mb = int(float(parts[0])), int(float(parts[1])), int(float(parts[2]))
+                    with self.state_lock:
+                        self._live_vram_used_mb = used_mb
+                        self._live_vram_free_mb = free_mb
+                        self._live_vram_total_mb = tot_mb
+            except Exception:
+                pass
+            finally:
                 with self.state_lock:
-                    self._live_vram_used_mb = used_mb
-                    self._live_vram_free_mb = free_mb
-                    self._live_vram_total_mb = tot_mb
-        except Exception:
-            pass
+                    self._last_vram_refresh_mono = time.monotonic()
+
+    def refresh_live_vram_if_stale(self, ttl_s: float = 5.0) -> None:
+        """On-demand /health VRAM refresh with a 5s TTL so idle Optimus GPUs can stay in D3cold."""
+        if str(self.machine_specs.get("gpuBackend") or "") != "cuda":
+            return
+        with self.state_lock:
+            age = time.monotonic() - float(self._last_vram_refresh_mono or 0.0)
+            has_initial = self._last_vram_refresh_mono > 0.0
+        if has_initial and age < max(0.5, float(ttl_s)):
+            return
+        self.refresh_live_vram()
 
     @staticmethod
     def _download_file_atomic(url: str, target: Path, stop_ev: threading.Event) -> None:
@@ -927,7 +1107,7 @@ class SingleSlotGpuSupervisor:
                         return port
             except Exception:
                 pass
-            time.sleep(0.35)
+            time.sleep(0.075)
         self._stop_slot_locked(norm_role)
         raise TimeoutError(f"GPU llama-server health timeout for role={norm_role}")
 
@@ -1319,13 +1499,46 @@ class _GpuRoleScheduler:
             self._group_streak += 1
             ev.set()
 
-    def acquire(self, role: str) -> None:
+    def acquire(
+        self,
+        role: str,
+        *,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        timeout_s: Optional[float] = None,
+    ) -> None:
         grp = _vram_group_for_role(role, co_resident_small=self._co_resident_small)
         ev = threading.Event()
         with self._cond:
             self._waiters[grp].append(ev)
             self._wake_next_locked()
-        ev.wait()
+        if cancel_check is None and timeout_s is None:
+            ev.wait()
+            return
+        deadline = (time.monotonic() + float(timeout_s)) if (timeout_s is not None and timeout_s > 0.0) else None
+        while not ev.wait(timeout=0.25):
+            timed_out = deadline is not None and time.monotonic() >= deadline
+            cancelled = False
+            if not timed_out and cancel_check is not None:
+                try:
+                    cancelled = bool(cancel_check())
+                except Exception:
+                    cancelled = False
+            if timed_out or cancelled:
+                with self._cond:
+                    if ev.is_set():
+                        # Race: scheduler already granted us a slot right as we cancelled — release it cleanly!
+                        self._active_count = max(0, self._active_count - 1)
+                        if self._active_count == 0:
+                            self._active_group = ""
+                        self._wake_next_locked()
+                    else:
+                        try:
+                            self._waiters[grp].remove(ev)
+                        except ValueError:
+                            pass
+                if cancelled:
+                    raise _ClientDisconnectedError(f"Client disconnected while queued for GPU role '{role}'")
+                raise TimeoutError(f"Timed out waiting for GPU role '{role}'")
 
     def release(self) -> None:
         with self._cond:
@@ -1338,8 +1551,14 @@ class _GpuRoleScheduler:
         return self
 
     @contextlib.contextmanager
-    def slot(self, role: str):
-        self.acquire(role)
+    def slot(
+        self,
+        role: str,
+        *,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        timeout_s: Optional[float] = None,
+    ):
+        self.acquire(role, cancel_check=cancel_check, timeout_s=timeout_s)
         try:
             yield
         finally:
@@ -1377,11 +1596,53 @@ def create_handler_class(
             self.end_headers()
             self.wfile.write(body)
 
+        def _read_post_body(self) -> Optional[bytes]:
+            raw_len = str(self.headers.get("Content-Length") or "0").strip()
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+                return None
+            if length < 0:
+                self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+                return None
+            if length > MAX_POST_BODY_BYTES:
+                self._send_json(
+                    413,
+                    {
+                        "ok": False,
+                        "error": "payload_too_large",
+                        "maxBytes": MAX_POST_BODY_BYTES,
+                    },
+                )
+                return None
+            return self.rfile.read(length) if length > 0 else b"{}"
+
+        def _is_client_disconnected(self) -> bool:
+            conn_sock = getattr(self, "connection", None)
+            if conn_sock is None:
+                return False
+            try:
+                if conn_sock.fileno() < 0:
+                    return True
+                readable, _, exceptional = select.select([conn_sock], [], [conn_sock], 0.0)
+                if exceptional:
+                    return True
+                if readable:
+                    peek = conn_sock.recv(1, socket.MSG_PEEK)
+                    return len(peek) == 0
+                return False
+            except OSError:
+                return True
+            except Exception:
+                return False
+
         def do_GET(self) -> None:
             path_only = self.path.split("?", 1)[0]
             if path_only == "/health":
                 if not self._check_auth():
                     return
+                sup.refresh_live_vram_if_stale(5.0)
                 self._send_json(200, sup.status_snapshot())
                 return
             if path_only in ("/bank-ocr/v1/models", "/v1/bank-ocr/models"):
@@ -1419,9 +1680,10 @@ def create_handler_class(
             if path_only == "/warmup":
                 if not self._check_auth():
                     return
+                raw = self._read_post_body()
+                if raw is None:
+                    return
                 try:
-                    length = int(self.headers.get("Content-Length") or "0")
-                    raw = self.rfile.read(length) if length > 0 else b"{}"
                     req_json = json.loads(raw.decode("utf-8")) if raw.strip() else {}
                     role = str((req_json or {}).get("role") or "ocr")
                 except Exception:
@@ -1460,12 +1722,13 @@ def create_handler_class(
             if path_only == "/v1/rapidocr/boxes":
                 if not self._check_auth():
                     return
+                raw = self._read_post_body()
+                if raw is None:
+                    return
                 if not _is_worker_rapid_ocr_available():
                     self._send_json(503, {"ok": False, "error": "rapidocr_not_installed"})
                     return
                 try:
-                    length = int(self.headers.get("Content-Length") or "0")
-                    raw = self.rfile.read(length) if length > 0 else b"{}"
                     req_json = json.loads(raw.decode("utf-8"))
                     b64 = str((req_json or {}).get("imageBase64") or "").strip()
                     if not b64:
@@ -1490,33 +1753,31 @@ def create_handler_class(
                 return
             if not self._check_auth():
                 return
+            raw = self._read_post_body()
+            if raw is None:
+                return
             headers_sent = False
             try:
-                length = int(self.headers.get("Content-Length") or "0")
-                raw = self.rfile.read(length) if length > 0 else b"{}"
-                req_json = json.loads(raw.decode("utf-8"))
-                explicit_role = req_json.pop("model_role", None)
-                if is_bank_ocr_route:
-                    role = "bank_ocr"
-                elif explicit_role:
-                    role = str(explicit_role)
-                else:
-                    model_hint = str(req_json.get("model") or "").strip().lower()
-                    role = "bank_ocr" if ("paddleocr" in model_hint or "bank_ocr" in model_hint or "bank-ocr" in model_hint) else "ocr"
-                norm_r = _normalize_role_name(role)
-                with scheduler.slot(norm_r):
+                norm_r, is_stream, forward_body = _extract_proxy_chat_request(
+                    raw,
+                    is_bank_ocr_route=is_bank_ocr_route,
+                    header_role=str(self.headers.get("X-Model-Role") or ""),
+                )
+                with scheduler.slot(norm_r, cancel_check=self._is_client_disconnected, timeout_s=600.0):
+                    if self._is_client_disconnected():
+                        print(f"[GPU Worker] Dropped '{norm_r}' request after client disconnect.", flush=True)
+                        return
                     with sup.state_lock:
                         sup.busy_requests += 1
                         sup.role_in_flight[norm_r] = sup.role_in_flight.get(norm_r, 0) + 1
                     try:
                         port = sup.ensure_role(norm_r)
-                        is_stream = bool(req_json.get("stream"))
                         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
                         try:
                             conn.request(
                                 "POST",
                                 "/v1/chat/completions",
-                                body=json.dumps(req_json).encode("utf-8"),
+                                body=forward_body,
                                 headers={"Content-Type": "application/json"},
                             )
                             resp = conn.getresponse()
@@ -1555,6 +1816,9 @@ def create_handler_class(
                             if norm_r in sup.loaded_slots:
                                 sup.loaded_slots[norm_r]["last_used"] = now
                             sup.role_cond.notify_all()
+            except _ClientDisconnectedError:
+                print("[GPU Worker] Dropped queued request after client disconnect (avoided GPU swap).", flush=True)
+                return
             except Exception as ex:
                 if headers_sent:
                     print(f"[GPU Worker] Client stream closed mid-response: {ex}", flush=True)
@@ -1598,6 +1862,7 @@ def main() -> int:
     p.add_argument("--no-auto-download-bank-ocr", dest="auto_download_bank_ocr", action="store_false")
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--idle-unload-sec", type=float, default=300.0)
+    p.add_argument("--max-qwen-streak", type=int, default=1)
     p.add_argument("--log-dir", default=str(d["log_dir"]))
     args = p.parse_args()
 
@@ -1605,11 +1870,15 @@ def main() -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     stdio_log_file = None
     if sys.stdout is None or sys.stderr is None:
-        stdio_log_file = open(log_dir / "gpu_worker_server.log", "a", encoding="utf-8", errors="replace", buffering=1)
+        stdio_log_file = _create_rotating_stdio_log(
+            log_dir / "gpu_worker_server.log",
+            max_bytes=5 * 1024 * 1024,
+            backup_count=3,
+        )
         if sys.stdout is None:
-            sys.stdout = stdio_log_file
+            sys.stdout = stdio_log_file  # type: ignore[assignment]
         if sys.stderr is None:
-            sys.stderr = stdio_log_file
+            sys.stderr = stdio_log_file  # type: ignore[assignment]
 
     sup = SingleSlotGpuSupervisor(args)
     api_key = str(args.api_key or "").strip()
@@ -1622,14 +1891,15 @@ def main() -> int:
         bank_ocr_parallel=sup.bank_ocr_parallel_slots,
         ocr_parallel=sup.ocr_parallel_slots,
         co_resident_small=sup.co_residency_enabled,
-        max_qwen_streak=4,
+        max_qwen_streak=max(1, int(getattr(args, "max_qwen_streak", 1) or 1)),
     )
     sup.scheduler = scheduler
 
     def _idle_reaper() -> None:
         while not stop_ev.wait(5.0):
             sup.maybe_unload_idle(args.idle_unload_sec)
-            sup.refresh_live_vram()
+            if sup.has_loaded_slots():
+                sup.refresh_live_vram()
 
     threading.Thread(target=_idle_reaper, daemon=True).start()
     Handler = create_handler_class(sup, scheduler, api_key)

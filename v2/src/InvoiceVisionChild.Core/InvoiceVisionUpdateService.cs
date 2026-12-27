@@ -254,6 +254,196 @@ public static class InvoiceVisionUpdateService
         }
     }
 
+    public const string UpdateLockFileName = ".iv-update.lock";
+
+    public static string DefaultUpdateLockPath =>
+        Path.Combine(InvoiceVisionSettingsStore.DefaultAutoUpdateLogDir, UpdateLockFileName);
+
+    public static string BuildApplyUpdateScript(
+        int targetPid,
+        string extractDir,
+        string installRoot,
+        string cleanVersion,
+        string attemptDir,
+        string lockPath)
+    {
+        var safeSrc = extractDir.Replace("'", "''");
+        var safeDst = installRoot.TrimEnd('\\').Replace("'", "''");
+        var safeAttempt = attemptDir.Replace("'", "''");
+        var safeLock = lockPath.Replace("'", "''");
+        var safeVer = cleanVersion.Replace("'", "''");
+        var warmDaemonInfo = Path.Combine(InvoiceVisionSettingsStore.DefaultCacheDir, "warm_daemon.json").Replace("'", "''");
+
+        return $$"""
+$ErrorActionPreference = 'SilentlyContinue'
+$targetPid = {{targetPid}}
+$srcDir = '{{safeSrc}}'
+$dstDir = '{{safeDst}}'
+$verTxt = '{{safeVer}}'
+$attemptDir = '{{safeAttempt}}'
+$lockPath = '{{safeLock}}'
+$warmDaemonInfo = '{{warmDaemonInfo}}'
+
+$lockStream = $null
+try {
+    $lockDir = Split-Path -Parent $lockPath
+    if (-not (Test-Path $lockDir)) { New-Item -ItemType Directory -Path $lockDir -Force | Out-Null }
+    for ($li = 0; $li -lt 60; $li++) {
+        try {
+            $lockStream = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            break
+        } catch {
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    if ($null -eq $lockStream) { exit 4 }
+
+    for ($i = 0; $i -lt 40; $i++) {
+        if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 250
+    }
+
+    # 1. Stop warm_daemon cleanly (graceful HTTP /shutdown first, then process termination)
+    $ivParentPids = @()
+    if (Test-Path $warmDaemonInfo) {
+        try {
+            $dInfo = Get-Content -Path $warmDaemonInfo -Raw | ConvertFrom-Json
+            if ($dInfo -and $dInfo.port) {
+                Invoke-RestMethod -Uri ("http://127.0.0.1:" + $dInfo.port + "/shutdown") -Method Post -Body '{}' -ContentType 'application/json' -TimeoutSec 2 -ErrorAction SilentlyContinue | Out-Null
+                Start-Sleep -Milliseconds 400
+            }
+        } catch { }
+    }
+    $daemonProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'extract_worker\.py.*--daemon' })
+    foreach ($dp in $daemonProcs) {
+        $ivParentPids += [int]$dp.ProcessId
+        Stop-Process -Id $dp.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+
+    # 2. Capture GPU worker command-line args & drain busyRequests == 0 (up to 30s) before stopping
+    $workerWasRunning = $false
+    $capturedWorkerExe = ''
+    $capturedWorkerArgs = ''
+    $wProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'gpu_worker_server\.py' })
+    if ($wProcs.Count -gt 0) {
+        $workerWasRunning = $true
+        $primaryWorker = $wProcs[0]
+        $origCmd = [string]$primaryWorker.CommandLine
+        $capturedWorkerExe = [string]$primaryWorker.ExecutablePath
+        if ($origCmd -match 'gpu_worker_server\.py["'']?\s*(.*)$') {
+            $capturedWorkerArgs = $Matches[1].Trim()
+        }
+        $workerPort = 8081
+        if ($capturedWorkerArgs -match '--port\s+(\d+)') {
+            $workerPort = [int]$Matches[1]
+        }
+        $workerApiKey = ''
+        if ($capturedWorkerArgs -match '--api-key\s+(?:"([^"]+)"|''([^'']+)''|(\S+))') {
+            if ($Matches[1]) { $workerApiKey = $Matches[1] }
+            elseif ($Matches[2]) { $workerApiKey = $Matches[2] }
+            elseif ($Matches[3]) { $workerApiKey = $Matches[3] }
+        }
+        $healthHeaders = @{}
+        if ($workerApiKey) { $healthHeaders['X-API-Key'] = $workerApiKey }
+
+        for ($w = 0; $w -lt 30; $w++) {
+            try {
+                $hResp = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $workerPort + "/health") -Headers $healthHeaders -TimeoutSec 2 -ErrorAction Stop
+                if ($null -eq $hResp -or ([int]$hResp.busyRequests -le 0)) { break }
+            } catch {
+                break
+            }
+            Start-Sleep -Seconds 1
+        }
+
+        foreach ($wp in $wProcs) {
+            $ivParentPids += [int]$wp.ProcessId
+            Stop-Process -Id $wp.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # 3. Only stop llama-server.exe processes spawned by InvoiceVision (never arbitrary external llama-server instances)
+    $llamaProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -ieq 'llama-server.exe' -and (
+            ($ivParentPids -contains [int]$_.ParentProcessId) -or
+            ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($dstDir, [StringComparison]::OrdinalIgnoreCase)) -or
+            ($_.CommandLine -and $_.CommandLine.IndexOf($dstDir, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        )
+    })
+    foreach ($lp in $llamaProcs) {
+        Stop-Process -Id $lp.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    if ($workerWasRunning -or $daemonProcs.Count -gt 0 -or $llamaProcs.Count -gt 0) {
+        Start-Sleep -Milliseconds 1200
+    }
+
+    # 4. Critical file copy with strict Stop semantics — NEVER overwrite VERSION.txt if any copy fails!
+    $copySucceeded = $false
+    try {
+        $ErrorActionPreference = 'Stop'
+        $filesToCopy = @(Get-ChildItem -Path $srcDir -Recurse -File)
+        foreach ($f in $filesToCopy) {
+            $rel = $f.FullName.Substring($srcDir.Length).TrimStart('\')
+            if ($rel -like 'Runtime\*') { continue }
+            $destFile = Join-Path $dstDir $rel
+            $destParent = Split-Path -Parent $destFile
+            if (-not (Test-Path $destParent)) { New-Item -ItemType Directory -Path $destParent -Force | Out-Null }
+            $copied = $false
+            for ($try = 1; $try -le 4; $try++) {
+                try {
+                    Copy-Item -Path $f.FullName -Destination $destFile -Force
+                    $copied = $true
+                    break
+                } catch {
+                    if ($try -ge 4) { throw }
+                    Start-Sleep -Milliseconds 400
+                }
+            }
+            if (-not $copied -or -not (Test-Path $destFile)) {
+                throw "Failed to copy update file: $rel"
+            }
+        }
+        $copySucceeded = $true
+    } catch {
+        $copySucceeded = $false
+    } finally {
+        $ErrorActionPreference = 'SilentlyContinue'
+    }
+
+    if ($copySucceeded) {
+        Remove-Item -Path (Join-Path $dstDir 'Engine\__pycache__') -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path (Join-Path $dstDir 'gpu_worker\__pycache__') -Recurse -Force -ErrorAction SilentlyContinue
+        [IO.File]::WriteAllText((Join-Path $dstDir 'VERSION.txt'), "$verTxt`n", [Text.UTF8Encoding]::new($false))
+    }
+
+    # 5. Restart GPU worker preserving original CLI arguments
+    if ($workerWasRunning) {
+        $pyw = Join-Path $dstDir 'Runtime\venv\Scripts\pythonw.exe'
+        if (-not (Test-Path $pyw) -and $capturedWorkerExe -and (Test-Path $capturedWorkerExe)) {
+            $pyw = $capturedWorkerExe
+        }
+        $wpy = Join-Path $dstDir 'gpu_worker\gpu_worker_server.py'
+        $restartArgs = if ($capturedWorkerArgs) { $capturedWorkerArgs } else { '--host 0.0.0.0 --port 8081 --idle-unload-sec 180' }
+        if ((Test-Path $pyw) -and (Test-Path $wpy)) {
+            Start-Process -FilePath $pyw -ArgumentList "-u `"$wpy`" $restartArgs" -WorkingDirectory (Split-Path -Parent $wpy) -WindowStyle Hidden
+        }
+    }
+
+    $exe = Join-Path $dstDir 'InvoiceVisionChild.exe'
+    if (Test-Path $exe) {
+        Start-Process -FilePath $exe -WorkingDirectory $dstDir
+    }
+    Start-Sleep -Seconds 2
+    Remove-Item -Path $attemptDir -Recurse -Force -ErrorAction SilentlyContinue
+} finally {
+    if ($null -ne $lockStream) {
+        try { $lockStream.Close() } catch { }
+        try { $lockStream.Dispose() } catch { }
+    }
+}
+""";
+    }
+
     public static async Task<string> DownloadVerifyAndStageInstallAsync(
         InvoiceVisionUpdateCheckResult check,
         string installRoot,
@@ -265,112 +455,94 @@ public static class InvoiceVisionUpdateService
 
         var stateRoot = InvoiceVisionSettingsStore.DefaultAutoUpdateLogDir;
         Directory.CreateDirectory(stateRoot);
+        var lockPath = DefaultUpdateLockPath;
+        FileStream? lockStream = null;
+        try
+        {
+            lockStream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            lockStream.SetLength(0);
+            var lockBanner = Encoding.UTF8.GetBytes($"pid={Environment.ProcessId};utc={DateTime.UtcNow:O};tag={check.LatestTag}\n");
+            await lockStream.WriteAsync(lockBanner, ct).ConfigureAwait(false);
+            await lockStream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        catch (IOException ex)
+        {
+            lockStream?.Dispose();
+            throw new InvalidOperationException(
+                "Another InvoiceVision update is already in progress (lock held at .iv-update.lock). Please wait a moment and try again.",
+                ex);
+        }
+
         var attemptDir = Path.Combine(stateRoot, $"manual-{check.LatestTag}-{Guid.NewGuid():N}");
         var zipPath = Path.Combine(attemptDir, check.AssetName);
         var extractDir = Path.Combine(attemptDir, "extracted");
-        Directory.CreateDirectory(attemptDir);
+        string applyPs1;
+        try
+        {
+            Directory.CreateDirectory(attemptDir);
 
-        onProgress?.Invoke($"Downloading {check.AssetName} ({check.LatestTag})...");
-        using (var dlClient = CreateClient())
-        {
-            dlClient.Timeout = TimeSpan.FromMinutes(10);
-            using var resp = await dlClient.GetAsync(check.AssetDownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-            await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            await using var dst = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None);
-            await src.CopyToAsync(dst, ct).ConfigureAwait(false);
-        }
-
-        onProgress?.Invoke("Verifying SHA-256 checksum...");
-        string actualSha;
-        await using (var fs = File.OpenRead(zipPath))
-        {
-            actualSha = Convert.ToHexString(await SHA256.HashDataAsync(fs, ct).ConfigureAwait(false)).ToLowerInvariant();
-        }
-        if (!actualSha.Equals(check.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
-        {
-            try { Directory.Delete(attemptDir, true); } catch { }
-            throw new InvalidDataException($"SHA-256 mismatch: expected {check.ExpectedSha256}, got {actualSha}");
-        }
-
-        onProgress?.Invoke("Extracting verified release (preserving Runtime models)...");
-        Directory.CreateDirectory(extractDir);
-        var normRoot = Path.GetFullPath(extractDir) + Path.DirectorySeparatorChar;
-        using (var archive = ZipFile.OpenRead(zipPath))
-        {
-            foreach (var entry in archive.Entries)
+            onProgress?.Invoke($"Downloading {check.AssetName} ({check.LatestTag})...");
+            using (var dlClient = CreateClient())
             {
-                var rel = entry.FullName.Replace('\\', '/').TrimStart('/');
-                if (rel.StartsWith("Runtime/", StringComparison.OrdinalIgnoreCase) ||
-                    rel.Equals("Runtime", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                var outPath = Path.GetFullPath(Path.Combine(extractDir, entry.FullName));
-                if (!outPath.StartsWith(normRoot, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException($"Unsafe zip entry: {entry.FullName}");
-                if (string.IsNullOrEmpty(entry.Name))
-                {
-                    Directory.CreateDirectory(outPath);
-                    continue;
-                }
-                Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
-                entry.ExtractToFile(outPath, true);
+                dlClient.Timeout = TimeSpan.FromMinutes(10);
+                using var resp = await dlClient.GetAsync(check.AssetDownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
+                await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                await using var dst = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                await src.CopyToAsync(dst, ct).ConfigureAwait(false);
             }
+
+            onProgress?.Invoke("Verifying SHA-256 checksum...");
+            string actualSha;
+            await using (var fs = File.OpenRead(zipPath))
+            {
+                actualSha = Convert.ToHexString(await SHA256.HashDataAsync(fs, ct).ConfigureAwait(false)).ToLowerInvariant();
+            }
+            if (!actualSha.Equals(check.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                try { Directory.Delete(attemptDir, true); } catch { }
+                throw new InvalidDataException($"SHA-256 mismatch: expected {check.ExpectedSha256}, got {actualSha}");
+            }
+
+            onProgress?.Invoke("Extracting verified release (preserving Runtime models)...");
+            Directory.CreateDirectory(extractDir);
+            var normRoot = Path.GetFullPath(extractDir) + Path.DirectorySeparatorChar;
+            using (var archive = ZipFile.OpenRead(zipPath))
+            {
+                foreach (var entry in archive.Entries)
+                {
+                    var rel = entry.FullName.Replace('\\', '/').TrimStart('/');
+                    if (rel.StartsWith("Runtime/", StringComparison.OrdinalIgnoreCase) ||
+                        rel.Equals("Runtime", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var outPath = Path.GetFullPath(Path.Combine(extractDir, entry.FullName));
+                    if (!outPath.StartsWith(normRoot, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException($"Unsafe zip entry: {entry.FullName}");
+                    if (string.IsNullOrEmpty(entry.Name))
+                    {
+                        Directory.CreateDirectory(outPath);
+                        continue;
+                    }
+                    Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+                    entry.ExtractToFile(outPath, true);
+                }
+            }
+
+            applyPs1 = Path.Combine(attemptDir, "apply_update.ps1");
+            var script = BuildApplyUpdateScript(
+                Environment.ProcessId,
+                extractDir,
+                installRoot,
+                check.LatestVersion,
+                attemptDir,
+                lockPath);
+            File.WriteAllText(applyPs1, script, Utf8NoBom);
         }
-
-        var pid = Environment.ProcessId;
-        var cleanVer = check.LatestVersion;
-        var applyPs1 = Path.Combine(attemptDir, "apply_update.ps1");
-        var script = $$"""
-$ErrorActionPreference = 'SilentlyContinue'
-$targetPid = {{pid}}
-$srcDir = '{{extractDir.Replace("'", "''")}}'
-$dstDir = '{{installRoot.TrimEnd('\\').Replace("'", "''")}}'
-$verTxt = '{{cleanVer}}'
-$attemptDir = '{{attemptDir.Replace("'", "''")}}'
-
-for ($i = 0; $i -lt 40; $i++) {
-    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 250
-}
-
-$workerWasRunning = $false
-$wProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'gpu_worker_server\.py' }
-if ($wProcs) {
-    $workerWasRunning = $true
-    $wProcs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 1200
-}
-
-Get-ChildItem -Path $srcDir -Recurse -File | ForEach-Object {
-    $rel = $_.FullName.Substring($srcDir.Length).TrimStart('\')
-    if ($rel -like 'Runtime\*') { return }
-    $destFile = Join-Path $dstDir $rel
-    $destParent = Split-Path -Parent $destFile
-    if (-not (Test-Path $destParent)) { New-Item -ItemType Directory -Path $destParent -Force | Out-Null }
-    Copy-Item -Path $_.FullName -Destination $destFile -Force
-}
-
-Remove-Item -Path (Join-Path $dstDir 'Engine\__pycache__') -Recurse -Force -ErrorAction SilentlyContinue
-Remove-Item -Path (Join-Path $dstDir 'gpu_worker\__pycache__') -Recurse -Force -ErrorAction SilentlyContinue
-[IO.File]::WriteAllText((Join-Path $dstDir 'VERSION.txt'), "$verTxt`n", [Text.UTF8Encoding]::new($false))
-
-if ($workerWasRunning) {
-    $pyw = Join-Path $dstDir 'Runtime\venv\Scripts\pythonw.exe'
-    $wpy = Join-Path $dstDir 'gpu_worker\gpu_worker_server.py'
-    if ((Test-Path $pyw) -and (Test-Path $wpy)) {
-        Start-Process -FilePath $pyw -ArgumentList "-u `"$wpy`" --host 0.0.0.0 --port 8081 --idle-unload-sec 180" -WorkingDirectory (Split-Path -Parent $wpy) -WindowStyle Hidden
-    }
-}
-
-$exe = Join-Path $dstDir 'InvoiceVisionChild.exe'
-if (Test-Path $exe) {
-    Start-Process -FilePath $exe -WorkingDirectory $dstDir
-}
-Start-Sleep -Seconds 2
-Remove-Item -Path $attemptDir -Recurse -Force -ErrorAction SilentlyContinue
-""";
-        File.WriteAllText(applyPs1, script, Utf8NoBom);
+        finally
+        {
+            // Release C# lock handle right before launching apply_update.ps1 so the PS1 script acquires it cleanly
+            lockStream.Dispose();
+        }
 
         onProgress?.Invoke("Launching update installer...");
         var psi = new ProcessStartInfo("powershell.exe")
